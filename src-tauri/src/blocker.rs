@@ -2,8 +2,8 @@ use adblock::{lists::ParseOptions, request::Request, Engine};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, RwLock,
     },
     time::Duration,
 };
@@ -41,19 +41,65 @@ const LIST_URLS: [&str; 2] = [
 
 pub struct Blocker {
     engine: RwLock<Engine>,
+    snapshot_lock: Mutex<()>,
+    snapshot_generation: AtomicU64,
     pub enabled: AtomicBool,
     pub blocked: AtomicUsize,
     pub popups: AtomicUsize,
 }
 
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_SINGLE_LIST_BYTES: usize = 8_000_000;
+const MAX_COMBINED_CACHE_BYTES: usize = MAX_SINGLE_LIST_BYTES * LIST_URLS.len();
 
-fn engine(text: &str) -> Engine {
-    Engine::from_rules(text.lines(), ParseOptions::default())
+fn engine_from_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Engine {
+    Engine::from_rules(lines, ParseOptions::default())
+}
+
+fn valid_list_with_limit(text: &str, max_bytes: usize) -> bool {
+    text.starts_with("[Adblock Plus") && text.lines().count() > 1000 && text.len() < max_bytes
 }
 
 fn valid_list(text: &str) -> bool {
-    text.starts_with("[Adblock Plus") && text.lines().count() > 1000 && text.len() < 8_000_000
+    valid_list_with_limit(text, MAX_SINGLE_LIST_BYTES)
+}
+
+fn valid_cache(text: &str) -> bool {
+    valid_list_with_limit(text, MAX_COMBINED_CACHE_BYTES)
+}
+
+fn snapshot_path(cache: &Path) -> PathBuf {
+    cache.with_extension(format!("{}.dat", env!("CARGO_PKG_VERSION")))
+}
+
+fn snapshot_is_current(cache: &Path, snapshot: &Path) -> bool {
+    let Ok(snap_time) = std::fs::metadata(snapshot).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    match std::fs::metadata(cache).and_then(|meta| meta.modified()) {
+        Ok(cache_time) => snap_time >= cache_time,
+        Err(_) => true,
+    }
+}
+
+fn load_snapshot(cache: &Path) -> Option<Engine> {
+    let snapshot = snapshot_path(cache);
+    if !snapshot_is_current(cache, &snapshot) {
+        return None;
+    }
+    let bytes = std::fs::read(&snapshot).ok()?;
+    let mut engine = Engine::default();
+    engine.deserialize(&bytes).ok()?;
+    Some(engine)
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, path)
 }
 
 fn cache_is_fresh(cache: &Path, now: std::time::SystemTime) -> bool {
@@ -65,31 +111,83 @@ fn cache_is_fresh(cache: &Path, now: std::time::SystemTime) -> bool {
 
 impl Blocker {
     pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
-        let mut text = std::fs::read_to_string(cache)
-            .ok()
-            .filter(|cached| valid_list(cached))
-            .unwrap_or_else(|| format!("{EASYLIST}\n{EASYPRIVACY}"));
-        if verify {
-            text.push_str("\n/desktop-ad-probe\n");
-        }
-        Arc::new(Self {
-            engine: RwLock::new(engine(&text)),
+        let built = if !verify {
+            load_snapshot(cache)
+        } else {
+            None
+        };
+        let mut initial_snapshot = None;
+        let compiled = match built {
+            Some(engine) => engine,
+            None => {
+                let engine = match std::fs::read_to_string(cache)
+                    .ok()
+                    .filter(|cached| valid_cache(cached))
+                {
+                    Some(cached) => {
+                        if verify {
+                            engine_from_lines(
+                                cached.lines().chain(std::iter::once("/desktop-ad-probe")),
+                            )
+                        } else {
+                            engine_from_lines(cached.lines())
+                        }
+                    }
+                    None => {
+                        let base = EASYLIST.lines().chain(EASYPRIVACY.lines());
+                        if verify {
+                            engine_from_lines(base.chain(std::iter::once("/desktop-ad-probe")))
+                        } else {
+                            engine_from_lines(base)
+                        }
+                    }
+                };
+                if !verify && cache.parent().is_some_and(|p| !p.as_os_str().is_empty() && p.exists())
+                {
+                    initial_snapshot = Some((snapshot_path(cache), engine.serialize()));
+                }
+                engine
+            }
+        };
+        let blocker = Arc::new(Self {
+            engine: RwLock::new(compiled),
+            snapshot_lock: Mutex::new(()),
+            snapshot_generation: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
             blocked: AtomicUsize::new(0),
             popups: AtomicUsize::new(0),
-        })
+        });
+        if let Some((snapshot, bytes)) = initial_snapshot {
+            let writer = Arc::clone(&blocker);
+            std::thread::spawn(move || {
+                let _guard = writer
+                    .snapshot_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                    return;
+                }
+                if let Err(err) = write_bytes_atomic(&snapshot, &bytes) {
+                    log_error!("Adblock snapshot write: {err}");
+                }
+            });
+        }
+        blocker
     }
 
-    pub fn blocks(&self, uri: &str, source: &str, kind: &str) -> bool {
+    /// Cheap pre-filter so WebView2's UI-thread callback skips COM header/context lookups for
+    /// non-HTTP(S) URIs, first-party/essential hosts, or when protection is paused.
+    pub fn should_inspect(&self, uri: &str) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
         }
         let Ok(url) = Url::parse(uri) else {
             return false;
         };
-        if !matches!(url.scheme(), "http" | "https") || crate::origins::is_essential_host(&url) {
-            return false;
-        }
+        matches!(url.scheme(), "http" | "https") && !crate::origins::is_essential_host(&url)
+    }
+
+    pub fn blocks_inspected(&self, uri: &str, source: &str, kind: &str) -> bool {
         let Ok(request) = Request::new(uri, source, kind) else {
             return false;
         };
@@ -105,6 +203,13 @@ impl Blocker {
         blocked
     }
 
+    pub fn blocks(&self, uri: &str, source: &str, kind: &str) -> bool {
+        if !self.should_inspect(uri) {
+            return false;
+        }
+        self.blocks_inspected(uri, source, kind)
+    }
+
     pub fn refresh(self: &Arc<Self>, cache: PathBuf) {
         if cache_is_fresh(&cache, std::time::SystemTime::now()) {
             return;
@@ -116,28 +221,55 @@ impl Blocker {
                     .timeout_global(Some(Duration::from_secs(20)))
                     .build()
                     .into();
-                let mut lists = Vec::new();
-                for uri in LIST_URLS {
-                    let text = agent
-                        .get(uri)
-                        .call()?
-                        .body_mut()
-                        .with_config()
-                        .limit(8_000_000)
-                        .read_to_string()?;
-                    if !valid_list(&text) {
-                        return Err("invalid adblock list; keeping previous rules".into());
-                    }
-                    lists.push(text);
-                }
+                let lists: Result<Vec<String>, String> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = LIST_URLS
+                        .into_iter()
+                        .map(|uri| {
+                            let agent = &agent;
+                            scope.spawn(move || -> Result<String, String> {
+                                let text = agent
+                                    .get(uri)
+                                    .call()
+                                    .map_err(|err| err.to_string())?
+                                    .body_mut()
+                                    .with_config()
+                                    .limit(MAX_SINGLE_LIST_BYTES as u64)
+                                    .read_to_string()
+                                    .map_err(|err| err.to_string())?;
+                                if !valid_list(&text) {
+                                    return Err(
+                                        "invalid adblock list; keeping previous rules".into()
+                                    );
+                                }
+                                Ok(text)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .map_err(|_| "adblock download thread panicked".to_owned())?
+                        })
+                        .collect()
+                });
+                let lists = lists?;
                 let text = lists.join("\n");
-                let updated = engine(&text);
+                let updated = engine_from_lines(text.lines());
+                let snapshot_bytes = updated.serialize();
                 // Build outside the lock so list downloads/parsing never stall the player.
                 *blocker
                     .engine
                     .write()
                     .unwrap_or_else(|error| error.into_inner()) = updated;
+                blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
+                let _guard = blocker
+                    .snapshot_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 write_cache(&cache, &text)?;
+                let _ = write_bytes_atomic(&snapshot_path(&cache), &snapshot_bytes);
                 Ok(())
             })();
             if let Err(err) = result {
@@ -150,12 +282,7 @@ impl Blocker {
 /// Replace the cached rules atomically: a crash mid-write must never leave a truncated list
 /// that would silently disable the freshly downloaded rules on the next launch.
 fn write_cache(cache: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = cache.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = cache.with_extension("txt.tmp");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, cache)
+    write_bytes_atomic(cache, text.as_bytes())
 }
 
 pub fn allow_navigation(url: &Url, verify: bool) -> bool {
@@ -228,7 +355,21 @@ mod tests {
         write_cache(&cache, "first").unwrap();
         write_cache(&cache, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), "second");
-        assert!(!cache.with_extension("txt.tmp").exists());
+        assert!(!cache.with_extension("tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn engine_snapshot_round_trips_and_blocks_ads() {
+        let dir =
+            std::env::temp_dir().join(format!("everglow-snapshot-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        write_cache(&cache, &format!("{EASYLIST}\n{EASYPRIVACY}")).unwrap();
+        let initial = engine_from_lines(EASYLIST.lines().chain(EASYPRIVACY.lines()));
+        write_bytes_atomic(&snapshot_path(&cache), &initial.serialize()).unwrap();
+        let loaded = load_snapshot(&cache).expect("snapshot must deserialize");
+        let request = Request::new("https://ad.doubleclick.net/ad.js", HOME, "script").unwrap();
+        assert!(loaded.check_network_request(&request).matched);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

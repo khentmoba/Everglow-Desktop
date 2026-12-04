@@ -12,7 +12,12 @@ use url::Url;
 use webview2_com::NewWindowRequestedEventHandler;
 use windows::{
     core::{w, HSTRING, PCWSTR},
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    Win32::{
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
 };
 
 fn web_url(uri: &str) -> Option<Url> {
@@ -65,14 +70,20 @@ pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
     std::thread::spawn(move || {
         let file = HSTRING::from(uri.as_str());
         let launched = unsafe {
-            ShellExecuteW(
+            let com_initialized =
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            let result = ShellExecuteW(
                 None,
                 w!("open"),
                 &file,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            )
+            );
+            if com_initialized {
+                CoUninitialize();
+            }
+            result
         };
         if launched.0 as isize <= 32 {
             log_error!(

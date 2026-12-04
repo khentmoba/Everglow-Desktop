@@ -4,7 +4,7 @@ use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
 use windows::core::PWSTR;
 
 const SCRIPT: &str = r#"
-if (window === window.top && location.origin === '__EVERGLOW_ORIGIN__') {
+if (window === window.top && __EVERGLOW_ORIGINS__.includes(location.origin)) {
   Object.defineProperty(window, '__everglowDesktopVersion', { value: '__VERSION__' });
   Object.defineProperty(window, '__everglowCheckForUpdates', {
     value: () => window.chrome.webview.postMessage('everglow-desktop-check-updates')
@@ -13,8 +13,9 @@ if (window === window.top && location.origin === '__EVERGLOW_ORIGIN__') {
 "#;
 
 pub fn script() -> String {
+    let origins = serde_json::to_string(&crate::origins::ORIGINS).unwrap_or_else(|_| "[]".into());
     SCRIPT
-        .replace("__EVERGLOW_ORIGIN__", crate::origins::PRIMARY)
+        .replace("__EVERGLOW_ORIGINS__", &origins)
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
 }
 
@@ -22,8 +23,7 @@ fn accepts(source: &str, message: &str) -> bool {
     let Ok(url) = url::Url::parse(source) else {
         return false;
     };
-    url.origin().ascii_serialization() == crate::origins::PRIMARY
-        && message == "everglow-desktop-check-updates"
+    crate::origins::allows_origin(&url) && message == "everglow-desktop-check-updates"
 }
 
 pub fn install(
@@ -64,6 +64,10 @@ mod tests {
     fn only_exact_production_origin_and_fixed_action() {
         assert!(accepts(
             "https://everglow-1c6db.web.app/?agent=1",
+            "everglow-desktop-check-updates"
+        ));
+        assert!(accepts(
+            "https://everglow-1c6db.firebaseapp.com/?agent=1",
             "everglow-desktop-check-updates"
         ));
         for source in [

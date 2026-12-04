@@ -1,12 +1,15 @@
 use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex,
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    WebMessageReceivedEventHandler,
+    NavigationStartingEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::core::{Interface, BOOL, PWSTR};
 
@@ -21,12 +24,15 @@ pub struct StartupState {
     status: Mutex<Status>,
     protected: AtomicBool,
     opened: AtomicBool,
+    closing_startup: AtomicBool,
     generation: AtomicU64,
     target: String,
+    profile: PathBuf,
+    verify: bool,
 }
 
 impl StartupState {
-    pub fn new(target: String) -> Self {
+    pub fn new(target: String, profile: PathBuf, verify: bool) -> Self {
         Self {
             status: Mutex::new(Status {
                 phase: "loading",
@@ -35,8 +41,11 @@ impl StartupState {
             }),
             protected: false.into(),
             opened: false.into(),
+            closing_startup: false.into(),
             generation: AtomicU64::new(0),
             target,
+            profile,
+            verify,
         }
     }
 
@@ -64,6 +73,38 @@ fn sync(app: &AppHandle) {
     }
 }
 
+fn is_error(app: &AppHandle) -> bool {
+    app.state::<StartupState>()
+        .status
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .phase
+        == "error"
+}
+
+fn show_failure(app: &AppHandle) {
+    if !is_error(app) {
+        return;
+    }
+    if app.get_webview_window("startup").is_none() {
+        let state = app.state::<StartupState>();
+        state.closing_startup.store(false, Ordering::Release);
+        if let Err(error) = create_window(app, &state.profile, state.verify) {
+            log_error!("Recreate startup recovery window: {error}");
+        }
+    }
+    if !is_error(app) {
+        return;
+    }
+    sync(app);
+    if let Some(window) = app.get_webview_window("startup") {
+        let _ = window.show();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
 pub fn fail(app: &AppHandle, message: &str) {
     *app.state::<StartupState>()
         .status
@@ -73,13 +114,7 @@ pub fn fail(app: &AppHandle, message: &str) {
         message: message.into(),
         details: crate::diagnostics::last_error().unwrap_or_default(),
     };
-    sync(app);
-    if let Some(window) = app.get_webview_window("startup") {
-        let _ = window.show();
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
+    show_failure(app);
 }
 
 pub fn connect(window: &WebviewWindow) -> tauri::Result<()> {
@@ -110,10 +145,10 @@ fn retry(app: &AppHandle) {
                     "Could not reconnect to Everglow. Check your connection and try again.",
                 );
             }
+            return;
         }
-    } else {
-        app.restart();
     }
+    app.restart();
 }
 
 fn watch_timeout(app: &AppHandle) {
@@ -126,22 +161,31 @@ fn watch_timeout(app: &AppHandle) {
     // A Tauri task ends with the app; a bare thread would keep an AppHandle alive after exit.
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        let state = app.state::<StartupState>();
-        if state.generation.load(Ordering::Acquire) == generation
-            && state
+        let timed_out = {
+            let state = app.state::<StartupState>();
+            let mut status = state
                 .status
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .phase
-                == "loading"
-        {
-            log_error!("Everglow did not finish loading within 30 seconds");
-            fail(&app, "Everglow is taking longer than expected. Check your internet connection, then try again.");
+                .unwrap_or_else(|error| error.into_inner());
+            if state.generation.load(Ordering::Acquire) == generation && status.phase == "loading" {
+                log_error!("Everglow did not finish loading within 30 seconds");
+                *status = Status {
+                    phase: "error",
+                    message: "Everglow is taking longer than expected. Check your internet connection, then try again.".into(),
+                    details: crate::diagnostics::last_error().unwrap_or_default(),
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if timed_out {
+            show_failure(&app);
         }
     });
 }
 
-pub fn create(app: &AppHandle, profile: &std::path::Path, verify: bool) -> tauri::Result<()> {
+fn create_window(app: &AppHandle, profile: &std::path::Path, verify: bool) -> tauri::Result<()> {
     let page = if verify {
         format!("index.html?verifyPid={}", std::process::id())
     } else {
@@ -170,7 +214,12 @@ pub fn create(app: &AppHandle, profile: &std::path::Path, verify: bool) -> tauri
     let window = builder.build()?;
     let app = app.clone();
     window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+        if matches!(event, tauri::WindowEvent::CloseRequested { .. })
+            && !app
+                .state::<StartupState>()
+                .closing_startup
+                .load(Ordering::Acquire)
+        {
             app.exit(0);
         }
     });
@@ -207,7 +256,12 @@ pub fn create(app: &AppHandle, profile: &std::path::Path, verify: bool) -> tauri
             log_error!("Startup controls: {error}");
         }
     })?;
-    watch_timeout(window.app_handle());
+    Ok(())
+}
+
+pub fn create(app: &AppHandle, profile: &std::path::Path, verify: bool) -> tauri::Result<()> {
+    create_window(app, profile, verify)?;
+    watch_timeout(app);
     Ok(())
 }
 
@@ -227,13 +281,43 @@ pub fn install(
 ) -> windows::core::Result<()> {
     unsafe {
         let core = view.controller().CoreWebView2()?;
+        let tracked_nav_id = Arc::new(AtomicU64::new(0));
+        let start_nav_id = Arc::clone(&tracked_nav_id);
+        let mut start_token = 0;
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                if let Ok(url) = url::Url::parse(&take_pwstr(uri)) {
+                    if matches!(url.scheme(), "http" | "https")
+                        && crate::blocker::allow_navigation(&url, verify)
+                    {
+                        let mut nav_id = 0;
+                        if args.NavigationId(&mut nav_id).is_ok() {
+                            start_nav_id.store(nav_id, Ordering::Release);
+                        }
+                    }
+                }
+                Ok(())
+            })),
+            &mut start_token,
+        )?;
         let source_core = core.clone();
         let mut token = 0;
         core.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()); };
-            let mut source = PWSTR::null(); source_core.Source(&mut source)?;
-            let Ok(url) = url::Url::parse(&take_pwstr(source)) else { return Ok(()); };
-            if !matches!(url.scheme(), "http" | "https") || !crate::blocker::allow_navigation(&url, verify) { return Ok(()); }
+            let mut nav_id = 0;
+            let matched_nav = args.NavigationId(&mut nav_id).is_ok()
+                && nav_id != 0
+                && nav_id == tracked_nav_id.load(Ordering::Acquire);
+            if !matched_nav {
+                let mut source = PWSTR::null(); source_core.Source(&mut source)?;
+                let Ok(url) = url::Url::parse(&take_pwstr(source)) else { return Ok(()); };
+                if !matches!(url.scheme(), "http" | "https") || !crate::blocker::allow_navigation(&url, verify) { return Ok(()); }
+            }
             let mut success = BOOL::default(); args.IsSuccess(&mut success)?;
             let mut status = 0;
             args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?.HttpStatusCode(&mut status)?;
@@ -256,7 +340,14 @@ pub fn install(
                 if let Err(error) = crate::desktop::restore_layout(&window) { log_error!("Restore layout: {error}"); }
             }
             let _ = window.show();
-            if let Some(startup) = window.app_handle().get_webview_window("startup") { let _ = startup.hide(); }
+            if let Some(startup) = window.app_handle().get_webview_window("startup") {
+                if verify {
+                    let _ = startup.hide();
+                } else {
+                    state.closing_startup.store(true, Ordering::Release);
+                    let _ = startup.close();
+                }
+            }
             Ok(())
         })), &mut token)?;
     }
