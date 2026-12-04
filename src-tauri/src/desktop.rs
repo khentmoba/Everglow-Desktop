@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc, Condvar, Mutex},
+    time::Duration,
+};
 use tauri::{Manager, WebviewWindow};
 use webview2_com::{ClearBrowsingDataCompletedHandler, Microsoft::Web::WebView2::Win32::*};
 use windows::{
@@ -40,6 +44,7 @@ pub struct Layout {
 pub struct DesktopState {
     path: PathBuf,
     preferences: Mutex<Preferences>,
+    edge_wake: (Mutex<()>, Condvar),
     pub cache_busy: std::sync::atomic::AtomicBool,
     pub fullscreen_transition: std::sync::atomic::AtomicBool,
     pub fullscreen: std::sync::atomic::AtomicBool,
@@ -56,11 +61,30 @@ impl DesktopState {
         Self {
             path,
             preferences: Mutex::new(preferences),
+            edge_wake: (Mutex::new(()), Condvar::new()),
             cache_busy: false.into(),
             fullscreen_transition: false.into(),
             fullscreen: false.into(),
             always_show_titlebar: always_show_titlebar.into(),
         }
+    }
+
+    pub fn notify_edge_watcher(&self) {
+        let _guard = self
+            .edge_wake
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.edge_wake.1.notify_all();
+    }
+
+    pub fn wait_edge_watcher(&self, timeout: Duration) {
+        let guard = self
+            .edge_wake
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = self.edge_wake.1.wait_timeout(guard, timeout);
     }
 
     pub fn preferences(&self) -> Preferences {
@@ -94,6 +118,10 @@ impl DesktopState {
             std::sync::atomic::Ordering::Release,
         );
         *preferences = next;
+        drop(preferences);
+        if titlebar {
+            self.notify_edge_watcher();
+        }
         Ok(())
     }
 }
@@ -102,13 +130,14 @@ impl Layout {
     fn fit(&self, areas: &[(i32, i32, u32, u32)]) -> Option<Self> {
         let &(left, top, area_width, area_height) = areas
             .iter()
+            .filter(|&&(_, _, w, h)| w > 0 && h > 0)
             .find(|&&(x, y, w, h)| {
                 i64::from(self.left) < i64::from(x) + i64::from(w)
                     && i64::from(self.left) + i64::from(self.width) > i64::from(x)
                     && i64::from(self.top) < i64::from(y) + i64::from(h)
                     && i64::from(self.top) + i64::from(self.height) > i64::from(y)
             })
-            .or_else(|| areas.first())?;
+            .or_else(|| areas.iter().find(|&&(_, _, w, h)| w > 0 && h > 0))?;
         let width = self.width.max(420).min(area_width);
         let height = self.height.max(600).min(area_height);
         Some(Self {
@@ -125,16 +154,41 @@ impl Layout {
     }
 }
 
+/// Convert monitor work areas from screen coordinates into Win32 WINDOWPLACEMENT workspace
+/// coordinates (which are shifted by the primary monitor's top/left taskbar offset).
+fn workspace_areas(
+    work_areas: &[(i32, i32, u32, u32)],
+    primary_offset: (i32, i32),
+) -> Vec<(i32, i32, u32, u32)> {
+    work_areas
+        .iter()
+        .map(|&(x, y, w, h)| {
+            (
+                x.saturating_sub(primary_offset.0),
+                y.saturating_sub(primary_offset.1),
+                w,
+                h,
+            )
+        })
+        .collect()
+}
+
 pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
-    let state = window.state::<DesktopState>();
-    let mut preferences = state
-        .preferences
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if !preferences.remember_layout || window.is_fullscreen().unwrap_or(false) {
+    let state = window.state::<Arc<DesktopState>>();
+    if state.fullscreen.load(Ordering::Acquire) {
         return;
     }
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+    let remember_layout = state
+        .preferences
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remember_layout;
+    if !remember_layout || window.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    // Query window placement without holding the preferences mutex so off-UI-thread callers
+    // (such as the updater) cannot deadlock with UI-thread preference readers.
+    let next_layout = (|| -> Result<Layout, Box<dyn std::error::Error>> {
         let mut placement = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -143,35 +197,49 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
             GetWindowPlacement(window.hwnd()?, &mut placement)?;
         }
         let rect = placement.rcNormalPosition;
-        let next_layout = Layout {
+        Ok(Layout {
             left: rect.left,
             top: rect.top,
             width: (rect.right - rect.left).max(420) as u32,
             height: (rect.bottom - rect.top).max(600) as u32,
             maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
                 || placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
-        };
-        if preferences.layout.as_ref() == Some(&next_layout) {
-            return Ok(());
-        }
-        preferences.layout = Some(next_layout);
-        state.write(&preferences)
+        })
     })();
-    if let Err(error) = result {
+    let next_layout = match next_layout {
+        Ok(layout) => layout,
+        Err(error) => {
+            log_error!("Save window layout: {error}");
+            return;
+        }
+    };
+    let mut preferences = state
+        .preferences
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !preferences.remember_layout || preferences.layout.as_ref() == Some(&next_layout) {
+        return;
+    }
+    preferences.layout = Some(next_layout);
+    if let Err(error) = state.write(&preferences) {
         log_error!("Save window layout: {error}");
     }
 }
 
 pub fn restore_layout(window: &WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
-    let preferences = window.state::<DesktopState>().preferences();
+    let preferences = window.state::<Arc<DesktopState>>().preferences();
     if !preferences.remember_layout {
         return Ok(());
     }
     let mut monitors = window.available_monitors()?;
+    let mut primary_offset = (0, 0);
     if let Some(primary) = window.primary_monitor()? {
-        monitors.sort_by_key(|m| m.position() != primary.position());
+        let pos = primary.position();
+        let work = primary.work_area().position;
+        primary_offset = (work.x.saturating_sub(pos.x), work.y.saturating_sub(pos.y));
+        monitors.sort_by_key(|m| m.position() != pos);
     }
-    let areas: Vec<_> = monitors
+    let screen_areas: Vec<_> = monitors
         .iter()
         .map(|m| {
             let area = m.work_area();
@@ -183,6 +251,7 @@ pub fn restore_layout(window: &WebviewWindow) -> Result<(), Box<dyn std::error::
             )
         })
         .collect();
+    let areas = workspace_areas(&screen_areas, primary_offset);
     let Some(layout) = preferences.layout.and_then(|layout| layout.fit(&areas)) else {
         return Ok(());
     };
@@ -214,9 +283,8 @@ fn cache_status(window: &WebviewWindow, message: &str) {
 }
 
 pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
-    use std::sync::atomic::Ordering;
     if window
-        .state::<DesktopState>()
+        .state::<Arc<DesktopState>>()
         .cache_busy
         .swap(true, Ordering::AcqRel)
     {
@@ -237,7 +305,7 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
                 COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
                 &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
                     completed_window
-                        .state::<DesktopState>()
+                        .state::<Arc<DesktopState>>()
                         .cache_busy
                         .store(false, Ordering::Release);
                     cache_status(
@@ -255,7 +323,7 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
         if let Err(error) = result {
             log_error!("Clear cache: {error}");
             callback_window
-                .state::<DesktopState>()
+                .state::<Arc<DesktopState>>()
                 .cache_busy
                 .store(false, Ordering::Release);
             cache_status(
@@ -266,7 +334,7 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
     });
     if result.is_err() {
         window
-            .state::<DesktopState>()
+            .state::<Arc<DesktopState>>()
             .cache_busy
             .store(false, Ordering::Release);
         cache_status(window, "Could not clear cached files. Please try again.");
@@ -328,5 +396,24 @@ mod tests {
         assert!(preferences.remember_layout);
         assert!(!preferences.always_show_titlebar);
         assert!(serde_json::from_str::<Preferences>("{\"rememberLayout\":\"yes\"}").is_err());
+    }
+
+    #[test]
+    fn workspace_areas_do_not_drift_with_top_or_left_taskbar_and_ignore_zero_areas() {
+        let layout = Layout {
+            left: 20,
+            top: 20,
+            width: 800,
+            height: 640,
+            maximized: false,
+        };
+        // Primary monitor has a 48px top taskbar, so screen work area starts at y=48.
+        let areas = workspace_areas(&[(0, 48, 1920, 1032)], (0, 48));
+        assert_eq!(layout.fit(&areas), Some(layout.clone()));
+        assert!(layout.fit(&[(0, 0, 0, 0)]).is_none());
+        assert_eq!(
+            layout.fit(&[(0, 0, 0, 0), (0, 0, 1920, 1040)]),
+            Some(layout)
+        );
     }
 }

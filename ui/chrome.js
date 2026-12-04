@@ -377,17 +377,17 @@
         <div class="update-icon-wrapper" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M12 3v13m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
-        <div class="update-chip"><span class="chip-sparkle">✨</span> <span class="chip-text">Update Available</span></div>
-        <h2 id="update-title" class="update-heading">Everglow Desktop</h2>
-        <p id="update-desc" class="update-description">A new version of Everglow Desktop is available.</p>
-        <p class="update-subtext">Keep watching; downloading happens in the background without restarting.</p>
+        <div class="update-chip"><span class="chip-sparkle">✨</span> <span class="chip-text">Checking</span></div>
+        <h2 id="update-title" class="update-heading">Checking for updates…</h2>
+        <p id="update-desc" class="update-description">Looking for the latest version of Everglow Desktop…</p>
+        <p class="update-subtext">Checking GitHub releases and signatures…</p>
         <div class="update-progress-container" hidden>
           <div class="update-progress-bar"><div class="update-progress-fill" style="width:0%"></div></div>
           <div class="update-progress-text">Downloading… 0%</div>
         </div>
         <div class="update-actions">
-          <button type="button" class="update-btn-secondary">Later</button>
-          <button type="button" class="update-btn-primary">Download update</button>
+          <button type="button" class="update-btn-secondary">Cancel</button>
+          <button type="button" class="update-btn-primary" hidden>Download update</button>
         </div>
       </dialog>`;
     const bar = root.querySelector('.bar');
@@ -467,9 +467,9 @@
         updateSubtext.textContent = 'You can close this window; the update continues in the background.';
         updateBtnPrimary.hidden = true;
         updateBtnSecondary.hidden = true;
-      } else if (phase === 'checking') {
+      } else if (!phase || phase === 'checking') {
         updateChipText.textContent = 'Checking';
-        setUpdateIcon(phase, `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`);
+        setUpdateIcon('checking', `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`);
         updateTitle.textContent = 'Checking for updates…';
         updateDesc.textContent = 'Looking for the latest version of Everglow Desktop…';
         updateSubtext.textContent = 'Checking GitHub releases and signatures…';
@@ -486,7 +486,7 @@
       } else if (phase === 'error') {
         updateChipText.textContent = 'Notice';
         setUpdateIcon(phase, `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>`);
-        const canRetry = update.action === 'download' || update.action === 'install';
+        const canRetry = update.action === 'check' || update.action === 'download' || update.action === 'install';
         updateTitle.textContent = update.action === 'download' ? 'Download failed' : update.action === 'install' ? 'Install failed' : 'Could not check for updates';
         updateDesc.textContent = update.message || 'Could not complete the update. Your current app is unchanged.';
         updateSubtext.textContent = 'Please check your internet connection and try again later.';
@@ -496,14 +496,16 @@
       }
     };
 
-    const openUpdateDialog = () => {
+    const openUpdateDialog = overrideUpdate => {
       if (host.hasAttribute('fullscreen')) return;
       if (!updateDialog.open) {
         if (settings.open) settings.close();
         closeMenu();
         updateDialog.showModal();
+        renderUpdatePrompt(overrideUpdate ?? currentUpdate);
+      } else if (overrideUpdate !== undefined) {
+        renderUpdatePrompt(overrideUpdate);
       }
-      renderUpdatePrompt(currentUpdate);
     };
 
     const closeUpdateDialog = (userDismissed = false) => {
@@ -521,10 +523,16 @@
       const phase = currentUpdate.phase;
       if (phase === 'available') {
         send('update:download');
-        renderUpdatePrompt({ ...currentUpdate, phase: 'downloading', progress: 0 });
+        currentUpdate = { ...currentUpdate, phase: 'downloading', progress: 0 };
+        renderUpdatePrompt(currentUpdate);
       } else if (phase === 'ready') {
         send('update:install');
-        renderUpdatePrompt({ ...currentUpdate, phase: 'installing' });
+        currentUpdate = { ...currentUpdate, phase: 'installing' };
+        renderUpdatePrompt(currentUpdate);
+      } else if (phase === 'error' && currentUpdate.action === 'check') {
+        send('menu:check_updates');
+        currentUpdate = { ...currentUpdate, phase: 'checking' };
+        renderUpdatePrompt(currentUpdate);
       } else if (phase === 'error' && (currentUpdate.action === 'download' || currentUpdate.action === 'install')) {
         send(`update:${currentUpdate.action}`);
       } else {
@@ -535,7 +543,7 @@
     updateBtnSecondary.addEventListener('click', () => closeUpdateDialog(true));
     updateCloseBtn.addEventListener('click', () => closeUpdateDialog(true));
     updateDialog.addEventListener('cancel', () => closeUpdateDialog(true));
-    window.addEventListener('everglow-open-update', openUpdateDialog);
+    window.addEventListener('everglow-open-update', () => openUpdateDialog());
     let pinned = false;
     let updateAction = 'check';
     let menuOpen = false;
@@ -588,7 +596,12 @@
       if (!settings.open) settings.showModal();
     };
     root.querySelector('.settings-done').addEventListener('click', () => settings.close());
-    settings.addEventListener('close', () => { open(); menuBtn.focus(); });
+    settings.addEventListener('close', () => {
+      if (host.hasAttribute('fullscreen')) return;
+      open();
+      menuBtn.focus();
+      scheduleHide();
+    });
     settings.addEventListener('change', event => {
       if (event.target.matches('input')) send(`settings:${event.target.name}`);
     });
@@ -632,9 +645,14 @@
       if (menuAction) {
         if (menuAction === 'check_updates') {
           closeMenu();
-          openUpdateDialog();
-          if (updateAction === 'check') send('menu:check_updates');
-          else send(`update:${updateAction}`);
+          if (updateAction === 'check') {
+            currentUpdate = { ...(currentUpdate || {}), phase: 'checking', action: 'check' };
+            openUpdateDialog(currentUpdate);
+            send('menu:check_updates');
+          } else {
+            openUpdateDialog();
+            send(`update:${updateAction}`);
+          }
           return;
         }
         closeMenu();
@@ -681,6 +699,30 @@
     drag.addEventListener('mousedown', event => { if (event.button === 0 && event.detail === 1) send('drag'); });
     drag.addEventListener('dblclick', () => send('maximize'));
     window.addEventListener('everglow-menu-closed', () => { closeMenu(); });
+    const applyUpdate = update => {
+      if (!update) return;
+      currentUpdate = update;
+      updateAction = update.action || 'check';
+      const button = root.querySelector('[data-menu="check_updates"]');
+      button.querySelector('.label').textContent = updateAction === 'install' ? 'Restart to update' : updateAction === 'download' ? 'Download update' : 'Check for Updates…';
+      button.disabled = ['checking', 'downloading', 'installing'].includes(update.phase);
+      button.setAttribute('aria-disabled', String(button.disabled));
+      root.querySelector('.update-dot').hidden = !['available', 'ready'].includes(update.phase);
+      const status = root.querySelector('.update-status');
+      status.textContent = update.message;
+      status.hidden = !update.message;
+
+      if (updateDialog.open) {
+        renderUpdatePrompt(update);
+      } else if (!host.hasAttribute('fullscreen') && !menuOpen) {
+        const key = `${update.phase}:${update.version || ''}`;
+        if (['available', 'ready'].includes(update.phase) && dismissedUpdateKey !== key) {
+          openUpdateDialog();
+        }
+      }
+    };
+
+    window.addEventListener('everglow-update-state', event => applyUpdate(event.detail));
     window.addEventListener('everglow-window-state', event => {
       host.toggleAttribute('fullscreen', event.detail.fullscreen);
       if (event.detail.fullscreen) {
@@ -695,26 +737,7 @@
         if (pinned) open(); else scheduleHide();
       }
       if (event.detail.update) {
-        const update = event.detail.update;
-        currentUpdate = update;
-        updateAction = update.action || 'check';
-        const button = root.querySelector('[data-menu="check_updates"]');
-        button.querySelector('.label').textContent = updateAction === 'install' ? 'Restart to update' : updateAction === 'download' ? 'Download update' : 'Check for Updates…';
-        button.disabled = ['checking', 'downloading', 'installing'].includes(update.phase);
-        button.setAttribute('aria-disabled', String(button.disabled));
-        root.querySelector('.update-dot').hidden = !['available', 'ready'].includes(update.phase);
-        const status = root.querySelector('.update-status');
-        status.textContent = update.message;
-        status.hidden = !update.message;
-
-        if (updateDialog.open) {
-          renderUpdatePrompt(update);
-        } else if (!host.hasAttribute('fullscreen') && !menuOpen) {
-          const key = `${update.phase}:${update.version || ''}`;
-          if (['available', 'ready'].includes(update.phase) && dismissedUpdateKey !== key) {
-            openUpdateDialog();
-          }
-        }
+        applyUpdate(event.detail.update);
       }
       const maximize = root.querySelector('[data-action="maximize"]');
       const label = event.detail.maximized ? 'Restore' : 'Maximize';
@@ -760,7 +783,7 @@
     document.addEventListener('click', event => {
       if (!event.isTrusted || event.button !== 0 || event.defaultPrevented) return;
       const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
-      if (!link || !/^https?:$/.test(link.protocol) || link.origin === location.origin) return;
+      if (!link || !/^https?:$/.test(link.protocol) || allowedOrigins.includes(link.origin)) return;
       event.preventDefault();
       send(`external:${link.href}`);
     });

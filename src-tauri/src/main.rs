@@ -43,6 +43,13 @@ unsafe extern "system" fn fullscreen_subclass(
     _id: usize,
     data: usize,
 ) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(fullscreen_subclass), _id);
+        let state = Arc::from_raw(data as *const desktop::DesktopState);
+        state.notify_edge_watcher();
+        drop(state);
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
     let state = &*(data as *const desktop::DesktopState);
     if msg == WM_WINDOWPOSCHANGING && state.fullscreen_transition.load(Ordering::Acquire) {
         let pos = &mut *(lparam.0 as *mut WINDOWPOS);
@@ -57,8 +64,6 @@ unsafe extern "system" fn fullscreen_subclass(
         && state.fullscreen.load(Ordering::Acquire)
     {
         return LRESULT(0);
-    } else if msg == WM_NCDESTROY {
-        let _ = RemoveWindowSubclass(hwnd, Some(fullscreen_subclass), _id);
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
@@ -71,7 +76,7 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
         desktop::save_layout(window);
     }
     let hwnd = window.hwnd()?;
-    let state = window.state::<desktop::DesktopState>();
+    let state = window.state::<Arc<desktop::DesktopState>>();
     let previous = state.fullscreen.swap(fullscreen, Ordering::AcqRel);
     state.fullscreen_transition.store(true, Ordering::Release);
     unsafe {
@@ -90,6 +95,7 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
         state.fullscreen.store(previous, Ordering::Release);
     }
     state.fullscreen_transition.store(false, Ordering::Release);
+    state.notify_edge_watcher();
     unsafe {
         let disable = BOOL::from(false);
         let _ = DwmSetWindowAttribute(
@@ -142,6 +148,9 @@ fn install_blocking(
         let mut token = 0;
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if !blocker.enabled.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -149,6 +158,9 @@ fn install_blocking(
                 let mut uri = PWSTR::null();
                 request.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
+                if !blocker.should_inspect(&uri) {
+                    return Ok(());
+                }
                 let mut referer = PWSTR::null();
                 let headers = request.Headers()?;
                 let referer_header = if headers.GetHeader(w!("Referer"), &mut referer).is_ok() {
@@ -162,7 +174,7 @@ fn install_blocking(
                     .unwrap_or(HOME);
                 let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                 args.ResourceContext(&mut context)?;
-                if blocker.blocks(&uri, source, request_kind(context)) {
+                if blocker.blocks_inspected(&uri, source, request_kind(context)) {
                     let response = environment.CreateWebResourceResponse(
                         None,
                         204,
@@ -224,10 +236,11 @@ fn main() {
         diagnostics::init(data.join("desktop.log"));
         let settings_dir = if verify { std::env::var_os("EVERGLOW_VERIFY_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| data.clone()) } else { data.clone() };
         std::fs::create_dir_all(&settings_dir)?;
-        app.manage(desktop::DesktopState::load(settings_dir.join("desktop-settings.json")));
+        let desktop_state = Arc::new(desktop::DesktopState::load(settings_dir.join("desktop-settings.json")));
+        app.manage(Arc::clone(&desktop_state));
         let target = if verify && !verify_live { format!("http://127.0.0.1:{}/", blocker::verification_port()) } else { HOME.to_owned() };
-        app.manage(startup::StartupState::new(target));
         let profile = data.join(if verify { format!("verification-profile-{}", std::process::id()) } else { "profile".to_owned() });
+        app.manage(startup::StartupState::new(target, profile.clone(), verify));
         startup::create(app.handle(), &profile, verify)?;
         let cache = data.join("adblock-lists.txt");
         let blocker = Blocker::new(&cache, verify);
@@ -271,9 +284,11 @@ fn main() {
             }
         };
         if let Ok(hwnd) = window.hwnd() {
-            let state = &*window.state::<desktop::DesktopState>() as *const desktop::DesktopState as usize;
+            let raw = Arc::into_raw(Arc::clone(&desktop_state)) as usize;
             unsafe {
-                let _ = SetWindowSubclass(hwnd, Some(fullscreen_subclass), 1, state);
+                if !SetWindowSubclass(hwnd, Some(fullscreen_subclass), 1, raw).as_bool() {
+                    drop(Arc::from_raw(raw as *const desktop::DesktopState));
+                }
             }
         }
         window.hide_menu()?;
@@ -284,7 +299,18 @@ fn main() {
         window.on_window_event(move |event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 desktop::save_layout(&resized_window);
+                resized_window
+                    .state::<Arc<desktop::DesktopState>>()
+                    .notify_edge_watcher();
                 resized_window.app_handle().exit(0);
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+            ) {
+                resized_window
+                    .state::<Arc<desktop::DesktopState>>()
+                    .notify_edge_watcher();
             }
             if matches!(event, tauri::WindowEvent::Resized(_)) {
                 if let Ok(maximized) = resized_window.is_maximized() {

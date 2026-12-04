@@ -1,6 +1,11 @@
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    OnceLock,
+};
 use tauri::{Manager, WebviewWindow};
 static EXTENSION_ID: OnceLock<String> = OnceLock::new();
+static TOGGLE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DESIRED_ENABLED: AtomicBool = AtomicBool::new(true);
 use webview2_com::{
     take_pwstr, BrowserExtensionEnableCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
@@ -35,17 +40,29 @@ fn wait_for_protection(
                     return Ok(());
                 }
                 let mut message = PWSTR::null();
-                if args.TryGetWebMessageAsString(&mut message).is_ok()
-                    && take_pwstr(message) == "everglow-desktop-protection-ready"
-                {
-                    if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
-                        log_error!("Remove protection-ready handler: {err}");
-                    }
-                    if let Err(err) = crate::startup::connect(&window) {
-                        log_error!("Open Everglow: {err}");
+                if args.TryGetWebMessageAsString(&mut message).is_ok() {
+                    let message = take_pwstr(message);
+                    if message == "everglow-desktop-protection-ready" {
+                        if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
+                            log_error!("Remove protection-ready handler: {err}");
+                        }
+                        if let Err(err) = crate::startup::connect(&window) {
+                            log_error!("Open Everglow: {err}");
+                            crate::startup::fail(
+                                window.app_handle(),
+                                "Could not connect to Everglow. Please retry.",
+                            );
+                        }
+                    } else if let Some(detail) =
+                        message.strip_prefix("everglow-desktop-protection-error:")
+                    {
+                        if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
+                            log_error!("Remove protection-ready handler: {err}");
+                        }
+                        log_error!("Protection ready script failed: {detail}");
                         crate::startup::fail(
                             window.app_handle(),
-                            "Could not connect to Everglow. Please retry.",
+                            "Could not initialize protection. Please retry.",
                         );
                     }
                 }
@@ -83,31 +100,49 @@ pub fn install(
                         return Ok(());
                     }
                     let extension = extension.expect("checked extension");
-                    let mut id = PWSTR::null();
-                    extension.Id(&mut id)?;
-                    let _ = EXTENSION_ID.set(take_pwstr(id));
-                    let ready_extension = extension.clone();
-                    let core = core.clone();
-                    let window = window.clone();
-                    // Pausing protection is session-only: restore BOTH layers on next launch.
-                    extension.Enable(
-                        true,
-                        &BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
-                            if let Err(error) = result {
-                                log_error!("Enable protection: {error}");
-                                crate::startup::fail(
-                                    window.app_handle(),
-                                    "Could not enable protection. Please retry.",
-                                );
-                                return Ok(());
-                            }
-                            wait_for_protection(
-                                core.clone(),
-                                ready_extension.clone(),
-                                window.clone(),
-                            )
-                        })),
-                    )?;
+                    let init_result = (|| -> windows::core::Result<()> {
+                        let mut id = PWSTR::null();
+                        extension.Id(&mut id)?;
+                        let _ = EXTENSION_ID.set(take_pwstr(id));
+                        let ready_extension = extension.clone();
+                        let core = core.clone();
+                        let enable_window = window.clone();
+                        // Pausing protection is session-only: restore BOTH layers on next launch.
+                        extension.Enable(
+                            true,
+                            &BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                move |result| {
+                                    if let Err(error) = result {
+                                        log_error!("Enable protection: {error}");
+                                        crate::startup::fail(
+                                            enable_window.app_handle(),
+                                            "Could not enable protection. Please retry.",
+                                        );
+                                        return Ok(());
+                                    }
+                                    if let Err(error) = wait_for_protection(
+                                        core.clone(),
+                                        ready_extension.clone(),
+                                        enable_window.clone(),
+                                    ) {
+                                        log_error!("Wait for protection: {error}");
+                                        crate::startup::fail(
+                                            enable_window.app_handle(),
+                                            "Could not start protection. Please retry.",
+                                        );
+                                    }
+                                    Ok(())
+                                },
+                            )),
+                        )
+                    })();
+                    if let Err(error) = init_result {
+                        log_error!("Initialize protection extension: {error}");
+                        crate::startup::fail(
+                            window.app_handle(),
+                            "Could not load protection. Please retry.",
+                        );
+                    }
                     Ok(())
                 },
             )),
@@ -117,6 +152,8 @@ pub fn install(
 }
 
 pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
+    DESIRED_ENABLED.store(enabled, Ordering::Release);
+    let generation = TOGGLE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let reload_window = window.clone();
     window.with_webview(move |view| unsafe {
         let result = (|| -> windows::core::Result<()> {
@@ -127,32 +164,50 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
                 .cast::<ICoreWebView2Profile7>()?;
             profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(
                 Box::new(move |result, list| {
-                    result?;
-                    if let Some(list) = list {
-                        let mut count = 0;
-                        list.Count(&mut count)?;
-                        for index in 0..count {
-                            let extension = list.GetValueAtIndex(index)?;
-                            let mut id = PWSTR::null();
-                            extension.Id(&mut id)?;
-                            if EXTENSION_ID.get() != Some(&take_pwstr(id)) {
-                                continue;
+                    if TOGGLE_GENERATION.load(Ordering::Acquire) != generation {
+                        return Ok(());
+                    }
+                    let target_enabled = DESIRED_ENABLED.load(Ordering::Acquire);
+                    let step = (|| -> windows::core::Result<()> {
+                        result?;
+                        if let Some(list) = list {
+                            let mut count = 0;
+                            list.Count(&mut count)?;
+                            for index in 0..count {
+                                let extension = list.GetValueAtIndex(index)?;
+                                let mut id = PWSTR::null();
+                                extension.Id(&mut id)?;
+                                if EXTENSION_ID.get() != Some(&take_pwstr(id)) {
+                                    continue;
+                                }
+                                let window = reload_window.clone();
+                                extension.Enable(
+                                    target_enabled,
+                                    &BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                        move |result| {
+                                            if let Err(err) = result {
+                                                log_error!("Toggle extension blocker: {err}");
+                                                return Ok(());
+                                            }
+                                            if TOGGLE_GENERATION.load(Ordering::Acquire)
+                                                != generation
+                                            {
+                                                return Ok(());
+                                            }
+                                            if let Err(err) = window.reload() {
+                                                log_error!("Reload after adblock toggle: {err}");
+                                            }
+                                            Ok(())
+                                        },
+                                    )),
+                                )?;
+                                break;
                             }
-                            let window = reload_window.clone();
-                            extension.Enable(
-                                enabled,
-                                &BrowserExtensionEnableCompletedHandler::create(Box::new(
-                                    move |result| {
-                                        result?;
-                                        if let Err(err) = window.reload() {
-                                            log_error!("Reload after adblock toggle: {err}");
-                                        }
-                                        Ok(())
-                                    },
-                                )),
-                            )?;
-                            break;
                         }
+                        Ok(())
+                    })();
+                    if let Err(err) = step {
+                        log_error!("Toggle extension blocker: {err}");
                     }
                     Ok(())
                 }),

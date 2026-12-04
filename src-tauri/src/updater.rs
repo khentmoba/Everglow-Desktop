@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -63,6 +63,8 @@ impl Drop for BusyGuard {
     }
 }
 
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
+
 fn publish<R: Runtime>(
     app: &AppHandle<R>,
     phase: &'static str,
@@ -70,7 +72,8 @@ fn publish<R: Runtime>(
     progress: Option<u64>,
     message: String,
 ) {
-    *app.state::<UpdateState>()
+    let state = app.state::<UpdateState>();
+    *state
         .status
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Status {
@@ -80,8 +83,12 @@ fn publish<R: Runtime>(
         message,
         action: "check",
     };
+    let status = state.status();
     if let Some(window) = app.get_webview_window("main") {
-        let _ = crate::chrome::sync_window(&window);
+        let _ = window.eval(format!(
+            "window.dispatchEvent(new CustomEvent('everglow-update-state', {{detail:{}}}))",
+            serde_json::json!(status)
+        ));
     }
 }
 
@@ -105,7 +112,12 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
         let _guard = guard;
         let result = match action {
             "download" => download(&app).await,
-            "install" => install(&app),
+            "install" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn_blocking(move || install(&app_clone))
+                    .await
+                    .unwrap_or_else(|err| Err(err.into()))
+            }
             _ => check(&app).await,
         };
         if let Err(error) = result {
@@ -124,11 +136,6 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .is_some()
-        || state
-            .available
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
     {
         return Ok(());
     }
@@ -159,6 +166,10 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
             format!("Desktop {version} is available. Download when you’re ready."),
         );
     } else {
+        *state
+            .available
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         publish(
             app,
             "current",
@@ -191,6 +202,7 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     );
     let mut downloaded = 0_u64;
     let mut last_percent = None;
+    let mut last_emit: Option<Instant> = None;
     let bytes = update
         .download(
             |chunk, total| {
@@ -198,8 +210,13 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
                 let percent = total
                     .filter(|n| *n > 0)
                     .map(|n| (downloaded.saturating_mul(100) / n).min(100));
-                if percent != last_percent || percent.is_none() {
+                let should_emit = match percent {
+                    Some(_) => percent != last_percent,
+                    None => last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE),
+                };
+                if should_emit {
                     last_percent = percent;
+                    last_emit = Some(Instant::now());
                     let progress = percent
                         .map_or_else(|| format!("{} KB", downloaded / 1024), |n| format!("{n}%"));
                     publish(

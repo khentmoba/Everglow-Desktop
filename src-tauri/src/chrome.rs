@@ -25,10 +25,12 @@ use windows::{
 
 const NEAR_POLL: std::time::Duration = std::time::Duration::from_millis(80);
 const FAR_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+const PARKED_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct Reading {
     at_edge: bool,
     over_window: bool,
+    parked: bool,
 }
 
 /// Plain Win32 calls: Tauri's window getters each round-trip to the UI thread.
@@ -37,13 +39,18 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
     let idle = Reading {
         at_edge: false,
         over_window: false,
+        parked: false,
     };
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return None;
         }
         if suppressed || IsIconic(hwnd).as_bool() {
-            return Some(idle);
+            return Some(Reading {
+                at_edge: false,
+                over_window: false,
+                parked: true,
+            });
         }
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_err() {
@@ -59,9 +66,10 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
             return Some(Reading {
                 at_edge: false,
                 over_window: true,
+                parked: false,
             });
         }
-        let scale = f64::from(GetDpiForWindow(hwnd)) / 96.0;
+        let scale = f64::from(GetDpiForWindow(hwnd).max(96)) / 96.0;
         let x = f64::from(cursor.x - origin.x);
         let y = f64::from(cursor.y - origin.y);
         let width = f64::from(client.right - client.left);
@@ -69,6 +77,7 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
         Some(Reading {
             at_edge: x >= 0.0 && x < width && y >= 0.0 && y < height,
             over_window: true,
+            parked: false,
         })
     }
 }
@@ -108,7 +117,9 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
         .state::<Arc<crate::blocker::Blocker>>()
         .enabled
         .load(Ordering::Relaxed);
-    let preferences = window.state::<crate::desktop::DesktopState>().preferences();
+    let preferences = window
+        .state::<Arc<crate::desktop::DesktopState>>()
+        .preferences();
     let update = window.state::<crate::updater::UpdateState>().status();
     let state = serde_json::json!({
         "fullscreen": fullscreen,
@@ -130,22 +141,30 @@ pub fn watch_top_edge(window: &WebviewWindow) {
     std::thread::spawn(move || {
         let mut was_at_edge = false;
         loop {
-            let desktop = window.state::<crate::desktop::DesktopState>();
-            let suppressed = desktop.fullscreen.load(Ordering::Relaxed)
-                || desktop.always_show_titlebar.load(Ordering::Relaxed);
+            let desktop = window.state::<Arc<crate::desktop::DesktopState>>();
+            let suppressed = desktop.fullscreen.load(Ordering::Acquire)
+                || desktop.always_show_titlebar.load(Ordering::Acquire);
             let Some(reading) = read_pointer(HWND(raw as *mut _), was_at_edge, suppressed) else {
                 break;
             };
             if reading.at_edge != was_at_edge {
                 let at_edge = reading.at_edge;
-                if window.eval(format!("window.dispatchEvent(new CustomEvent('everglow-top-edge', {{detail:{at_edge}}}))")).is_err() { break; }
-                was_at_edge = at_edge;
+                if let Err(err) = window.eval(format!(
+                    "window.dispatchEvent(new CustomEvent('everglow-top-edge', {{detail:{at_edge}}}))"
+                )) {
+                    log_error!("Top-edge reveal: {err}");
+                } else {
+                    was_at_edge = at_edge;
+                }
             }
-            std::thread::sleep(if reading.over_window {
+            let wait = if reading.parked {
+                PARKED_POLL
+            } else if reading.over_window {
                 NEAR_POLL
             } else {
                 FAR_POLL
-            });
+            };
+            desktop.wait_edge_watcher(wait);
         }
     });
 }
@@ -179,7 +198,7 @@ pub fn install(
                     "everglow-window:drag" => window.start_dragging(),
                     "everglow-window:state" => sync_window(&window),
                     "everglow-window:settings:titlebar" | "everglow-window:settings:layout" => {
-                        if let Err(error) = window.state::<crate::desktop::DesktopState>().toggle(msg.ends_with(":titlebar")) {
+                        if let Err(error) = window.state::<Arc<crate::desktop::DesktopState>>().toggle(msg.ends_with(":titlebar")) {
                             log_error!("Save desktop settings: {error}");
                             let _ = window.eval("window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not save settings. Please try again.'}))");
                         }
