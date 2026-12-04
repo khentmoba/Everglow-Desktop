@@ -111,11 +111,7 @@ fn cache_is_fresh(cache: &Path, now: std::time::SystemTime) -> bool {
 
 impl Blocker {
     pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
-        let built = if !verify {
-            load_snapshot(cache)
-        } else {
-            None
-        };
+        let built = if !verify { load_snapshot(cache) } else { None };
         let mut initial_snapshot = None;
         let compiled = match built {
             Some(engine) => engine,
@@ -142,7 +138,10 @@ impl Blocker {
                         }
                     }
                 };
-                if !verify && cache.parent().is_some_and(|p| !p.as_os_str().is_empty() && p.exists())
+                if !verify
+                    && cache
+                        .parent()
+                        .is_some_and(|p| !p.as_os_str().is_empty() && p.exists())
                 {
                     initial_snapshot = Some((snapshot_path(cache), engine.serialize()));
                 }
