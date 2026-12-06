@@ -35,12 +35,9 @@ Run all checks locally before opening the PR. Fix any failures before proceeding
    ```
    Validates exact version agreement across `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and `src-tauri/Cargo.lock`.
 
-4. **Native desktop test suite:**
-   ```bash
-   npm test
-   ```
-   (If port `18765` is busy, pass a port override: `EVERGLOW_VERIFY_PORT=19765 npm test`.)
-   Spawns `everglow-desktop.exe --verify` with synthetic pages and checks animation, auto-hide, keyboard shortcuts, window controls, and ad blocking.
+4. **Native desktop test suite (CI only by default):**
+   - Do not run `npm test` locally unless the user explicitly asks: `scripts/test-desktop.mjs` launches visible WebView2 windows and uses global Win32 focus/cursor/mouse input.
+   - Let GitHub Actions (`.github/workflows/desktop-checks.yml`) run `npm test` on the PR. (If explicitly run locally and port `18765` is busy, pass `EVERGLOW_VERIFY_PORT=19765 npm test`.)
 
 5. **Diff hygiene:**
    ```bash

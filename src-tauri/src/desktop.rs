@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::OpenOptions,
+    io::Write,
     path::PathBuf,
     sync::{atomic::Ordering, Arc, Condvar, Mutex},
     time::Duration,
@@ -7,10 +9,18 @@ use std::{
 use tauri::{Manager, WebviewWindow};
 use webview2_com::{ClearBrowsingDataCompletedHandler, Microsoft::Web::WebView2::Win32::*};
 use windows::{
-    core::Interface,
-    Win32::UI::WindowsAndMessaging::{
-        GetWindowPlacement, SetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
-        WPF_RESTORETOMAXIMIZED,
+    core::{w, Interface, HSTRING, PCWSTR},
+    Win32::{
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::{
+                GetWindowPlacement, SetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+                WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+            },
+        },
     },
 };
 
@@ -19,6 +29,8 @@ use windows::{
 pub struct Preferences {
     pub always_show_titlebar: bool,
     pub remember_layout: bool,
+    pub always_on_top: bool,
+    pub hardware_acceleration: bool,
     pub layout: Option<Layout>,
 }
 
@@ -27,9 +39,19 @@ impl Default for Preferences {
         Self {
             always_show_titlebar: false,
             remember_layout: true,
+            always_on_top: false,
+            hardware_acceleration: true,
             layout: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum Setting {
+    Titlebar,
+    Layout,
+    AlwaysOnTop,
+    HardwareAcceleration,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -101,28 +123,33 @@ impl DesktopState {
         Ok(())
     }
 
-    pub fn toggle(&self, titlebar: bool) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn toggle(&self, setting: Setting) -> Result<Preferences, Box<dyn std::error::Error>> {
         let mut preferences = self
             .preferences
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut next = preferences.clone();
-        if titlebar {
-            next.always_show_titlebar = !next.always_show_titlebar;
-        } else {
-            next.remember_layout = !next.remember_layout;
+        match setting {
+            Setting::Titlebar => next.always_show_titlebar = !next.always_show_titlebar,
+            Setting::Layout => next.remember_layout = !next.remember_layout,
+            Setting::AlwaysOnTop => next.always_on_top = !next.always_on_top,
+            Setting::HardwareAcceleration => {
+                next.hardware_acceleration = !next.hardware_acceleration;
+            }
         }
         self.write(&next)?;
-        self.always_show_titlebar.store(
-            next.always_show_titlebar,
-            std::sync::atomic::Ordering::Release,
-        );
-        *preferences = next;
+        if matches!(setting, Setting::Titlebar) {
+            self.always_show_titlebar.store(
+                next.always_show_titlebar,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        *preferences = next.clone();
         drop(preferences);
-        if titlebar {
+        if matches!(setting, Setting::Titlebar) {
             self.notify_edge_watcher();
         }
-        Ok(())
+        Ok(next)
     }
 }
 
@@ -342,6 +369,47 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
     result
 }
 
+pub fn open_log_folder(verify: bool) {
+    let Some(dir) = crate::diagnostics::log_dir() else {
+        return;
+    };
+    if verify {
+        if let Some(verify_dir) = std::env::var_os("EVERGLOW_VERIFY_DATA_DIR") {
+            let _ = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(PathBuf::from(verify_dir).join("open-log-folder.txt"))
+                .and_then(|mut file| writeln!(file, "{}", dir.display()));
+        }
+        return;
+    }
+    std::thread::spawn(move || {
+        let target = HSTRING::from(dir.as_os_str());
+        let launched = unsafe {
+            let com_initialized =
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            let result = ShellExecuteW(
+                None,
+                w!("open"),
+                &target,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if com_initialized {
+                CoUninitialize();
+            }
+            result
+        };
+        if launched.0 as isize <= 32 {
+            log_error!(
+                "Open log folder: ShellExecute returned {}",
+                launched.0 as isize
+            );
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +463,37 @@ mod tests {
         let preferences: Preferences = serde_json::from_str("{}").unwrap();
         assert!(preferences.remember_layout);
         assert!(!preferences.always_show_titlebar);
+        assert!(!preferences.always_on_top);
+        assert!(preferences.hardware_acceleration);
         assert!(serde_json::from_str::<Preferences>("{\"rememberLayout\":\"yes\"}").is_err());
+    }
+
+    #[test]
+    fn toggle_persists_all_desktop_preferences() {
+        let dir = std::env::temp_dir().join(format!("everglow-prefs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop-settings.json");
+        let state = DesktopState::load(path.clone());
+        assert!(
+            state
+                .toggle(Setting::Titlebar)
+                .unwrap()
+                .always_show_titlebar
+        );
+        assert!(!state.toggle(Setting::Layout).unwrap().remember_layout);
+        assert!(state.toggle(Setting::AlwaysOnTop).unwrap().always_on_top);
+        assert!(
+            !state
+                .toggle(Setting::HardwareAcceleration)
+                .unwrap()
+                .hardware_acceleration
+        );
+        let reloaded = DesktopState::load(path).preferences();
+        assert!(reloaded.always_show_titlebar);
+        assert!(!reloaded.remember_layout);
+        assert!(reloaded.always_on_top);
+        assert!(!reloaded.hardware_acceleration);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
