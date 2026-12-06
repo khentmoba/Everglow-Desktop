@@ -254,6 +254,18 @@ try {
   const setting = name => evaluate(`document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=${name}]').click(); true`);
   await setting('titlebar');
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar), 'Title-bar preference must persist');
+  await setting('always-on-top');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysOnTop === true), 'Always-on-top preference must persist');
+  await setting('always-on-top');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysOnTop === false), 'Always-on-top preference toggles off');
+  await setting('hardware-acceleration');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).hardwareAcceleration === false), 'Hardware-acceleration preference must persist');
+  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent"), 'Restart Everglow to apply hardware acceleration changes.');
+  await setting('hardware-acceleration');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).hardwareAcceleration === true), 'Hardware-acceleration preference toggles back on');
+  assert.match(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.protection-stats').textContent"), /^[1-9]\d* requests blocked · \d+ popups stopped$/, 'Settings displays live protection stats');
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.open-logs').click(); true");
+  assert(await until(() => existsSync(resolve(settingsDir, 'open-log-folder.txt')) && readFileSync(resolve(settingsDir, 'open-log-folder.txt'), 'utf8').trim().length > 0), 'Open log folder records log directory in verification mode');
   await evaluate("document.cookie='session_probe=preserved; path=/'; localStorage.setItem('session_probe','preserved'); true");
   await evaluate("fetch('/cache-probe').then(r=>r.text())");
   await evaluate("fetch('/cache-probe').then(r=>r.text())");

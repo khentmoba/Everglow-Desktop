@@ -325,6 +325,8 @@
         .setting small { display:block; margin-top:4px; color:#b2b2b8; font-size:13px; }
         .settings h3 { margin:24px 0 4px; font-size:14px; font-weight:600; }
         .settings p { margin:0 0 12px; color:#b2b2b8; font-size:13px; }
+        .settings .protection-stats { margin:0 0 12px; color:#dedee3; font-size:13px; font-weight:500; }
+        .settings .settings-actions { display:flex; flex-wrap:wrap; gap:8px; }
         .settings button { min-height:36px; padding:7px 14px; border:0; border-radius:6px; font:600 13px 'Segoe UI',system-ui,sans-serif; background:#303035; color:#f5f5f7; cursor:pointer; }
         .settings button:hover { background:#404047; }
         .settings button:disabled { opacity:.5; cursor:default; }
@@ -364,9 +366,15 @@
         <p class="version">Everglow Desktop __VERSION__</p>
         <label class="setting"><input type="checkbox" name="titlebar"><span><strong>Always show title bar</strong><small>Keep window controls visible over the page. Fullscreen stays distraction-free.</small></span></label>
         <label class="setting"><input type="checkbox" name="layout"><span><strong>Remember window layout</strong><small>Reopen at your last size and position, including maximized windows.</small></span></label>
-        <h3>Cached files</h3>
+        <label class="setting"><input type="checkbox" name="always-on-top"><span><strong>Always on top</strong><small>Keep Everglow above other windows while you work or browse.</small></span></label>
+        <label class="setting"><input type="checkbox" name="hardware-acceleration"><span><strong>Hardware acceleration</strong><small>Use GPU acceleration for video. Turn off and restart if you see black screens or stuttering.</small></span></label>
+        <h3>Protection &amp; maintenance</h3>
+        <p class="protection-stats">0 requests blocked · 0 popups stopped</p>
         <p>Clear downloaded page files if something looks out of date. Your sign-in and saved site data stay in place.</p>
-        <button type="button" class="clear-cache">Clear cached files</button>
+        <div class="settings-actions">
+          <button type="button" class="clear-cache">Clear cached files</button>
+          <button type="button" class="open-logs">Open log folder</button>
+        </div>
         <p class="feedback" role="status" aria-live="polite"></p>
         <footer><button type="button" class="settings-done">Done</button></footer>
       </dialog>
@@ -593,6 +601,7 @@
     };
     const openSettings = () => {
       closeMenu();
+      send('state');
       if (!settings.open) settings.showModal();
     };
     root.querySelector('.settings-done').addEventListener('click', () => settings.close());
@@ -606,12 +615,14 @@
       if (event.target.matches('input')) send(`settings:${event.target.name}`);
     });
     root.querySelector('.clear-cache').addEventListener('click', () => send('settings:clear-cache'));
+    root.querySelector('.open-logs').addEventListener('click', () => send('settings:open-logs'));
     window.addEventListener('everglow-open-settings', openSettings);
     window.addEventListener('everglow-open-menu', () => { open(); openMenu(); menuBtn.focus(); });
     window.addEventListener('everglow-cache-status', event => {
       root.querySelector('.feedback').textContent = event.detail;
       root.querySelector('.clear-cache').disabled = event.detail.startsWith('Clearing');
     });
+    window.addEventListener('everglow-settings-status', event => { root.querySelector('.feedback').textContent = event.detail; });
     window.addEventListener('everglow-settings-error', event => { root.querySelector('.feedback').textContent = event.detail; });
 
     host.addEventListener('pointerenter', open);
@@ -734,7 +745,13 @@
         pinned = event.detail.preferences.alwaysShowTitlebar;
         root.querySelector('[name="titlebar"]').checked = pinned;
         root.querySelector('[name="layout"]').checked = event.detail.preferences.rememberLayout;
+        root.querySelector('[name="always-on-top"]').checked = Boolean(event.detail.preferences.alwaysOnTop);
+        root.querySelector('[name="hardware-acceleration"]').checked = event.detail.preferences.hardwareAcceleration !== false;
         if (pinned) open(); else scheduleHide();
+      }
+      if (event.detail.stats) {
+        const { blocked = 0, popups = 0 } = event.detail.stats;
+        root.querySelector('.protection-stats').textContent = `${blocked} requests blocked · ${popups} popups stopped`;
       }
       if (event.detail.update) {
         applyUpdate(event.detail.update);

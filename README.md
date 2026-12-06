@@ -1,6 +1,6 @@
 # Everglow Desktop
 
-Windows Tauri 2 app loading https://everglow-1c6db.web.app/ in its own window. Current release: 0.6.0.
+Windows Tauri 2 app loading https://everglow-1c6db.web.app/ in its own window. Current release: 0.6.1.
 
 ## Use
 Open **Everglow Desktop** on the desktop or Start menu. Sign in normally; this app has its own persistent browser profile and does not borrow browser cookies.
@@ -11,15 +11,15 @@ Menu: **Everglow â†’ Block ads and trackers** pauses/resumes both blocking 
 
 ## Desktop preferences and recovery
 
-**Everglow > Desktop settings** contains **Always show title bar**, **Remember window layout**, and **Clear cached files**. Preferences apply immediately and survive restarts. The pinned title bar stays over the page and still hides in fullscreen. Cache clearing removes only WebView2's disk cache; cookies, local storage, and sign-in data remain intact.
+**Everglow > Desktop settings** contains **Always show title bar**, **Remember window layout**, **Always on top**, **Hardware acceleration**, live blocked/popup counts, **Clear cached files**, and **Open log folder**. Preferences apply immediately (except hardware acceleration, which takes effect after restart) and survive restarts. The pinned title bar stays over the page and still hides in fullscreen. Cache clearing removes only WebView2's disk cache; cookies, local storage, and sign-in data remain intact.
 
 Window layout is remembered by default, including the normal window bounds behind a maximized window. Saved bounds are fitted into an available monitor's work area if a display was disconnected or resized. Fullscreen is not restored. Turning off remembered layout returns future launches to the default window size.
 
 Opening the shortcut again restores and focuses the existing window. During startup or a connection failure, it brings the recovery window forward instead. A visible local startup screen appears while protection initializes; failed initialization, unsuccessful navigation, HTTP errors, and a 30-second startup timeout offer **Retry** and **Close Everglow**. Retry reconnects after protection is ready, or restarts initialization if it failed. Remote pages still cannot load before protection is installed. Failures are also appended to `%LOCALAPPDATA%\com.everglow.desktop\desktop.log`, and the recovery screen shows the latest one.
 
 ## Blocking
-- Brave's open-source `adblock-rust` matcher with bundled EasyList and EasyPrivacy.
-- The native lists refresh over HTTPS on every normal launch; failed downloads retain the last usable rules.
+- Brave's open-source `adblock-rust` matcher with a build-time precompiled EasyList and EasyPrivacy snapshot.
+- The native lists refresh over HTTPS at most once every 24 hours using conditional `ETag`/`Last-Modified` requests; unchanged lists skip downloading, and failed downloads retain the last usable rules. Stale versioned snapshots are pruned automatically.
 - uBlock Origin Lite **Complete** mode adds generic/site-specific cosmetic filtering, procedural filtering, scriptlets and resource replacements.
 - Native interception covers document/iframe/service-worker/shared-worker request sources.
 - Only our bundled extension is enabled/disabled by the menu, not WebView2's built-in PDF extension.

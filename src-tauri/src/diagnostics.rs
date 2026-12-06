@@ -53,3 +53,12 @@ pub fn record(message: &str) {
 pub fn last_error() -> Option<String> {
     LOG.get()?.lock().ok()?.last.clone()
 }
+
+pub fn log_dir() -> Option<PathBuf> {
+    LOG.get()?
+        .lock()
+        .ok()?
+        .path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+}

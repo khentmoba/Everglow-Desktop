@@ -207,8 +207,11 @@ fn create_window(app: &AppHandle, profile: &std::path::Path, verify: bool) -> ta
             )
         })
         .on_page_load(|window, _| sync(window.app_handle()));
-    if verify {
-        let args = crate::blocker::verify_browser_args();
+    let hardware_acceleration = app
+        .state::<Arc<crate::desktop::DesktopState>>()
+        .preferences()
+        .hardware_acceleration;
+    if let Some(args) = crate::blocker::browser_args(verify, hardware_acceleration) {
         builder = builder.additional_browser_args(&args);
     }
     let window = builder.build()?;
@@ -338,6 +341,11 @@ pub fn install(
             state.generation.fetch_add(1, Ordering::AcqRel);
             if !state.opened.swap(true, Ordering::AcqRel) {
                 if let Err(error) = crate::desktop::restore_layout(&window) { log_error!("Restore layout: {error}"); }
+                if window.state::<Arc<crate::desktop::DesktopState>>().preferences().always_on_top {
+                    if let Err(error) = window.set_always_on_top(true) {
+                        log_error!("Restore always on top: {error}");
+                    }
+                }
             }
             let _ = window.show();
             if let Some(startup) = window.app_handle().get_webview_window("startup") {

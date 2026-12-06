@@ -113,10 +113,12 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
     let fullscreen = window.is_fullscreen()?;
     let maximized = window.is_maximized()?;
     let title = window.title()?;
-    let adblock = window
-        .state::<Arc<crate::blocker::Blocker>>()
-        .enabled
-        .load(Ordering::Relaxed);
+    let blocker = window.state::<Arc<crate::blocker::Blocker>>();
+    let adblock = blocker.enabled.load(Ordering::Relaxed);
+    let stats = serde_json::json!({
+        "blocked": blocker.blocked.load(Ordering::Relaxed),
+        "popups": blocker.popups.load(Ordering::Relaxed),
+    });
     let preferences = window
         .state::<Arc<crate::desktop::DesktopState>>()
         .preferences();
@@ -126,6 +128,7 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
         "maximized": maximized,
         "title": title,
         "adblock": adblock,
+        "stats": stats,
         "preferences": preferences,
         "update": update
     });
@@ -197,14 +200,58 @@ pub fn install(
                 let result = match msg.as_str() {
                     "everglow-window:drag" => window.start_dragging(),
                     "everglow-window:state" => sync_window(&window),
-                    "everglow-window:settings:titlebar" | "everglow-window:settings:layout" => {
-                        if let Err(error) = window.state::<Arc<crate::desktop::DesktopState>>().toggle(msg.ends_with(":titlebar")) {
-                            log_error!("Save desktop settings: {error}");
-                            let _ = window.eval("window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not save settings. Please try again.'}))");
+                    "everglow-window:settings:titlebar"
+                    | "everglow-window:settings:layout"
+                    | "everglow-window:settings:always-on-top"
+                    | "everglow-window:settings:hardware-acceleration" => {
+                        let setting = match msg.as_str() {
+                            "everglow-window:settings:titlebar" => crate::desktop::Setting::Titlebar,
+                            "everglow-window:settings:layout" => crate::desktop::Setting::Layout,
+                            "everglow-window:settings:always-on-top" => {
+                                crate::desktop::Setting::AlwaysOnTop
+                            }
+                            _ => crate::desktop::Setting::HardwareAcceleration,
+                        };
+                        match window
+                            .state::<Arc<crate::desktop::DesktopState>>()
+                            .toggle(setting)
+                        {
+                            Ok(prefs) => {
+                                if matches!(setting, crate::desktop::Setting::AlwaysOnTop) {
+                                    if let Err(error) =
+                                        window.set_always_on_top(prefs.always_on_top)
+                                    {
+                                        log_error!("Set always on top: {error}");
+                                        let _ = window
+                                            .state::<Arc<crate::desktop::DesktopState>>()
+                                            .toggle(setting);
+                                        let _ = window.eval(
+                                            "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update Always on top. Please try again.'}))",
+                                        );
+                                    }
+                                } else if matches!(
+                                    setting,
+                                    crate::desktop::Setting::HardwareAcceleration
+                                ) {
+                                    let _ = window.eval(
+                                        "window.dispatchEvent(new CustomEvent('everglow-settings-status', {detail:'Restart Everglow to apply hardware acceleration changes.'}))",
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                log_error!("Save desktop settings: {error}");
+                                let _ = window.eval(
+                                    "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not save settings. Please try again.'}))",
+                                );
+                            }
                         }
                         sync_window(&window)
-                    },
+                    }
                     "everglow-window:settings:clear-cache" => crate::desktop::clear_cache(&window),
+                    "everglow-window:settings:open-logs" => {
+                        crate::desktop::open_log_folder(verify);
+                        Ok(())
+                    }
                     "everglow-window:minimize" => window.minimize(),
                     "everglow-window:maximize" => window.is_maximized().and_then(|maximized| {
                         if maximized {

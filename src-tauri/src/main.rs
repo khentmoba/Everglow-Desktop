@@ -109,6 +109,11 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
     if !fullscreen {
         let _ = window
             .eval("if (document.fullscreenElement) document.exitFullscreen().catch(() => {})");
+        if state.preferences().always_on_top {
+            if let Err(error) = window.set_always_on_top(true) {
+                log_error!("Reapply always on top: {error}");
+            }
+        }
     }
     chrome::sync_window(window)
 }
@@ -139,12 +144,15 @@ fn install_blocking(
         let core = view.controller().CoreWebView2()?;
         let environment = view.environment();
         // Include child frames, service workers and shared workers, not only the top page.
-        core.cast::<ICoreWebView2_22>()?
-            .AddWebResourceRequestedFilterWithRequestSourceKinds(
-                w!("*"),
+        // Only http/https requests need inspection; skip data:, blob:, and extension URIs in WebView2.
+        let core_22 = core.cast::<ICoreWebView2_22>()?;
+        for pattern in [w!("http://*"), w!("https://*")] {
+            core_22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                pattern,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                 COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
             )?;
+        }
         let mut token = 0;
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -271,8 +279,9 @@ fn main() {
             .on_page_load(|window, _| { let _ = chrome::sync_window(&window); })
             .data_directory(profile)
             .on_navigation(move |url| allow_navigation(url, verify));
-        if verify {
-            let args = blocker::verify_browser_args();
+        if let Some(args) =
+            blocker::browser_args(verify, desktop_state.preferences().hardware_acceleration)
+        {
             builder = builder.additional_browser_args(&args);
         }
         let window = match builder.build() {
