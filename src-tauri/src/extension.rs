@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    OnceLock,
+    Arc, OnceLock,
 };
 use tauri::{Manager, WebviewWindow};
 static EXTENSION_ID: OnceLock<String> = OnceLock::new();
@@ -26,6 +26,10 @@ fn wait_for_protection(
         let ready_core = core.clone();
         let mut token = 0;
         // Each startup installs one handler, removed after its single-use ready message.
+        // `settled` lets the timeout below win exactly once if the ready page never answers.
+        let settled = Arc::new(AtomicBool::new(false));
+        let settled_handler = Arc::clone(&settled);
+        let timeout_app = window.app_handle().clone();
         let handler_token = std::rc::Rc::new(std::cell::Cell::new(0));
         let remove_token = handler_token.clone();
         core.add_WebMessageReceived(
@@ -43,6 +47,9 @@ fn wait_for_protection(
                 if args.TryGetWebMessageAsString(&mut message).is_ok() {
                     let message = take_pwstr(message);
                     if message == "everglow-desktop-protection-ready" {
+                        if settled_handler.swap(true, Ordering::AcqRel) {
+                            return Ok(());
+                        }
                         if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
                             log_error!("Remove protection-ready handler: {err}");
                         }
@@ -56,6 +63,9 @@ fn wait_for_protection(
                     } else if let Some(detail) =
                         message.strip_prefix("everglow-desktop-protection-error:")
                     {
+                        if settled_handler.swap(true, Ordering::AcqRel) {
+                            return Ok(());
+                        }
                         if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
                             log_error!("Remove protection-ready handler: {err}");
                         }
@@ -71,6 +81,16 @@ fn wait_for_protection(
             &mut token,
         )?;
         handler_token.set(token);
+        // The generic 30-second startup watchdog remains a backstop, but a protection
+        // handshake that never answers gets its own message instead of a silent hang.
+        let timeout_settled = Arc::clone(&settled);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            if !timeout_settled.swap(true, Ordering::AcqRel) {
+                log_error!("Protection did not signal readiness within 15 seconds");
+                crate::startup::fail(&timeout_app, "Protection did not start. Please retry.");
+            }
+        });
         core.Navigate(&HSTRING::from(ready_url))?;
     }
     Ok(())
@@ -173,6 +193,7 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
                         if let Some(list) = list {
                             let mut count = 0;
                             list.Count(&mut count)?;
+                            let mut found = false;
                             for index in 0..count {
                                 let extension = list.GetValueAtIndex(index)?;
                                 let mut id = PWSTR::null();
@@ -201,7 +222,11 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
                                         },
                                     )),
                                 )?;
+                                found = true;
                                 break;
+                            }
+                            if !found {
+                                log_error!("Toggle extension blocker: extension is not loaded yet");
                             }
                         }
                         Ok(())

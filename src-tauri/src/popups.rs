@@ -6,7 +6,8 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use url::Url;
 use webview2_com::NewWindowRequestedEventHandler;
@@ -23,6 +24,25 @@ use windows::{
 fn web_url(uri: &str) -> Option<Url> {
     let url = Url::parse(uri).ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// Any script on the trusted page can send the external-link message (see below), so the
+/// native side rate-limits real handoffs: a misbehaving page cannot spam browser launches,
+/// while deliberate clicks (human-paced) are unaffected.
+const EXTERNAL_COOLDOWN: Duration = Duration::from_millis(750);
+static LAST_EXTERNAL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn claim_external_slot(now: Instant) -> bool {
+    claim_external_slot_at(LAST_EXTERNAL.get_or_init(|| Mutex::new(None)), now)
+}
+
+fn claim_external_slot_at(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < EXTERNAL_COOLDOWN) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 pub fn install(
@@ -52,6 +72,9 @@ pub fn install(
 pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
     let Some(url) = web_url(uri) else { return };
     if blocker.blocks(url.as_str(), source, "popup") {
+        return;
+    }
+    if !claim_external_slot(Instant::now()) {
         return;
     }
     if verify {
@@ -96,7 +119,11 @@ pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::web_url;
+    use super::{claim_external_slot_at, web_url};
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn only_web_links_leave_the_app() {
@@ -111,5 +138,21 @@ mod tests {
         ] {
             assert!(web_url(uri).is_none(), "{uri}");
         }
+    }
+
+    #[test]
+    fn external_handoffs_are_rate_limited() {
+        let last = Mutex::new(None);
+        let now = Instant::now();
+        assert!(claim_external_slot_at(&last, now));
+        assert!(!claim_external_slot_at(&last, now));
+        assert!(!claim_external_slot_at(
+            &last,
+            now + Duration::from_millis(700)
+        ));
+        assert!(claim_external_slot_at(
+            &last,
+            now + Duration::from_millis(800)
+        ));
     }
 }

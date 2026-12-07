@@ -813,7 +813,7 @@
     document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); });
     // A real click on a link to another site goes to the default browser; the app never leaves Everglow.
     document.addEventListener('click', event => {
-      if (!event.isTrusted || event.button !== 0 || event.defaultPrevented) return;
+      if (!event.isTrusted || (event.button !== 0 && event.button !== 1) || event.defaultPrevented) return;
       const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
       if (!link || !/^https?:$/.test(link.protocol) || allowedOrigins.includes(link.origin)) return;
       event.preventDefault();

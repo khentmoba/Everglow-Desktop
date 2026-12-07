@@ -307,6 +307,11 @@ fn main() {
         window.hide_menu()?;
         chrome::watch_top_edge(&window);
         let resized_window = window.clone();
+        // Layout persists on close, but a crash or kill would lose the last move/resize.
+        // Debounce saves while dragging; GetWindowPlacement is safe off the UI thread
+        // (the updater already saves layout from a blocking thread).
+        let layout_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let move_generation = Arc::clone(&layout_generation);
         // Resize fires continuously while dragging; the page only tracks the maximized flag, so sync on change.
         let maximized_seen = std::sync::atomic::AtomicBool::new(false);
         window.on_window_event(move |event| {
@@ -319,11 +324,25 @@ fn main() {
             }
             if matches!(
                 event,
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Focused(_)
             ) {
                 resized_window
                     .state::<Arc<desktop::DesktopState>>()
                     .notify_edge_watcher();
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            ) {
+                let generation = move_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                let debounce_window = resized_window.clone();
+                let debounce_generation = Arc::clone(&move_generation);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if debounce_generation.load(Ordering::Acquire) == generation {
+                        desktop::save_layout(&debounce_window);
+                    }
+                });
             }
             if matches!(event, tauri::WindowEvent::Resized(_)) {
                 if let Ok(maximized) = resized_window.is_maximized() {
