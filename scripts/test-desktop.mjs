@@ -541,7 +541,8 @@ try {
 
   // The app fits saved bounds into the work area on restore. Use a small position that fits
   // every CI display so the exact-bounds assertion below is not a screen-size dependency.
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true });
+  assert(await untilNative(() => { const s = windowState(); return s.left === 20 && s.top === 20 && s.width === 700 && s.height === 620; }, 5000), `Window placed before saving bounds: ${JSON.stringify(windowState())}`);
   const savedBounds = windowState();
   await clickControl('maximize');
   const maximizedBeforeClose = await untilNative(() => windowState().maximized, 5000);
