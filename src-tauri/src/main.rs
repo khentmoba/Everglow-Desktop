@@ -5,6 +5,7 @@ mod actions;
 mod blocker;
 mod chrome;
 mod desktop;
+mod downloads;
 mod extension;
 mod origins;
 mod popups;
@@ -213,6 +214,67 @@ fn install_blocking(
     Ok(())
 }
 
+/// The native Everglow menu and the shared controls handle for the in-page title bar.
+/// Zoom items carry no native accelerators: the page script owns Ctrl/+/-/0 keys while
+/// the webview is focused, which is always.
+fn everglow_menu(
+    app: &tauri::AppHandle,
+    blocker: &Arc<Blocker>,
+) -> tauri::Result<(Menu<tauri::Wry>, Submenu<tauri::Wry>, actions::Controls)> {
+    let adblock = CheckMenuItem::with_id(
+        app,
+        "adblock",
+        "Block ads and trackers",
+        true,
+        true,
+        Some("Ctrl+Shift+B"),
+    )?;
+    let controls = actions::Controls {
+        blocker: Arc::clone(blocker),
+        adblock: adblock.clone(),
+    };
+    let home = MenuItem::with_id(app, "home", "Home", true, Some("Alt+Home"))?;
+    let reload = MenuItem::with_id(app, "reload", "Refresh Everglow", true, Some("Ctrl+R"))?;
+    let fullscreen = MenuItem::with_id(app, "fullscreen", "Fullscreen", true, Some("F11"))?;
+    let zoom_in = MenuItem::with_id(app, "zoom_in", "Zoom In", true, None::<&str>)?;
+    let zoom_out = MenuItem::with_id(app, "zoom_out", "Zoom Out", true, None::<&str>)?;
+    let zoom_reset = MenuItem::with_id(app, "zoom_reset", "Actual Size", true, None::<&str>)?;
+    let status = MenuItem::with_id(app, "status", "Protection status", true, None::<&str>)?;
+    let check_updates = MenuItem::with_id(
+        app,
+        "check_updates",
+        "Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
+    let settings = MenuItem::with_id(app, "settings", "Desktop settings…", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let separator2 = PredefinedMenuItem::separator(app)?;
+    let quit = PredefinedMenuItem::quit(app, Some("Close Everglow"))?;
+    let submenu = Submenu::with_items(
+        app,
+        "Everglow",
+        true,
+        &[
+            &home,
+            &reload,
+            &fullscreen,
+            &zoom_in,
+            &zoom_out,
+            &zoom_reset,
+            &separator,
+            &adblock,
+            &status,
+            &check_updates,
+            &settings,
+            &separator2,
+            &quit,
+        ],
+    )?;
+    let menu = Menu::with_items(app, &[&submenu])?;
+    Ok((menu, submenu, controls))
+}
+
 fn main() {
     // Verification uses fake local pages and a separate profile; normal runs expose no debug port.
     let verify_live = std::env::args().any(|arg| arg == "--verify-live");
@@ -257,19 +319,7 @@ fn main() {
         let cache = data.join("adblock-lists.txt");
         let blocker = Blocker::new(&cache, verify);
         app.manage(Arc::clone(&blocker));
-        let adblock = CheckMenuItem::with_id(app, "adblock", "Block ads and trackers", true, true, Some("Ctrl+Shift+B"))?;
-        let controls = actions::Controls { blocker: Arc::clone(&blocker), adblock: adblock.clone() };
-        let home = MenuItem::with_id(app, "home", "Home", true, Some("Alt+Home"))?;
-        let reload = MenuItem::with_id(app, "reload", "Refresh Everglow", true, Some("Ctrl+R"))?;
-        let fullscreen = MenuItem::with_id(app, "fullscreen", "Fullscreen", true, Some("F11"))?;
-        let status = MenuItem::with_id(app, "status", "Protection status", true, None::<&str>)?;
-        let check_updates = MenuItem::with_id(app, "check_updates", "Check for Updates…", true, None::<&str>)?;
-        let settings = MenuItem::with_id(app, "settings", "Desktop settings…", true, None::<&str>)?;
-        let separator = PredefinedMenuItem::separator(app)?;
-        let separator2 = PredefinedMenuItem::separator(app)?;
-        let quit = PredefinedMenuItem::quit(app, Some("Close Everglow"))?;
-        let submenu = Submenu::with_items(app, "Everglow", true, &[&home, &reload, &fullscreen, &separator, &adblock, &status, &check_updates, &settings, &separator2, &quit])?;
-        let menu = Menu::with_items(app, &[&submenu])?;
+        let (menu, submenu, controls) = everglow_menu(app.handle(), &blocker)?;
         let extension_path = if cfg!(debug_assertions) {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ubol")
         } else { app.path().resource_dir()?.join("ubol") };
@@ -363,6 +413,7 @@ fn main() {
         let app_handle = app.handle().clone();
         let install_controls = controls.clone();
         let popup_blocker = Arc::clone(&blocker);
+        let downloads_fallback = data.clone();
         window.with_webview(move |view| {
             if let Err(err) = chrome::install(&view, start_window.clone(), submenu, install_controls, verify) {
                 log_error!("Unable to install desktop top bar: {err}");
@@ -384,6 +435,11 @@ fn main() {
             if let Err(err) = popups::install(&view, popup_blocker) {
                 log_error!("Unable to route new windows: {err}");
                 startup::fail(&app_handle, "Could not enable protection. Please retry.");
+                return;
+            }
+            if let Err(err) = downloads::install(&view, start_window.clone(), verify, downloads_fallback) {
+                log_error!("Unable to handle downloads: {err}");
+                startup::fail(&app_handle, "Could not prepare downloads. Please retry.");
                 return;
             }
             if let Err(err) = startup::install(&view, start_window.clone(), verify) {

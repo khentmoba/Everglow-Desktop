@@ -44,6 +44,17 @@ mod tests {
         assert!(allows_host(&home));
         assert!(allows_origin(&home));
         assert!(allows_origin(&Url::parse(ALTERNATE).unwrap()));
+        // HOSTS is spelled out separately from ORIGINS; keep the two in sync.
+        let origin_hosts: Vec<String> = ORIGINS
+            .iter()
+            .filter_map(|origin| Url::parse(origin).ok())
+            .filter_map(|url| url.host_str().map(str::to_owned))
+            .collect();
+        assert_eq!(HOSTS.len(), origin_hosts.len());
+        assert!(HOSTS
+            .iter()
+            .zip(&origin_hosts)
+            .all(|(host, origin_host)| *host == origin_host));
 
         assert!(!allows_host(
             &Url::parse("https://everglow-1c6db.web.app.evil.test/").unwrap()

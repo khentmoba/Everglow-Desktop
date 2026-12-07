@@ -14,6 +14,9 @@ pub enum Action {
     Home,
     Reload,
     Fullscreen,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     Adblock,
     Status,
     CheckUpdates,
@@ -26,6 +29,9 @@ impl Action {
             "home" => Self::Home,
             "reload" => Self::Reload,
             "fullscreen" => Self::Fullscreen,
+            "zoom_in" => Self::ZoomIn,
+            "zoom_out" => Self::ZoomOut,
+            "zoom_reset" => Self::ZoomReset,
             "adblock" => Self::Adblock,
             "status" => Self::Status,
             "check_updates" => Self::CheckUpdates,
@@ -54,6 +60,18 @@ pub fn run(
         Action::Fullscreen => window
             .is_fullscreen()
             .and_then(|value| set_fullscreen(window, !value)),
+        Action::ZoomIn => {
+            chrome::adjust_zoom(window, Some(true));
+            Ok(())
+        }
+        Action::ZoomOut => {
+            chrome::adjust_zoom(window, Some(false));
+            Ok(())
+        }
+        Action::ZoomReset => {
+            chrome::adjust_zoom(window, None);
+            Ok(())
+        }
         Action::Adblock => {
             let enabled = !controls.blocker.enabled.load(Ordering::Relaxed);
             controls.blocker.enabled.store(enabled, Ordering::Relaxed);
