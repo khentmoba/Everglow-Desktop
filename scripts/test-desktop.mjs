@@ -560,8 +560,11 @@ try {
   nativeHandle = windowState().handle;
   assert.equal(windowState().maximized, true, 'Relaunch restores maximized state');
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true });
-  const restoredBounds = windowState();
-  for (const field of ['left', 'top', 'width', 'height']) assert.equal(restoredBounds[field], savedBounds[field], `Relaunch restores ${field}`);
+  const boundsMatch = () => {
+    const restored = windowState();
+    return ['left', 'top', 'width', 'height'].every(field => restored[field] === savedBounds[field]);
+  };
+  assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
   await setting('titlebar');
   await delay(100);
