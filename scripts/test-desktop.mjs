@@ -544,12 +544,13 @@ try {
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620'], { windowsHide: true });
   const savedBounds = windowState();
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true });
+  assert(await untilNative(() => windowState().maximized, 5000), 'Window maximized before close');
   await clickControl('close');
   for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
   assert.equal(child.exitCode, 0, 'Close button exits the native app');
   results.push('Custom close button exits the native app');
   const saved = JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json')));
-  assert.equal(saved.layout.maximized, true, 'Maximized state persists on close');
+  assert.equal(saved.layout.maximized, true, `Maximized state persists on close: ${JSON.stringify(saved.layout)}`);
   await waitForDebuggerExit();
   child = launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
