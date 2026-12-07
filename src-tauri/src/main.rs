@@ -242,6 +242,10 @@ fn main() {
         let data = app.path().app_local_data_dir()?;
         std::fs::create_dir_all(&data)?;
         diagnostics::init(data.join("desktop.log"));
+        diagnostics::record(&format!(
+            "started Everglow Desktop {} (verify={verify})",
+            env!("CARGO_PKG_VERSION")
+        ));
         let settings_dir = if verify { std::env::var_os("EVERGLOW_VERIFY_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| data.clone()) } else { data.clone() };
         std::fs::create_dir_all(&settings_dir)?;
         let desktop_state = Arc::new(desktop::DesktopState::load(settings_dir.join("desktop-settings.json")));
@@ -379,6 +383,7 @@ fn main() {
     }).build(context).expect("Everglow Desktop could not start").run(|app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
             if let Some(window) = app.get_webview_window("main") { desktop::save_layout(&window); }
+            if let Some(blocker) = app.try_state::<Arc<blocker::Blocker>>() { blocker.save_stats(); }
         }
     });
 }

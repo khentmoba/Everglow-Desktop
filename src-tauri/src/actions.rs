@@ -65,8 +65,8 @@ pub fn run(
             window,
             &format!(
                 "Everglow Desktop — {} requests blocked · {} popups stopped",
-                controls.blocker.blocked.load(Ordering::Relaxed),
-                controls.blocker.popups.load(Ordering::Relaxed)
+                controls.blocker.lifetime_blocked(),
+                controls.blocker.lifetime_popups()
             ),
         ),
         Action::CheckUpdates => {

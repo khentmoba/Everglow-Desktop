@@ -237,6 +237,16 @@
           color: #9d8c9f;
           max-width: 340px;
         }
+        .update-notes {
+          margin: 0 0 16px;
+          max-height: 120px;
+          overflow: auto;
+          color: #cbb8cf;
+          font-size: 12.5px;
+          line-height: 1.55;
+          white-space: pre-line;
+          text-align: left;
+        }
         .update-progress-container {
           width: 100%;
           margin-bottom: 20px;
@@ -389,6 +399,7 @@
         <h2 id="update-title" class="update-heading">Checking for updates…</h2>
         <p id="update-desc" class="update-description">Looking for the latest version of Everglow Desktop…</p>
         <p class="update-subtext">Checking GitHub releases and signatures…</p>
+        <p class="update-notes" hidden></p>
         <div class="update-progress-container" hidden>
           <div class="update-progress-bar"><div class="update-progress-fill" style="width:0%"></div></div>
           <div class="update-progress-text">Downloading… 0%</div>
@@ -406,6 +417,7 @@
     const updateTitle = root.querySelector('#update-title');
     const updateDesc = root.querySelector('#update-desc');
     const updateSubtext = root.querySelector('.update-subtext');
+    const updateNotes = root.querySelector('.update-notes');
     const updateChipText = root.querySelector('.chip-text');
     const updateProgressContainer = root.querySelector('.update-progress-container');
     const updateProgressFill = root.querySelector('.update-progress-fill');
@@ -502,6 +514,9 @@
         updateBtnSecondary.textContent = 'Later';
         updateBtnPrimary.textContent = canRetry ? 'Retry' : 'Done';
       }
+      // Release notes come from the signed feed's body text; textContent only, never HTML.
+      updateNotes.textContent = update.notes || '';
+      updateNotes.hidden = !update.notes;
     };
 
     const openUpdateDialog = overrideUpdate => {

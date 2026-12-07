@@ -116,8 +116,8 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
     let blocker = window.state::<Arc<crate::blocker::Blocker>>();
     let adblock = blocker.enabled.load(Ordering::Relaxed);
     let stats = serde_json::json!({
-        "blocked": blocker.blocked.load(Ordering::Relaxed),
-        "popups": blocker.popups.load(Ordering::Relaxed),
+        "blocked": blocker.lifetime_blocked(),
+        "popups": blocker.lifetime_popups(),
     });
     let preferences = window
         .state::<Arc<crate::desktop::DesktopState>>()

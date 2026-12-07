@@ -15,6 +15,7 @@ pub struct Status {
     pub phase: &'static str,
     pub version: Option<String>,
     pub progress: Option<u64>,
+    pub notes: Option<String>,
     pub message: String,
     pub action: &'static str,
 }
@@ -70,6 +71,7 @@ fn publish<R: Runtime>(
     phase: &'static str,
     version: Option<String>,
     progress: Option<u64>,
+    notes: Option<String>,
     message: String,
 ) {
     let state = app.state::<UpdateState>();
@@ -80,6 +82,7 @@ fn publish<R: Runtime>(
         phase,
         version,
         progress,
+        notes,
         message,
         action: "check",
     };
@@ -122,7 +125,7 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
         };
         if let Err(error) = result {
             log_error!("Desktop update: {error}");
-            publish(&app, "error", None, None, "Could not complete the update. Your current app is unchanged. Try again when you’re ready.".into());
+            publish(&app, "error", None, None, None, "Could not complete the update. Your current app is unchanged. Try again when you’re ready.".into());
         }
     });
 }
@@ -144,6 +147,7 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         "checking",
         None,
         None,
+        None,
         "Checking for desktop updates…".into(),
     );
     let update = app
@@ -154,6 +158,7 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         .await?;
     if let Some(update) = update {
         let version = update.version.clone();
+        let notes = update.body.clone();
         *state
             .available
             .lock()
@@ -163,6 +168,7 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
             "available",
             Some(version.clone()),
             None,
+            notes,
             format!("Desktop {version} is available. Download when you’re ready."),
         );
     } else {
@@ -173,6 +179,7 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         publish(
             app,
             "current",
+            None,
             None,
             None,
             "You’re on the latest desktop version.".into(),
@@ -193,11 +200,13 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     };
     update.timeout = Some(Duration::from_secs(15 * 60));
     let version = update.version.clone();
+    let notes = update.body.clone();
     publish(
         app,
         "downloading",
         Some(version.clone()),
         None,
+        notes.clone(),
         "Downloading update… Keep watching; nothing will restart.".into(),
     );
     let mut downloaded = 0_u64;
@@ -224,6 +233,7 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
                         "downloading",
                         Some(version.clone()),
                         percent,
+                        notes.clone(),
                         format!("Downloading update: {progress}. Keep watching."),
                     );
                 }
@@ -244,6 +254,7 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         "ready",
         Some(version.clone()),
         Some(100),
+        notes,
         format!("Desktop {version} is verified and ready. Restart when you’re ready."),
     );
     Ok(())
@@ -264,10 +275,14 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         "installing",
         Some(update.version.clone()),
         None,
+        update.body.clone(),
         "Installing the verified update…".into(),
     );
     if let Some(window) = app.get_webview_window("main") {
         crate::desktop::save_layout(&window);
+    }
+    if let Some(blocker) = app.try_state::<Arc<crate::blocker::Blocker>>() {
+        blocker.save_stats();
     }
     if let Err(error) = update.install(&bytes) {
         *app.state::<UpdateState>()
@@ -285,9 +300,14 @@ pub fn check_on_startup<R: Runtime>(app: &AppHandle<R>, verify: bool) {
     }
     let app = app.clone();
     // Tauri cancels this task on exit; a bare thread would keep an AppHandle alive after shutdown.
+    // Re-checks stay silent while an update is merely available: the page script keeps its
+    // dismissed-version key, so a known update never reopens the card on its own.
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        check_for_updates(&app, false);
+        loop {
+            check_for_updates(&app, false);
+            tokio::time::sleep(Duration::from_secs(8 * 60 * 60)).await;
+        }
     });
 }
 
