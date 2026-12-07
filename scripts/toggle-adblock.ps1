@@ -21,6 +21,11 @@ public class DesktopMenu {
 '@
 [DesktopMenu]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) | Out-Null
 $window = (Get-Process -Id $AppProcessId).MainWindowHandle
+# Verification runs record which path the toggle took; CI logs surface it on failure.
+function Write-ToggleDebug([string]$message) {
+  $dir = $env:EVERGLOW_VERIFY_DATA_DIR
+  if ($dir) { Add-Content -Path (Join-Path $dir 'toggle-adblock.txt') -Value $message -Encoding utf8 }
+}
 # Locate the adblock item by label instead of a fixed position, so menu
 # insertions (e.g. zoom items) cannot silently retarget the click/command.
 function Find-AdblockIndex([IntPtr]$m) {
@@ -46,6 +51,7 @@ if ($popup -and $popup -ne [IntPtr]::Zero -and $menu -ne [IntPtr]::Zero) {
   if ($id -eq 4294967295) { throw 'Native adblock menu item is missing' }
   $bounds = New-Object DesktopMenu+Rect
   if (-not [DesktopMenu]::GetMenuItemRect([IntPtr]::Zero, $menu, $index, [ref]$bounds)) { throw 'Cannot inspect adblock menu bounds' }
+  Write-ToggleDebug "popup index=$index id=$id rect=$($bounds.Left),$($bounds.Top)-$($bounds.Right),$($bounds.Bottom)"
   [DesktopMenu]::SetCursorPos([int](($bounds.Left + $bounds.Right) / 2), [int](($bounds.Top + $bounds.Bottom) / 2)) | Out-Null
   [DesktopMenu]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
   [DesktopMenu]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
@@ -54,6 +60,7 @@ if ($popup -and $popup -ne [IntPtr]::Zero -and $menu -ne [IntPtr]::Zero) {
 if ($menu -ne [IntPtr]::Zero) {
   $index = Find-AdblockIndex $menu
   $id = if ($index -ge 0) { [DesktopMenu]::GetMenuItemID($menu, $index) } else { 4294967295 }
+  Write-ToggleDebug "command index=$index id=$id count=$([DesktopMenu]::GetMenuItemCount($menu))"
   if ($id -ne 4294967295) {
     [DesktopMenu]::SendMessage($window, 0x111, [IntPtr]::new($id), [IntPtr]::Zero) | Out-Null
     return
@@ -61,6 +68,7 @@ if ($menu -ne [IntPtr]::Zero) {
 }
 $origin = New-Object DesktopMenu+Point
 [DesktopMenu]::ClientToScreen($window, [ref]$origin) | Out-Null
+Write-ToggleDebug "fallback click menu=$menu"
 $clickX = $origin.X + 88
 $clickY = $origin.Y + 165
 [DesktopMenu]::SetCursorPos($clickX, $clickY) | Out-Null

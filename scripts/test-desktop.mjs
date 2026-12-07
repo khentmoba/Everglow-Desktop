@@ -411,6 +411,8 @@ try {
     await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-action=menu]').click(); true");
     await delay(300);
     execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true });
+    const toggleLog = resolve(settingsDir, 'toggle-adblock.txt');
+    console.log(existsSync(toggleLog) ? readFileSync(toggleLog, 'utf8') : 'no toggle debug record');
   };
   await movePointer('Top');
   await toggle();
