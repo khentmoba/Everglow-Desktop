@@ -70,7 +70,9 @@ $origin = New-Object DesktopMenu+Point
 [DesktopMenu]::ClientToScreen($window, [ref]$origin) | Out-Null
 Write-ToggleDebug "fallback click menu=$menu"
 $clickX = $origin.X + 88
-$clickY = $origin.Y + 165
+# In-page dropdown adblock row: below Home/Reload/Fullscreen, Zoom In/Out/Actual
+# Size, and the separator (165 was the pre-zoom position).
+$clickY = $origin.Y + 261
 [DesktopMenu]::SetCursorPos($clickX, $clickY) | Out-Null
 [DesktopMenu]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
 [DesktopMenu]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)

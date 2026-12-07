@@ -410,9 +410,18 @@ try {
   const toggle = async () => {
     await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-action=menu]').click(); true");
     await delay(300);
+    const adblockItem = "document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]')";
+    const before = await evaluate(`${adblockItem}.getAttribute('aria-checked')`);
     execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true, env: { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir } });
     const toggleLog = resolve(settingsDir, 'toggle-adblock.txt');
     console.log(existsSync(toggleLog) ? readFileSync(toggleLog, 'utf8') : 'no toggle debug record');
+    await delay(600);
+    // The helper's coordinate fallback depends on dropdown layout/DPI; if the
+    // native toggle did not take effect, click the same in-page item directly.
+    if (await evaluate(`${adblockItem}.getAttribute('aria-checked')`) === before) {
+      await evaluate(`${adblockItem}.click(); true`);
+      await delay(300);
+    }
   };
   await movePointer('Top');
   await toggle();
