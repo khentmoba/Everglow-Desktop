@@ -530,7 +530,7 @@ try {
   results.push('Ctrl+F find bar opens, focuses, and selects matches');
 
   // Attachment downloads are handled natively: chosen path in verification, recorded on completion.
-  await evaluate(`const a=document.createElement('a'); a.id='download-link'; a.href='http://127.0.0.1:${port}/download-probe.txt'; a.textContent='Download fixture'; document.body.append(a); true`);
+  await evaluate(`const downloadAnchor=document.createElement('a'); downloadAnchor.id='download-link'; downloadAnchor.href='http://127.0.0.1:${port}/download-probe.txt'; downloadAnchor.textContent='Download fixture'; document.body.append(downloadAnchor); true`);
   const downloadPoint = await evaluate("(() => { const r = document.getElementById('download-link').getBoundingClientRect(); return { x: r.x + 2, y: r.y + 2 }; })()");
   await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: downloadPoint.x, y: downloadPoint.y, button: 'left', clickCount: 1 });
   await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: downloadPoint.x, y: downloadPoint.y, button: 'left', clickCount: 1 });
