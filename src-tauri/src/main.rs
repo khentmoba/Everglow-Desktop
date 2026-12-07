@@ -289,6 +289,8 @@ fn main() {
         context.config_mut().identifier =
             format!("com.everglow.desktop.verify-{:x}", hash.finish());
     }
+    let layout_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let run_layout_generation = Arc::clone(&layout_generation);
     tauri::Builder::default()
     .plugin(tauri_plugin_single_instance::init(|app, _, _| {
         let label = if app.try_state::<startup::StartupState>().is_some_and(|state| state.is_ready()) { "main" } else { "startup" };
@@ -360,12 +362,14 @@ fn main() {
         // Layout persists on close, but a crash or kill would lose the last move/resize.
         // Debounce saves while dragging; GetWindowPlacement is safe off the UI thread
         // (the updater already saves layout from a blocking thread).
-        let layout_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let move_generation = Arc::clone(&layout_generation);
         // Resize fires continuously while dragging; the page only tracks the maximized flag, so sync on change.
         let maximized_seen = std::sync::atomic::AtomicBool::new(false);
         window.on_window_event(move |event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                // Cancel any pending debounced save so it cannot overwrite the
+                // layout saved here while the window is being torn down.
+                move_generation.fetch_add(1, Ordering::AcqRel);
                 desktop::save_layout(&resized_window);
                 resized_window
                     .state::<Arc<desktop::DesktopState>>()
@@ -455,8 +459,9 @@ fn main() {
         if !verify { lists.refresh(cache); }
         updater::check_on_startup(app.handle(), verify);
         Ok(())
-    }).build(context).expect("Everglow Desktop could not start").run(|app, event| {
+    }).build(context).expect("Everglow Desktop could not start").run(move |app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+            run_layout_generation.fetch_add(1, Ordering::AcqRel);
             if let Some(window) = app.get_webview_window("main") { desktop::save_layout(&window); }
             if let Some(blocker) = app.try_state::<Arc<blocker::Blocker>>() { blocker.save_stats(); }
         }
