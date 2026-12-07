@@ -6,3 +6,6 @@ src-tauri/target/
 # It is stored as the TAURI_SIGNING_PRIVATE_KEY GitHub secret.
 .tauri-signing.key
 .tauri-signing.key.pub
+# WebView2/uBOL runtime cache inside the vendored extension. Regenerated on
+# first run; never vendored or shipped from a clean checkout.
+vendor/ubol/_metadata/generated_indexed_rulesets/
