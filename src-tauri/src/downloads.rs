@@ -47,7 +47,7 @@ fn download_filename(suggested: &str, uri: &str) -> String {
         }
     }
     if let Ok(url) = url::Url::parse(uri) {
-        if let Some(segment) = url.path_segments().and_then(|s| s.last()) {
+        if let Some(segment) = url.path_segments().and_then(|mut s| s.next_back()) {
             if !segment.is_empty() {
                 let decoded = percent_decode(segment).unwrap_or_else(|| segment.to_owned());
                 return sanitize_filename(&decoded);
@@ -215,12 +215,10 @@ pub fn install(
                         operation.State(&mut state)?;
                         if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                             if verify {
-                                record_download(
-                                    &completed_destination
-                                        .parent()
-                                        .unwrap_or_else(|| Path::new(".")),
-                                    &completed_destination,
-                                );
+                                let dir = completed_destination
+                                    .parent()
+                                    .unwrap_or_else(|| Path::new("."));
+                                record_download(dir, &completed_destination);
                             }
                             notify(&completed_window, "completed", &completed_filename);
                         } else if state.0 != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS.0 {
