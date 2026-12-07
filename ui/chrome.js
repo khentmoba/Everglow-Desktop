@@ -877,13 +877,17 @@
     });
     document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); });
     // A real click on a link to another site goes to the default browser; the app never leaves Everglow.
-    document.addEventListener('click', event => {
+    const externalClick = event => {
       if (!event.isTrusted || (event.button !== 0 && event.button !== 1) || event.defaultPrevented) return;
       const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
       if (!link || !/^https?:$/.test(link.protocol) || allowedOrigins.includes(link.origin)) return;
       event.preventDefault();
       send(`external:${link.href}`);
-    });
+    };
+    document.addEventListener('click', externalClick);
+    // Middle buttons fire auxclick (and, in some engines, click too; the native
+    // cooldown dedupes any double handoff).
+    document.addEventListener('auxclick', externalClick);
     hide();
     dropdown.inert = true;
     document.documentElement.append(host);
