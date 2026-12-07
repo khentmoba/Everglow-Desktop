@@ -543,8 +543,9 @@ try {
   // every CI display so the exact-bounds assertion below is not a screen-size dependency.
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620'], { windowsHide: true });
   const savedBounds = windowState();
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true });
-  assert(await untilNative(() => windowState().maximized, 5000), 'Window maximized before close');
+  await clickControl('maximize');
+  const maximizedBeforeClose = await untilNative(() => windowState().maximized, 5000);
+  assert(maximizedBeforeClose, `Window maximized before close: ${JSON.stringify(windowState())}`);
   await clickControl('close');
   for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
   assert.equal(child.exitCode, 0, 'Close button exits the native app');
