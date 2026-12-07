@@ -506,14 +506,15 @@ try {
   results.push('Clicked (left or middle) link on the production page opens in the default browser; script popups stay denied');
 
   // Zoom shortcuts drive the native controller zoom; Ctrl+0 resets to actual size.
-  const scaleBefore = await evaluate('window.visualViewport?.scale ?? 1');
+  // Controller zoom shrinks the layout viewport, so width is the reliable metric.
+  const widthBefore = await evaluate('document.documentElement.clientWidth');
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '+', code: 'Equal', modifiers: 2 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: '+', code: 'Equal', modifiers: 2 });
-  assert(await until(() => evaluate('(window.visualViewport?.scale ?? 1) > 1'), 5000), 'Ctrl++ zooms the page in');
+  assert(await until(() => evaluate(`document.documentElement.clientWidth < ${widthBefore - 10}`), 5000), 'Ctrl++ zooms the page in');
   writeFileSync(evidence('zoom-in.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '0', code: 'Digit0', modifiers: 2 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: '0', code: 'Digit0', modifiers: 2 });
-  assert(await until(async () => Math.abs((await evaluate('window.visualViewport?.scale ?? 1')) - scaleBefore) < 0.01, 5000), 'Ctrl+0 resets zoom');
+  assert(await until(() => evaluate(`Math.abs(document.documentElement.clientWidth - ${widthBefore}) <= 1`), 5000), 'Ctrl+0 resets zoom');
   results.push('Ctrl++ zooms in and Ctrl+0 resets zoom to actual size');
 
   // The find bar opens from Ctrl+F, focuses its input, and selects matches.
