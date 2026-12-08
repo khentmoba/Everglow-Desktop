@@ -29,7 +29,7 @@ Opening the shortcut again restores and focuses the existing window. During star
 **This is strong layered ad blocking, not an identical implementation of Brave Shields.** WebView2 is not Brave. Browser-level fingerprint protection, CNAME uncloaking, all Brave-specific heuristics and every streaming site's anti-adblock behavior are not guaranteed.
 
 ## Updates
-Everglow loads from the live website, not a frozen Flutter bundle. Its existing update banner still works: restart/refresh when it offers a newer build; movies are not forcefully interrupted.
+Everglow loads from the live website, not a frozen bundled copy. Its existing update banner still works: restart/refresh when it offers a newer build; movies are not forcefully interrupted.
 
 The desktop app itself updates natively since 0.2.0. Version 0.3.0 connects the website entrance and Dashboard to that same updater. It checks about 10 seconds after launch, again periodically during long sessions, or on demand through **Everglow > Check for Updates** and the website's **Check for desktop updates** button.
 
