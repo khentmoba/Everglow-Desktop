@@ -4,13 +4,15 @@ Each release needs a `## [X.Y.Z]` section with user-facing `- ` bullets before i
 The release workflow publishes this section as the GitHub release notes and the Discord "What's New" field.
 Write plain-English changes, not commit subjects.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-08
 
 - Desktop updates are re-checked periodically during long sessions, and the update card shows release notes when available.
 - Downloads now ask where to save and tell you when they finish.
 - Added zoom shortcuts and a find bar (Ctrl/Cmd + F to search the page).
 - Middle-clicking a link opens it in your default browser, just like a left click.
 - Blocked-request and popup counts now add up across sessions instead of resetting at launch.
+- Desktop settings now include **Always on top**, a **Hardware acceleration** toggle (takes effect after restart), and **Open log folder** for diagnostics.
+- Startup and page refresh are faster using a prebuilt adblock snapshot.
 
 ## [0.6.1] - 2026-11-17
 
