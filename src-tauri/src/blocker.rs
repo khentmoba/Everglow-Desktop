@@ -552,6 +552,12 @@ mod tests {
             "xmlhttprequest"
         ));
         assert!(!b.blocks("https://player.videasy.net/movie/123", HOME, "subdocument"));
+        // The first-party stream proxy (Cinema/Anime/Watch Party playback) is essential.
+        assert!(!b.blocks(
+            "https://everglow-stream.khentplaysmoba.workers.dev/proxyMegavidHls?t=1",
+            HOME,
+            "xmlhttprequest"
+        ));
         b.enabled.store(false, Ordering::Relaxed);
         assert!(!b.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
     }

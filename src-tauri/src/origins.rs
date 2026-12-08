@@ -12,11 +12,12 @@ pub const HOSTS: [&str; 2] = ["everglow-1c6db.web.app", "everglow-1c6db.firebase
 
 /// Backend hosts needed for sign-in and data access. Requests to these are never ad-blocked;
 /// keep this list in sync with the services the live site actually calls.
-pub const ESSENTIAL_HOSTS: [&str; 4] = [
+pub const ESSENTIAL_HOSTS: [&str; 5] = [
     "firestore.googleapis.com",
     "identitytoolkit.googleapis.com",
     "securetoken.googleapis.com",
     "us-central1-everglow-1c6db.cloudfunctions.net",
+    "everglow-stream.khentplaysmoba.workers.dev",
 ];
 
 pub fn allows_host(url: &Url) -> bool {
@@ -77,6 +78,7 @@ mod tests {
         for url in [
             "https://firestore.googleapis.com.evil.test/",
             "https://us-central1-everglow-1c6db.cloudfunctions.net.evil.test/",
+            "https://everglow-stream.khentplaysmoba.workers.dev.evil.test/",
             "https://evil.test/",
         ] {
             assert!(!is_essential_host(&Url::parse(url).unwrap()), "{url}");
