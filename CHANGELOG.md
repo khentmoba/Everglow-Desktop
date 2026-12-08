@@ -6,6 +6,12 @@ Write plain-English changes, not commit subjects.
 
 ## [Unreleased]
 
+- Desktop updates are re-checked periodically during long sessions, and the update card shows release notes when available.
+- Downloads now ask where to save and tell you when they finish.
+- Added zoom shortcuts and a find bar (Ctrl/Cmd + F to search the page).
+- Middle-clicking a link opens it in your default browser, just like a left click.
+- Blocked-request and popup counts now add up across sessions instead of resetting at launch.
+
 ## [0.6.1] - 2026-11-17
 
 - Fullscreen transitions no longer flicker or resize the window through intermediate sizes.

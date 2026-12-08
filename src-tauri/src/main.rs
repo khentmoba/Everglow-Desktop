@@ -5,6 +5,7 @@ mod actions;
 mod blocker;
 mod chrome;
 mod desktop;
+mod downloads;
 mod extension;
 mod origins;
 mod popups;
@@ -213,6 +214,67 @@ fn install_blocking(
     Ok(())
 }
 
+/// The native Everglow menu and the shared controls handle for the in-page title bar.
+/// Zoom items carry no native accelerators: the page script owns Ctrl/+/-/0 keys while
+/// the webview is focused, which is always.
+fn everglow_menu(
+    app: &tauri::AppHandle,
+    blocker: &Arc<Blocker>,
+) -> tauri::Result<(Menu<tauri::Wry>, Submenu<tauri::Wry>, actions::Controls)> {
+    let adblock = CheckMenuItem::with_id(
+        app,
+        "adblock",
+        "Block ads and trackers",
+        true,
+        true,
+        Some("Ctrl+Shift+B"),
+    )?;
+    let controls = actions::Controls {
+        blocker: Arc::clone(blocker),
+        adblock: adblock.clone(),
+    };
+    let home = MenuItem::with_id(app, "home", "Home", true, Some("Alt+Home"))?;
+    let reload = MenuItem::with_id(app, "reload", "Refresh Everglow", true, Some("Ctrl+R"))?;
+    let fullscreen = MenuItem::with_id(app, "fullscreen", "Fullscreen", true, Some("F11"))?;
+    let zoom_in = MenuItem::with_id(app, "zoom_in", "Zoom In", true, None::<&str>)?;
+    let zoom_out = MenuItem::with_id(app, "zoom_out", "Zoom Out", true, None::<&str>)?;
+    let zoom_reset = MenuItem::with_id(app, "zoom_reset", "Actual Size", true, None::<&str>)?;
+    let status = MenuItem::with_id(app, "status", "Protection status", true, None::<&str>)?;
+    let check_updates = MenuItem::with_id(
+        app,
+        "check_updates",
+        "Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
+    let settings = MenuItem::with_id(app, "settings", "Desktop settings…", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let separator2 = PredefinedMenuItem::separator(app)?;
+    let quit = PredefinedMenuItem::quit(app, Some("Close Everglow"))?;
+    let submenu = Submenu::with_items(
+        app,
+        "Everglow",
+        true,
+        &[
+            &home,
+            &reload,
+            &fullscreen,
+            &zoom_in,
+            &zoom_out,
+            &zoom_reset,
+            &separator,
+            &adblock,
+            &status,
+            &check_updates,
+            &settings,
+            &separator2,
+            &quit,
+        ],
+    )?;
+    let menu = Menu::with_items(app, &[&submenu])?;
+    Ok((menu, submenu, controls))
+}
+
 fn main() {
     // Verification uses fake local pages and a separate profile; normal runs expose no debug port.
     let verify_live = std::env::args().any(|arg| arg == "--verify-live");
@@ -227,6 +289,8 @@ fn main() {
         context.config_mut().identifier =
             format!("com.everglow.desktop.verify-{:x}", hash.finish());
     }
+    let layout_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let run_layout_generation = Arc::clone(&layout_generation);
     tauri::Builder::default()
     .plugin(tauri_plugin_single_instance::init(|app, _, _| {
         let label = if app.try_state::<startup::StartupState>().is_some_and(|state| state.is_ready()) { "main" } else { "startup" };
@@ -242,6 +306,10 @@ fn main() {
         let data = app.path().app_local_data_dir()?;
         std::fs::create_dir_all(&data)?;
         diagnostics::init(data.join("desktop.log"));
+        diagnostics::record(&format!(
+            "started Everglow Desktop {} (verify={verify})",
+            env!("CARGO_PKG_VERSION")
+        ));
         let settings_dir = if verify { std::env::var_os("EVERGLOW_VERIFY_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| data.clone()) } else { data.clone() };
         std::fs::create_dir_all(&settings_dir)?;
         let desktop_state = Arc::new(desktop::DesktopState::load(settings_dir.join("desktop-settings.json")));
@@ -253,19 +321,7 @@ fn main() {
         let cache = data.join("adblock-lists.txt");
         let blocker = Blocker::new(&cache, verify);
         app.manage(Arc::clone(&blocker));
-        let adblock = CheckMenuItem::with_id(app, "adblock", "Block ads and trackers", true, true, Some("Ctrl+Shift+B"))?;
-        let controls = actions::Controls { blocker: Arc::clone(&blocker), adblock: adblock.clone() };
-        let home = MenuItem::with_id(app, "home", "Home", true, Some("Alt+Home"))?;
-        let reload = MenuItem::with_id(app, "reload", "Refresh Everglow", true, Some("Ctrl+R"))?;
-        let fullscreen = MenuItem::with_id(app, "fullscreen", "Fullscreen", true, Some("F11"))?;
-        let status = MenuItem::with_id(app, "status", "Protection status", true, None::<&str>)?;
-        let check_updates = MenuItem::with_id(app, "check_updates", "Check for Updates…", true, None::<&str>)?;
-        let settings = MenuItem::with_id(app, "settings", "Desktop settings…", true, None::<&str>)?;
-        let separator = PredefinedMenuItem::separator(app)?;
-        let separator2 = PredefinedMenuItem::separator(app)?;
-        let quit = PredefinedMenuItem::quit(app, Some("Close Everglow"))?;
-        let submenu = Submenu::with_items(app, "Everglow", true, &[&home, &reload, &fullscreen, &separator, &adblock, &status, &check_updates, &settings, &separator2, &quit])?;
-        let menu = Menu::with_items(app, &[&submenu])?;
+        let (menu, submenu, controls) = everglow_menu(app.handle(), &blocker)?;
         let extension_path = if cfg!(debug_assertions) {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ubol")
         } else { app.path().resource_dir()?.join("ubol") };
@@ -303,10 +359,17 @@ fn main() {
         window.hide_menu()?;
         chrome::watch_top_edge(&window);
         let resized_window = window.clone();
+        // Layout persists on close, but a crash or kill would lose the last move/resize.
+        // Debounce saves while dragging; GetWindowPlacement is safe off the UI thread
+        // (the updater already saves layout from a blocking thread).
+        let move_generation = Arc::clone(&layout_generation);
         // Resize fires continuously while dragging; the page only tracks the maximized flag, so sync on change.
         let maximized_seen = std::sync::atomic::AtomicBool::new(false);
         window.on_window_event(move |event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                // Cancel any pending debounced save so it cannot overwrite the
+                // layout saved here while the window is being torn down.
+                move_generation.fetch_add(1, Ordering::AcqRel);
                 desktop::save_layout(&resized_window);
                 resized_window
                     .state::<Arc<desktop::DesktopState>>()
@@ -315,11 +378,25 @@ fn main() {
             }
             if matches!(
                 event,
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Focused(_)
             ) {
                 resized_window
                     .state::<Arc<desktop::DesktopState>>()
                     .notify_edge_watcher();
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            ) {
+                let generation = move_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                let debounce_window = resized_window.clone();
+                let debounce_generation = Arc::clone(&move_generation);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if debounce_generation.load(Ordering::Acquire) == generation {
+                        desktop::save_layout(&debounce_window);
+                    }
+                });
             }
             if matches!(event, tauri::WindowEvent::Resized(_)) {
                 if let Ok(maximized) = resized_window.is_maximized() {
@@ -340,6 +417,7 @@ fn main() {
         let app_handle = app.handle().clone();
         let install_controls = controls.clone();
         let popup_blocker = Arc::clone(&blocker);
+        let downloads_fallback = data.clone();
         window.with_webview(move |view| {
             if let Err(err) = chrome::install(&view, start_window.clone(), submenu, install_controls, verify) {
                 log_error!("Unable to install desktop top bar: {err}");
@@ -363,6 +441,11 @@ fn main() {
                 startup::fail(&app_handle, "Could not enable protection. Please retry.");
                 return;
             }
+            if let Err(err) = downloads::install(&view, start_window.clone(), verify, downloads_fallback) {
+                log_error!("Unable to handle downloads: {err}");
+                startup::fail(&app_handle, "Could not prepare downloads. Please retry.");
+                return;
+            }
             if let Err(err) = startup::install(&view, start_window.clone(), verify) {
                 log_error!("Startup recovery: {err}");
                 startup::fail(&app_handle, "Could not prepare startup recovery. Please retry.");
@@ -376,9 +459,11 @@ fn main() {
         if !verify { lists.refresh(cache); }
         updater::check_on_startup(app.handle(), verify);
         Ok(())
-    }).build(context).expect("Everglow Desktop could not start").run(|app, event| {
+    }).build(context).expect("Everglow Desktop could not start").run(move |app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+            run_layout_generation.fetch_add(1, Ordering::AcqRel);
             if let Some(window) = app.get_webview_window("main") { desktop::save_layout(&window); }
+            if let Some(blocker) = app.try_state::<Arc<blocker::Blocker>>() { blocker.save_stats(); }
         }
     });
 }

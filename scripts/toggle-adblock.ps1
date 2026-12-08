@@ -7,6 +7,7 @@ public class DesktopMenu {
   [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
   [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr window);
   [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr menu, int position);
+  [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
   [DllImport("user32.dll")] public static extern uint GetMenuItemID(IntPtr menu, int position);
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);
@@ -20,6 +21,22 @@ public class DesktopMenu {
 '@
 [DesktopMenu]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) | Out-Null
 $window = (Get-Process -Id $AppProcessId).MainWindowHandle
+# Verification runs record which path the toggle took; CI logs surface it on failure.
+function Write-ToggleDebug([string]$message) {
+  $dir = $env:EVERGLOW_VERIFY_DATA_DIR
+  if ($dir) { Add-Content -Path (Join-Path $dir 'toggle-adblock.txt') -Value $message -Encoding utf8 }
+}
+# Locate the adblock item by label instead of a fixed position, so menu
+# insertions (e.g. zoom items) cannot silently retarget the click/command.
+function Find-AdblockIndex([IntPtr]$m) {
+  $count = [DesktopMenu]::GetMenuItemCount($m)
+  for ($i = 0; $i -lt $count; $i++) {
+    $label = New-Object System.Text.StringBuilder 256
+    [DesktopMenu]::GetMenuString($m, $i, $label, 256, 0x400) | Out-Null
+    if ($label.ToString().StartsWith('Block ads and trackers')) { return $i }
+  }
+  return -1
+}
 $menu = [DesktopMenu]::GetSubMenu([DesktopMenu]::GetMenu($window), 0)
 if ($menu -eq [IntPtr]::Zero) {
   $popup = [DesktopMenu]::FindWindow('#32768', $null)
@@ -28,20 +45,22 @@ if ($menu -eq [IntPtr]::Zero) {
   }
 }
 if ($popup -and $popup -ne [IntPtr]::Zero -and $menu -ne [IntPtr]::Zero) {
-  $id = [DesktopMenu]::GetMenuItemID($menu, 4)
-  $label = New-Object System.Text.StringBuilder 256
-  [DesktopMenu]::GetMenuString($menu, 4, $label, 256, 0x400) | Out-Null
-  if (-not $label.ToString().StartsWith('Block ads and trackers')) { throw "Unexpected menu item: $label" }
+  $index = Find-AdblockIndex $menu
+  if ($index -lt 0) { throw 'Native adblock menu item is missing' }
+  $id = [DesktopMenu]::GetMenuItemID($menu, $index)
   if ($id -eq 4294967295) { throw 'Native adblock menu item is missing' }
   $bounds = New-Object DesktopMenu+Rect
-  if (-not [DesktopMenu]::GetMenuItemRect([IntPtr]::Zero, $menu, 4, [ref]$bounds)) { throw 'Cannot inspect adblock menu bounds' }
+  if (-not [DesktopMenu]::GetMenuItemRect([IntPtr]::Zero, $menu, $index, [ref]$bounds)) { throw 'Cannot inspect adblock menu bounds' }
+  Write-ToggleDebug "popup index=$index id=$id rect=$($bounds.Left),$($bounds.Top)-$($bounds.Right),$($bounds.Bottom)"
   [DesktopMenu]::SetCursorPos([int](($bounds.Left + $bounds.Right) / 2), [int](($bounds.Top + $bounds.Bottom) / 2)) | Out-Null
   [DesktopMenu]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
   [DesktopMenu]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
   return
 }
 if ($menu -ne [IntPtr]::Zero) {
-  $id = [DesktopMenu]::GetMenuItemID($menu, 4)
+  $index = Find-AdblockIndex $menu
+  $id = if ($index -ge 0) { [DesktopMenu]::GetMenuItemID($menu, $index) } else { 4294967295 }
+  Write-ToggleDebug "command index=$index id=$id count=$([DesktopMenu]::GetMenuItemCount($menu))"
   if ($id -ne 4294967295) {
     [DesktopMenu]::SendMessage($window, 0x111, [IntPtr]::new($id), [IntPtr]::Zero) | Out-Null
     return
@@ -49,8 +68,11 @@ if ($menu -ne [IntPtr]::Zero) {
 }
 $origin = New-Object DesktopMenu+Point
 [DesktopMenu]::ClientToScreen($window, [ref]$origin) | Out-Null
+Write-ToggleDebug "fallback click menu=$menu"
 $clickX = $origin.X + 88
-$clickY = $origin.Y + 165
+# In-page dropdown adblock row: below Home/Reload/Fullscreen, Zoom In/Out/Actual
+# Size, and the separator (165 was the pre-zoom position).
+$clickY = $origin.Y + 261
 [DesktopMenu]::SetCursorPos($clickX, $clickY) | Out-Null
 [DesktopMenu]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
 [DesktopMenu]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)

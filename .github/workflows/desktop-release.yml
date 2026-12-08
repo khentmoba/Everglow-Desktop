@@ -31,6 +31,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
       - name: Install dependencies
         run: npm ci
 
@@ -83,6 +87,16 @@ jobs:
           if (-not ($assets.assets.name | Where-Object { $_ -like '*_x64-setup.exe.sig' })) {
             throw 'Missing Windows updater signature'
           }
+          # Bake the changelog into latest.json so the in-app update card can show
+          # release notes; the per-platform signatures are untouched by this change.
+          gh release download $env:GITHUB_REF_NAME --pattern latest.json --dir $env:RUNNER_TEMP --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Latest.json download failed' }
+          $latestPath = Join-Path $env:RUNNER_TEMP 'latest.json'
+          $latest = Get-Content -LiteralPath $latestPath -Raw | ConvertFrom-Json
+          $latest.notes = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-notes.md') -Raw
+          $latest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM
+          gh release upload $env:GITHUB_REF_NAME $latestPath --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Latest.json notes update failed' }
           gh release edit $env:GITHUB_REF_NAME --draft=false --latest --notes-file (Join-Path $env:RUNNER_TEMP 'release-notes.md')
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
 

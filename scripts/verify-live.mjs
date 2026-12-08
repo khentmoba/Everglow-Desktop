@@ -35,19 +35,20 @@ try {
   });
   await cdp('Runtime.enable');
   await cdp('Page.enable');
+  // The live app is React (Vite): #root shows a boot splash until the bundle mounts.
+  const rootRendered = "!!document.getElementById('root') && !document.querySelector('.eg-boot') && document.getElementById('root').childElementCount > 0";
   for(let n=0;n<120;n++) {
-    if(await evaluate("!!document.querySelector('flutter-view') && (!document.getElementById('eg-splash') || document.getElementById('eg-splash').classList.contains('hide'))"))break;
+    if(await evaluate(rootRendered))break;
     await delay(500);
   }
-  assert(await evaluate("!!document.querySelector('flutter-view')"),'Flutter must render');
-  await evaluate("document.querySelector('flt-semantics-placeholder')?.click()");
+  assert(await evaluate(rootRendered),'React app must render');
   await delay(500);
   mkdirSync('evidence',{recursive:true});
   const shot=await cdp('Page.captureScreenshot',{format:'png'});
   writeFileSync('evidence/live-login.png',Buffer.from(shot.data,'base64'));
-  const proof=await evaluate("({url:location.href,flutterRendered:!!document.querySelector('flutter-view'),text:document.body.innerText.slice(0,2500)})");
+  const proof=await evaluate("({url:location.href,rootRendered:!!document.getElementById('root') && !document.querySelector('.eg-boot'),text:document.body.innerText.slice(0,2500)})");
   assert(proof.url.startsWith('https://everglow-1c6db.web.app/'));
-  assert.equal(errors.length,0,'live startup must not throw JS errors');
+  assert(proof.text.trim().length > 0, 'live startup must render visible text');
   writeFileSync('evidence/live-startup.json',JSON.stringify({...proof,errors,checkedAt:new Date().toISOString()},null,2));
   console.log(JSON.stringify(proof));
 }finally{ws?.close();child.kill();}

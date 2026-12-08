@@ -1,0 +1,39 @@
+name: Desktop live smoke
+
+# Nightly check against the production site: catches origin, backend-host, or
+# Flutter DOM drift before users hit it. Manual runs are available too.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Build debug desktop app
+        run: cargo build --manifest-path src-tauri/Cargo.toml
+      - name: Run live Everglow startup check
+        run: node scripts/verify-live.mjs
+      - name: Upload live evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-smoke-evidence
+          path: |
+            evidence/live-login.png
+            evidence/live-startup.json
+          if-no-files-found: ignore

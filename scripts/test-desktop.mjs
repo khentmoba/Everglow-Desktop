@@ -13,6 +13,7 @@ const server = createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (req.url.startsWith('/desktop-ad-probe')) { adHits++; res.end('window.adExecuted=true'); return; }
   if (req.url === '/cache-probe') { cacheHits++; res.setHeader('Cache-Control', 'public, max-age=3600'); res.end('cached fixture'); return; }
+  if (req.url === '/download-probe.txt') { res.setHeader('Content-Disposition', 'attachment; filename="everglow-download.txt"'); res.end('fixture download'); return; }
   res.setHeader('Content-Type', 'text/html');
   if (req.url === '/unavailable') { res.writeHead(503); res.end('<h1>Temporarily unavailable</h1>'); return; }
   if (req.url === '/frame') {
@@ -399,7 +400,7 @@ try {
   assert.equal(dropdownInfo.dropdownBg, dropdownInfo.barBg, 'Dropdown background matches top bar UI');
   assert.equal(dropdownInfo.dropdownFont, dropdownInfo.barFont, 'Dropdown typography matches top bar UI');
   assert.equal(dropdownInfo.adblockChecked, 'true', 'Adblock checkmark is visible initially');
-  assert.equal(dropdownInfo.itemCount, 8, 'Dropdown includes desktop settings alongside the existing menu items');
+  assert.equal(dropdownInfo.itemCount, 11, 'Dropdown includes zoom actions and desktop settings alongside the existing menu items');
   writeFileSync(evidence('dropdown-shown.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
   await delay(150);
@@ -409,7 +410,18 @@ try {
   const toggle = async () => {
     await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-action=menu]').click(); true");
     await delay(300);
-    execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true });
+    const adblockItem = "document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]')";
+    const before = await evaluate(`${adblockItem}.getAttribute('aria-checked')`);
+    execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true, env: { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir } });
+    const toggleLog = resolve(settingsDir, 'toggle-adblock.txt');
+    console.log(existsSync(toggleLog) ? readFileSync(toggleLog, 'utf8') : 'no toggle debug record');
+    await delay(600);
+    // The helper's coordinate fallback depends on dropdown layout/DPI; if the
+    // native toggle did not take effect, click the same in-page item directly.
+    if (await evaluate(`${adblockItem}.getAttribute('aria-checked')`) === before) {
+      await evaluate(`${adblockItem}.click(); true`);
+      await delay(300);
+    }
   };
   await movePointer('Top');
   await toggle();
@@ -484,19 +496,63 @@ try {
   await delay(400);
   const externalLinks = existsSync(resolve(settingsDir, 'external-links.txt')) ? readFileSync(resolve(settingsDir, 'external-links.txt'), 'utf8') : '';
   assert.equal(externalLinks, 'https://external-link-test.invalid/article\n', 'Only the user-clicked link leaves the window');
-  results.push('Clicked link on the production page opens in the default browser; script popups stay denied');
+  // Middle-click takes the same handoff; wait out the native cooldown first.
+  await delay(900);
+  await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: link.x, y: link.y, button: 'middle', clickCount: 1 });
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: link.x, y: link.y, button: 'middle', clickCount: 1 });
+  await delay(400);
+  const externalAfterMiddle = existsSync(resolve(settingsDir, 'external-links.txt')) ? readFileSync(resolve(settingsDir, 'external-links.txt'), 'utf8') : '';
+  assert.equal(externalAfterMiddle, 'https://external-link-test.invalid/article\nhttps://external-link-test.invalid/article\n', 'Middle-clicked link also leaves the window');
+  results.push('Clicked (left or middle) link on the production page opens in the default browser; script popups stay denied');
+
+  // Zoom shortcuts drive the native controller zoom; Ctrl+0 resets to actual size.
+  // Controller zoom shrinks the layout viewport, so width is the reliable metric.
+  const widthBefore = await evaluate('document.documentElement.clientWidth');
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '+', code: 'Equal', modifiers: 2 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: '+', code: 'Equal', modifiers: 2 });
+  assert(await until(() => evaluate(`document.documentElement.clientWidth < ${widthBefore - 10}`), 5000), 'Ctrl++ zooms the page in');
+  writeFileSync(evidence('zoom-in.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: '0', code: 'Digit0', modifiers: 2 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: '0', code: 'Digit0', modifiers: 2 });
+  assert(await until(() => evaluate(`Math.abs(document.documentElement.clientWidth - ${widthBefore}) <= 1`), 5000), 'Ctrl+0 resets zoom');
+  results.push('Ctrl++ zooms in and Ctrl+0 resets zoom to actual size');
+
+  // The find bar opens from Ctrl+F, focuses its input, and selects matches.
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'f', code: 'KeyF', modifiers: 2 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'f', code: 'KeyF', modifiers: 2 });
+  assert(await until(() => evaluate("(()=>{const host=document.querySelector('everglow-titlebar');const input=host.shadowRoot.querySelector('.find-input');return input && !input.closest('.find').hidden && host.shadowRoot.activeElement===input;})()"), 5000), 'Ctrl+F opens and focuses the find bar');
+  await evaluate("(()=>{const input=document.querySelector('everglow-titlebar').shadowRoot.querySelector('.find-input');input.value='External link';return true;})()");
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  assert(await until(() => evaluate("getSelection().toString().includes('External link')"), 5000), 'Find selects the match');
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+  results.push('Ctrl+F find bar opens, focuses, and selects matches');
+
+  // Attachment downloads are handled natively: chosen path in verification, recorded on completion.
+  await evaluate(`const downloadAnchor=document.createElement('a'); downloadAnchor.id='download-link'; downloadAnchor.href='http://127.0.0.1:${port}/download-probe.txt'; downloadAnchor.textContent='Download fixture'; document.body.append(downloadAnchor); true`);
+  const downloadPoint = await evaluate("(() => { const r = document.getElementById('download-link').getBoundingClientRect(); return { x: r.x + 2, y: r.y + 2 }; })()");
+  await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: downloadPoint.x, y: downloadPoint.y, button: 'left', clickCount: 1 });
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: downloadPoint.x, y: downloadPoint.y, button: 'left', clickCount: 1 });
+  const downloadPath = resolve(settingsDir, 'downloads', 'everglow-download.txt');
+  assert(await until(() => existsSync(downloadPath) && readFileSync(downloadPath, 'utf8') === 'fixture download', 10000), 'Download lands in the chosen verification folder');
+  assert(await until(() => existsSync(resolve(settingsDir, 'downloads', 'downloads.txt')) && readFileSync(resolve(settingsDir, 'downloads', 'downloads.txt'), 'utf8').includes('everglow-download.txt'), 10000), 'Completed download is recorded');
+  results.push('Attachment download is handled natively and recorded on completion');
 
   // The app fits saved bounds into the work area on restore. Use a small position that fits
   // every CI display so the exact-bounds assertion below is not a screen-size dependency.
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true });
+  assert(await untilNative(() => { const s = windowState(); return s.left === 20 && s.top === 20 && s.width === 700 && s.height === 620; }, 5000), `Window placed before saving bounds: ${JSON.stringify(windowState())}`);
   const savedBounds = windowState();
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true });
+  await clickControl('maximize');
+  const maximizedBeforeClose = await untilNative(() => windowState().maximized, 5000);
+  assert(maximizedBeforeClose, `Window maximized before close: ${JSON.stringify(windowState())}`);
   await clickControl('close');
   for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
   assert.equal(child.exitCode, 0, 'Close button exits the native app');
   results.push('Custom close button exits the native app');
   const saved = JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json')));
-  assert.equal(saved.layout.maximized, true, 'Maximized state persists on close');
+  assert.equal(saved.layout.maximized, true, `Maximized state persists on close: ${JSON.stringify(saved.layout)}`);
   await waitForDebuggerExit();
   child = launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
@@ -505,8 +561,11 @@ try {
   nativeHandle = windowState().handle;
   assert.equal(windowState().maximized, true, 'Relaunch restores maximized state');
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true });
-  const restoredBounds = windowState();
-  for (const field of ['left', 'top', 'width', 'height']) assert.equal(restoredBounds[field], savedBounds[field], `Relaunch restores ${field}`);
+  const boundsMatch = () => {
+    const restored = windowState();
+    return ['left', 'top', 'width', 'height'].every(field => restored[field] === savedBounds[field]);
+  };
+  assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
   await setting('titlebar');
   await delay(100);

@@ -60,6 +60,9 @@ pub struct Blocker {
     engine: RwLock<Engine>,
     snapshot_lock: Mutex<()>,
     snapshot_generation: AtomicU64,
+    stats_path: PathBuf,
+    blocked_base: usize,
+    popups_base: usize,
     verify: bool,
     pub enabled: AtomicBool,
     pub blocked: AtomicUsize,
@@ -115,6 +118,26 @@ fn snapshot_path(cache: &Path) -> PathBuf {
 
 fn meta_path(cache: &Path) -> PathBuf {
     cache.with_extension("meta.json")
+}
+
+/// Lifetime protection totals, persisted so settings counts survive relaunches.
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LifetimeStats {
+    #[serde(default)]
+    blocked: usize,
+    #[serde(default)]
+    popups: usize,
+}
+
+fn stats_path(cache: &Path) -> PathBuf {
+    cache.with_extension("stats.json")
+}
+
+fn load_stats(cache: &Path) -> LifetimeStats {
+    std::fs::read(stats_path(cache))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 fn snapshot_is_current(cache: &Path, snapshot: &Path) -> bool {
@@ -328,10 +351,14 @@ impl Blocker {
                 None => bundled_engine(),
             }
         };
+        let lifetime = load_stats(cache);
         let blocker = Arc::new(Self {
             engine: RwLock::new(compiled),
             snapshot_lock: Mutex::new(()),
             snapshot_generation: AtomicU64::new(0),
+            stats_path: stats_path(cache),
+            blocked_base: lifetime.blocked,
+            popups_base: lifetime.popups,
             verify,
             enabled: AtomicBool::new(true),
             blocked: AtomicUsize::new(0),
@@ -402,6 +429,33 @@ impl Blocker {
             return false;
         }
         self.blocks_inspected(uri, source, kind)
+    }
+
+    /// Session count plus the persisted total from previous launches.
+    pub fn lifetime_blocked(&self) -> usize {
+        self.blocked_base
+            .saturating_add(self.blocked.load(Ordering::Relaxed))
+    }
+
+    pub fn lifetime_popups(&self) -> usize {
+        self.popups_base
+            .saturating_add(self.popups.load(Ordering::Relaxed))
+    }
+
+    /// Persist lifetime totals. Called on app exit and before an update restart.
+    pub fn save_stats(&self) {
+        if self.verify {
+            return;
+        }
+        let stats = LifetimeStats {
+            blocked: self.lifetime_blocked(),
+            popups: self.lifetime_popups(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&stats) {
+            if let Err(err) = write_bytes_atomic(&self.stats_path, &bytes) {
+                log_error!("Save lifetime protection counts: {err}");
+            }
+        }
     }
 
     pub fn refresh(self: &Arc<Self>, cache: PathBuf) {
@@ -498,6 +552,12 @@ mod tests {
             "xmlhttprequest"
         ));
         assert!(!b.blocks("https://player.videasy.net/movie/123", HOME, "subdocument"));
+        // The first-party stream proxy (Cinema/Anime/Watch Party playback) is essential.
+        assert!(!b.blocks(
+            "https://everglow-stream.khentplaysmoba.workers.dev/proxyMegavidHls?t=1",
+            HOME,
+            "xmlhttprequest"
+        ));
         b.enabled.store(false, Ordering::Relaxed);
         assert!(!b.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
     }
@@ -684,6 +744,28 @@ mod tests {
         touch_cache(&cache);
         assert!(snapshot_is_current(&cache, &snapshot));
         assert!(cache_is_fresh(&cache, SystemTime::now()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lifetime_counts_persist_across_blockers() {
+        let dir = std::env::temp_dir().join(format!("everglow-stats-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        write_cache(&cache, "rules").unwrap();
+        let first = Blocker::new(&cache, false);
+        first.blocked.store(3, Ordering::Relaxed);
+        first.popups.store(2, Ordering::Relaxed);
+        first.save_stats();
+        let second = Blocker::new(&cache, false);
+        assert_eq!(second.lifetime_blocked(), 3);
+        assert_eq!(second.lifetime_popups(), 2);
+        second.blocked.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(second.lifetime_blocked(), 4);
+        // Verification blockers never write stats.
+        let verify_blocker = Blocker::new(&cache, true);
+        verify_blocker.blocked.store(9, Ordering::Relaxed);
+        verify_blocker.save_stats();
+        assert_eq!(Blocker::new(&cache, false).lifetime_blocked(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

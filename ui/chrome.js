@@ -22,6 +22,11 @@
         .menu svg { transition:transform 140ms ease-out; }
         .menu[aria-expanded="true"] svg { transform:rotate(180deg); }
         .drag { display:flex; align-items:center; flex:1; align-self:stretch; min-width:12px; padding:0 12px; user-select:none; }
+        .find { display:flex; align-items:center; gap:2px; margin-right:4px; }
+        .find[hidden] { display:none; }
+        .find input { width:150px; height:28px; padding:0 8px; border:1px solid #333; border-radius:6px; background:#1c1c1f; color:#f5f5f7; font:12px 'Segoe UI',system-ui,sans-serif; }
+        .find input:focus-visible { outline:2px solid #dedee3; outline-offset:1px; }
+        .find button { min-width:28px; height:28px; padding:0 6px; margin:0; font-size:13px; }
         .status { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#b2b2b8; font-size:12px; }
         .close { margin-right:4px; }
         .close:hover { background:#c42b1c; color:#fff; }
@@ -237,6 +242,16 @@
           color: #9d8c9f;
           max-width: 340px;
         }
+        .update-notes {
+          margin: 0 0 16px;
+          max-height: 120px;
+          overflow: auto;
+          color: #cbb8cf;
+          font-size: 12.5px;
+          line-height: 1.55;
+          white-space: pre-line;
+          text-align: left;
+        }
         .update-progress-container {
           width: 100%;
           margin-bottom: 20px;
@@ -344,6 +359,7 @@
       <div class="bar" role="toolbar" aria-label="Desktop window controls">
         <button class="menu" data-action="menu" aria-label="Everglow menu (Ctrl+Shift+M)" aria-haspopup="menu" aria-expanded="false"><span>Everglow</span><span class="update-dot" hidden aria-hidden="true"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m5 6 3 3 3-3"/></svg></button>
         <div class="drag" title="Drag to move · Double-click to maximize"><span class="status"></span></div>
+        <span class="find" hidden><input class="find-input" type="search" placeholder="Find on page" aria-label="Find on page"><button class="find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button><button class="find-next" title="Next match (Enter)" aria-label="Next match">↓</button></span>
         <button data-action="minimize" aria-label="Minimize" title="Minimize"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
         <button data-action="maximize" aria-label="Maximize" title="Maximize"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button>
         <button class="close" data-action="close" aria-label="Close" title="Close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
@@ -352,6 +368,9 @@
         <button class="menu-item" role="menuitem" data-menu="home"><span class="icon-slot"></span><span class="label">Home</span><span class="shortcut">Alt+Home</span></button>
         <button class="menu-item" role="menuitem" data-menu="reload"><span class="icon-slot"></span><span class="label">Refresh Everglow</span><span class="shortcut">Ctrl+R</span></button>
         <button class="menu-item" role="menuitem" data-menu="fullscreen"><span class="icon-slot"></span><span class="label">Fullscreen</span><span class="shortcut">F11</span></button>
+        <button class="menu-item" role="menuitem" data-menu="zoom_in"><span class="icon-slot"></span><span class="label">Zoom In</span><span class="shortcut">Ctrl++</span></button>
+        <button class="menu-item" role="menuitem" data-menu="zoom_out"><span class="icon-slot"></span><span class="label">Zoom Out</span><span class="shortcut">Ctrl+-</span></button>
+        <button class="menu-item" role="menuitem" data-menu="zoom_reset"><span class="icon-slot"></span><span class="label">Actual Size</span><span class="shortcut">Ctrl+0</span></button>
         <div class="separator" role="separator"></div>
         <button class="menu-item" role="menuitemcheckbox" data-menu="adblock" data-action="adblock" aria-checked="true"><span class="icon-slot"><svg class="check-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg></span><span class="label">Block ads and trackers</span><span class="shortcut">Ctrl+Shift+B</span></button>
         <button class="menu-item" role="menuitem" data-menu="status"><span class="icon-slot"></span><span class="label">Protection status</span></button>
@@ -389,6 +408,7 @@
         <h2 id="update-title" class="update-heading">Checking for updates…</h2>
         <p id="update-desc" class="update-description">Looking for the latest version of Everglow Desktop…</p>
         <p class="update-subtext">Checking GitHub releases and signatures…</p>
+        <p class="update-notes" hidden></p>
         <div class="update-progress-container" hidden>
           <div class="update-progress-bar"><div class="update-progress-fill" style="width:0%"></div></div>
           <div class="update-progress-text">Downloading… 0%</div>
@@ -406,6 +426,7 @@
     const updateTitle = root.querySelector('#update-title');
     const updateDesc = root.querySelector('#update-desc');
     const updateSubtext = root.querySelector('.update-subtext');
+    const updateNotes = root.querySelector('.update-notes');
     const updateChipText = root.querySelector('.chip-text');
     const updateProgressContainer = root.querySelector('.update-progress-container');
     const updateProgressFill = root.querySelector('.update-progress-fill');
@@ -502,6 +523,9 @@
         updateBtnSecondary.textContent = 'Later';
         updateBtnPrimary.textContent = canRetry ? 'Retry' : 'Done';
       }
+      // Release notes come from the signed feed's body text; textContent only, never HTML.
+      updateNotes.textContent = update.notes || '';
+      updateNotes.hidden = !update.notes;
     };
 
     const openUpdateDialog = overrideUpdate => {
@@ -555,6 +579,7 @@
     let pinned = false;
     let updateAction = 'check';
     let menuOpen = false;
+    let findOpen = false;
     let atEdge = false;
     let hideTimer;
     let previousFocus;
@@ -575,9 +600,41 @@
     const scheduleHide = () => {
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        if (!atEdge && !menuOpen && !host.matches(':hover') && !root.activeElement?.matches(':focus-visible')) hide();
+        if (!atEdge && !menuOpen && !findOpen && !host.matches(':hover') && !root.activeElement?.matches(':focus-visible')) hide();
       }, 250);
     };
+    const findWrap = root.querySelector('.find');
+    const findInput = root.querySelector('.find-input');
+    const findStep = backwards => {
+      const query = findInput.value;
+      if (!query || typeof window.find !== 'function') return;
+      window.find(query, false, backwards, true, false, false, false);
+    };
+    const setFindOpen = openFind => {
+      findOpen = openFind;
+      findWrap.hidden = !openFind;
+      if (openFind) {
+        open();
+        findInput.focus();
+        findInput.select();
+      } else {
+        window.getSelection()?.removeAllRanges();
+      }
+    };
+    findInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        findStep(event.shiftKey);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setFindOpen(false);
+        scheduleHide();
+      }
+    });
+    root.querySelector('.find-prev').addEventListener('click', () => findStep(true));
+    root.querySelector('.find-next').addEventListener('click', () => findStep(false));
     const openMenu = () => {
       dropdown.inert = false;
       menuOpen = true;
@@ -710,6 +767,15 @@
     drag.addEventListener('mousedown', event => { if (event.button === 0 && event.detail === 1) send('drag'); });
     drag.addEventListener('dblclick', () => send('maximize'));
     window.addEventListener('everglow-menu-closed', () => { closeMenu(); });
+    let downloadTimer;
+    window.addEventListener('everglow-download-state', event => {
+      const status = root.querySelector('.status');
+      status.textContent = event.detail.state === 'completed'
+        ? `Downloaded ${event.detail.filename}`
+        : `Download failed: ${event.detail.filename}`;
+      clearTimeout(downloadTimer);
+      downloadTimer = setTimeout(() => { status.textContent = ''; }, 6000);
+    });
     const applyUpdate = update => {
       if (!update) return;
       currentUpdate = update;
@@ -780,13 +846,27 @@
         }
         return;
       }
-      if (event.ctrlKey && event.shiftKey && event.code === 'KeyM') {
+      if ((event.ctrlKey || event.metaKey) && (event.code === 'Equal' || event.code === 'NumpadAdd')) {
+        event.preventDefault();
+        send('menu:zoom_in');
+      } else if ((event.ctrlKey || event.metaKey) && (event.code === 'Minus' || event.code === 'NumpadSubtract')) {
+        event.preventDefault();
+        send('menu:zoom_out');
+      } else if ((event.ctrlKey || event.metaKey) && (event.code === 'Digit0' || event.code === 'Numpad0')) {
+        event.preventDefault();
+        send('menu:zoom_reset');
+      } else if ((event.ctrlKey || event.metaKey) && event.code === 'KeyF') {
+        event.preventDefault();
+        setFindOpen(true);
+      } else if (event.ctrlKey && event.shiftKey && event.code === 'KeyM') {
         event.preventDefault();
         previousFocus = document.activeElement;
         open();
         menuBtn.focus();
       } else if (event.key === 'Escape') {
-        if (menuOpen) {
+        if (findOpen) {
+          setFindOpen(false);
+        } else if (menuOpen) {
           event.preventDefault();
           closeMenu(true);
         } else if (host.hasAttribute('open')) {
@@ -797,13 +877,17 @@
     });
     document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); });
     // A real click on a link to another site goes to the default browser; the app never leaves Everglow.
-    document.addEventListener('click', event => {
-      if (!event.isTrusted || event.button !== 0 || event.defaultPrevented) return;
+    const externalClick = event => {
+      if (!event.isTrusted || (event.button !== 0 && event.button !== 1) || event.defaultPrevented) return;
       const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
       if (!link || !/^https?:$/.test(link.protocol) || allowedOrigins.includes(link.origin)) return;
       event.preventDefault();
       send(`external:${link.href}`);
-    });
+    };
+    document.addEventListener('click', externalClick);
+    // Middle buttons fire auxclick (and, in some engines, click too; the native
+    // cooldown dedupes any double handoff).
+    document.addEventListener('auxclick', externalClick);
     hide();
     dropdown.inert = true;
     document.documentElement.append(host);

@@ -104,6 +104,49 @@ pub(crate) fn trusted(source: &str, verify: bool) -> bool {
                 == format!("http://127.0.0.1:{}", crate::blocker::verification_port()))
 }
 
+const ZOOM_STEPS: [f64; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 5.0,
+];
+
+fn next_zoom(current: f64, zoom_in: bool) -> f64 {
+    if zoom_in {
+        ZOOM_STEPS
+            .iter()
+            .find(|step| **step > current + 0.001)
+            .copied()
+            .unwrap_or(*ZOOM_STEPS.last().unwrap())
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .find(|step| **step < current - 0.001)
+            .copied()
+            .unwrap_or(ZOOM_STEPS[0])
+    }
+}
+
+/// `Some(true)` zooms in one step, `Some(false)` out, `None` resets to 100%.
+/// Controller zoom scales the whole webview, which also scales the title bar;
+/// that matches browser zoom expectations closely enough for a video site.
+pub fn adjust_zoom<R: tauri::Runtime>(window: &WebviewWindow<R>, step: Option<bool>) {
+    let _ = window.with_webview(move |view| unsafe {
+        if let Err(error) = (|| -> windows::core::Result<()> {
+            let controller = view.controller();
+            let target = match step {
+                Some(zoom_in) => {
+                    let mut current = 1.0;
+                    controller.ZoomFactor(&mut current)?;
+                    next_zoom(current, zoom_in)
+                }
+                None => 1.0,
+            };
+            controller.SetZoomFactor(target)
+        })() {
+            log_error!("Zoom: {error}");
+        }
+    });
+}
+
 pub fn set_title<R: tauri::Runtime>(window: &WebviewWindow<R>, title: &str) -> tauri::Result<()> {
     window.set_title(title)?;
     sync_window(window)
@@ -116,8 +159,8 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
     let blocker = window.state::<Arc<crate::blocker::Blocker>>();
     let adblock = blocker.enabled.load(Ordering::Relaxed);
     let stats = serde_json::json!({
-        "blocked": blocker.blocked.load(Ordering::Relaxed),
-        "popups": blocker.popups.load(Ordering::Relaxed),
+        "blocked": blocker.lifetime_blocked(),
+        "popups": blocker.lifetime_popups(),
     });
     let preferences = window
         .state::<Arc<crate::desktop::DesktopState>>()
@@ -300,7 +343,7 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::trusted;
+    use super::{next_zoom, trusted};
 
     #[test]
     fn window_controls_require_the_exact_app_origin() {
@@ -316,5 +359,14 @@ mod tests {
         ] {
             assert!(!trusted(source, false), "{source}");
         }
+    }
+
+    #[test]
+    fn zoom_steps_move_and_clamp() {
+        assert_eq!(next_zoom(1.0, true), 1.1);
+        assert_eq!(next_zoom(1.0, false), 0.9);
+        assert_eq!(next_zoom(1.05, true), 1.1);
+        assert_eq!(next_zoom(5.0, true), 5.0);
+        assert_eq!(next_zoom(0.5, false), 0.5);
     }
 }
