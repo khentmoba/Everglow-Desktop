@@ -19,31 +19,47 @@ pub use crate::origins::HOME;
 /// the common cases (single-level TLDs); a few well-known multi-level
 /// suffixes (`co.uk` and friends) are special-cased.
 pub(crate) fn registered_domain(host: &str) -> String {
+    registered_domain_slice(host).to_owned()
+}
+
+/// Allocation-free core of [`registered_domain`]: returns the registrable
+/// portion as a slice of `host` (trailing dot trimmed), so callers that
+/// compute it on the per-request path can compare slices instead of building
+/// a `Vec` of labels and a `format!` string for every request.
+pub(crate) fn registered_domain_slice(host: &str) -> &str {
     let host = host.trim_end_matches('.');
     // IPs have no registrable domain above the address itself.
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return host.to_owned();
+        return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
-        return host.to_owned();
-    }
+    // Scan dots from the right: <=2 labels means the whole host is
+    // registrable; otherwise the last two (or three for multi-level public
+    // suffixes like `co.uk`) labels are.
+    let mut dots = host.rmatch_indices('.');
+    let Some((last_dot, _)) = dots.next() else {
+        return host;
+    };
+    let Some((second_dot, _)) = dots.next() else {
+        return host;
+    };
+    let _ = last_dot;
     const MULTI_LEVEL_SUFFIXES: [&str; 6] =
         ["co.uk", "org.uk", "com.au", "co.jp", "com.br", "co.nz"];
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let take_last = if MULTI_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
-        3
-    } else {
-        2
-    };
-    labels[labels.len() - take_last..].join(".")
+    if MULTI_LEVEL_SUFFIXES.contains(&&host[second_dot + 1..]) {
+        return match dots.next() {
+            Some((third_dot, _)) => &host[third_dot + 1..],
+            None => host,
+        };
+    }
+    &host[second_dot + 1..]
 }
 
 /// Extract the host from an `http://`/`https://` URI by scanning, for the
 /// UI-thread request pre-filter. Handles `userinfo@`, `:port`, `[ipv6]`, and
-/// trailing-dot hosts. Returns `None` on anything malformed (the caller then
-/// falls back to a full parse, preserving fail-open behavior).
-fn extract_host(uri: &str) -> Option<String> {
+/// trailing-dot hosts. Returns a slice into `uri` (no allocation) or `None`
+/// on anything malformed (the caller then falls back to a full parse,
+/// preserving fail-open behavior).
+fn extract_host(uri: &str) -> Option<&str> {
     let rest = uri
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -59,7 +75,7 @@ fn extract_host(uri: &str) -> Option<String> {
     if let Some(stripped) = authority.strip_prefix('[') {
         // IPv6 literal: host is inside the brackets.
         let close = stripped.find(']')?;
-        return Some(stripped[..close].to_owned());
+        return Some(&stripped[..close]);
     }
     let host = authority
         .split_once(':')
@@ -67,7 +83,7 @@ fn extract_host(uri: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    Some(host.trim_end_matches('.').to_owned())
+    Some(host.trim_end_matches('.'))
 }
 
 fn env_port(name: &str, default: u16) -> u16 {
@@ -171,10 +187,13 @@ fn bundled_engine() -> Engine {
 }
 
 fn valid_list_with_limit(text: &str, max_bytes: usize) -> bool {
+    // Length first: counting lines over an oversized blob would scan the
+    // whole string before ever noticing it is invalid.
+    if text.len() >= max_bytes {
+        return false;
+    }
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
-    stripped.starts_with("[Adblock Plus")
-        && stripped.lines().count() > 1000
-        && text.len() < max_bytes
+    stripped.starts_with("[Adblock Plus") && stripped.lines().count() > 1000
 }
 
 fn valid_list(text: &str) -> bool {
@@ -207,10 +226,16 @@ fn stats_path(cache: &Path) -> PathBuf {
 }
 
 fn load_stats(cache: &Path) -> LifetimeStats {
-    std::fs::read(stats_path(cache))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    match std::fs::read(stats_path(cache)) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(stats) => stats,
+            Err(err) => {
+                log_error!("Lifetime stats unreadable; starting from zero: {err}");
+                LifetimeStats::default()
+            }
+        },
+        Err(_) => LifetimeStats::default(),
+    }
 }
 
 fn snapshot_is_current(cache: &Path, snapshot: &Path) -> bool {
@@ -228,10 +253,18 @@ fn load_snapshot(cache: &Path) -> Option<Engine> {
     if !snapshot_is_current(cache, &snapshot) {
         return None;
     }
-    let bytes = std::fs::read(&snapshot).ok()?;
+    let bytes = match std::fs::read(&snapshot) {
+        Ok(bytes) => bytes,
+        Err(_) => return None,
+    };
     let mut engine = Engine::default();
-    engine.deserialize(&bytes).ok()?;
-    Some(engine)
+    match engine.deserialize(&bytes) {
+        Ok(()) => Some(engine),
+        Err(err) => {
+            log_error!("Adblock snapshot unreadable; re-parsing cache text: {err:?}");
+            None
+        }
+    }
 }
 
 fn prune_stale_snapshots(cache: &Path) {
@@ -285,22 +318,54 @@ fn cache_is_fresh(cache: &Path, now: SystemTime) -> bool {
 
 fn touch_cache(cache: &Path) {
     let now = SystemTime::now();
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(cache) {
-        let _ = file.set_modified(now);
+    // Touch the snapshot FIRST (only when it already matches the cache):
+    // stamping the cache newer than the snapshot would make the snapshot
+    // look stale, and stamping a stale snapshot "now" after a 304 round
+    // would lock in cache/snapshot divergence forever. Snapshot-first with
+    // an equal-or-later stamp keeps `snapshot_is_current` true after touch.
+    if snapshot_is_current(cache, &snapshot_path(cache)) {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(snapshot_path(cache))
+        {
+            let _ = file.set_modified(now);
+        }
     }
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .write(true)
-        .open(snapshot_path(cache))
-    {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(cache) {
         let _ = file.set_modified(now);
     }
 }
 
 fn load_meta(cache: &Path) -> RefreshMeta {
-    std::fs::read(meta_path(cache))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    match std::fs::read(meta_path(cache)) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(meta) => meta,
+            Err(err) => {
+                log_error!("Adblock list validators unreadable; re-downloading lists: {err}");
+                RefreshMeta::default()
+            }
+        },
+        Err(_) => RefreshMeta::default(),
+    }
+}
+
+/// Read the cached rules text, refusing oversized files before allocating
+/// for them: a corrupt or stray multi-hundred-MB cache must not hang or OOM
+/// startup before the size cap is ever consulted.
+fn read_cached_text(cache: &Path) -> Option<String> {
+    let len = std::fs::metadata(cache).ok()?.len();
+    if len > MAX_COMBINED_CACHE_BYTES as u64 {
+        log_error!("Adblock cache too large ({len} bytes); ignoring it");
+        return None;
+    }
+    match std::fs::read_to_string(cache) {
+        Ok(text) if valid_cache(&text) => Some(text),
+        Ok(_) => {
+            log_error!("Adblock cache invalid; ignoring it");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 fn save_meta(cache: &Path, meta: &RefreshMeta) {
@@ -367,9 +432,35 @@ fn fetch_list(
 /// previously cached text alive in `refresh` instead of discarding every list.
 enum PaneSource {
     Fresh(String),
-    /// The whole previously cached combined text (cache holds one combined file).
-    Cached,
+    /// This pane's own slice of the previously cached combined text.
+    Cached(String),
     Failed,
+}
+
+/// Split combined cached text into per-list panes. Every list starts with an
+/// `[Adblock Plus` header at a line start, so each line-start header begins a
+/// new pane; a leading BOM is stripped (the list validator tolerates it, so
+/// panes re-join cleanly). Panes are returned best-effort: callers match by
+/// index and fall back to the whole text only when the split cannot cover a
+/// pane.
+fn split_cached_panes(cached: &str) -> Vec<&str> {
+    let body = cached.strip_prefix('\u{feff}').unwrap_or(cached);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    // Anchored search: only headers at string start or after '\n' split.
+    let mut starts = vec![0];
+    let mut search_from = 0;
+    while let Some(rel) = body[search_from..].find("\n[Adblock Plus") {
+        starts.push(search_from + rel + 1);
+        search_from += rel + 1 + "[Adblock Plus".len();
+    }
+    let mut panes = Vec::with_capacity(starts.len());
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(body.len());
+        panes.push(&body[start..end]);
+    }
+    panes
 }
 
 fn fetch_all_lists(
@@ -409,7 +500,14 @@ fn fetch_all_lists(
     let mut next_meta = RefreshMeta::new();
     let mut any_fresh = false;
     let mut any_gap = false;
-    for (&uri, outcome) in urls.iter().zip(raw) {
+    // Per-list cached panes: a failed pane contributes only its own cached
+    // slice, never the whole combined text. Pushing the whole cache on every
+    // partial round and writing it back would duplicate the other list each
+    // round until the cache blew the validity cap and protection froze on
+    // the bundled lists.
+    let cached_panes: Vec<&str> = cached_style.map(split_cached_panes).unwrap_or_default();
+    let mut whole_cache_used = false;
+    for (index, (&uri, outcome)) in urls.iter().zip(raw).enumerate() {
         let source = match outcome {
             Ok(FetchOutcome::Updated { text, meta }) => {
                 any_fresh = true;
@@ -424,20 +522,30 @@ fn fetch_all_lists(
                 }
                 // 304 without a conditional request, or a failed refetch:
                 // keep whatever rules we already have for this pane.
-                _ => PaneSource::Cached,
+                _ => match cached_panes.get(index) {
+                    Some(pane) => PaneSource::Cached((*pane).to_owned()),
+                    None => PaneSource::Failed,
+                },
             },
             Err(err) => {
                 log_error!("Adblock list refresh for {uri} failed; keeping cached rules: {err}");
-                PaneSource::Failed
+                match cached_panes.get(index) {
+                    Some(pane) => PaneSource::Cached((*pane).to_owned()),
+                    None => PaneSource::Failed,
+                }
             }
         };
         match source {
             PaneSource::Fresh(text) => combined.push(text),
-            // The cache file holds both lists concatenated, so a failed pane
-            // contributes the whole cached text — but at most once across all
-            // panes, or repeated partial failures would duplicate rules and
-            // grow the cache until valid_cache rejects it.
-            PaneSource::Cached | PaneSource::Failed => match cached_style {
+            PaneSource::Cached(pane) => {
+                if !combined
+                    .iter()
+                    .any(|existing| existing.as_str() == pane.as_str())
+                {
+                    combined.push(pane);
+                }
+            }
+            PaneSource::Failed => match cached_style {
                 None => {
                     // No cache to fall back on: this pane would be missing
                     // entirely. Returning the fresh panes would write a
@@ -446,8 +554,14 @@ fn fetch_all_lists(
                     any_gap = true;
                 }
                 Some(cached) => {
-                    if !combined.iter().any(|pane| pane.as_str() == cached) {
-                        combined.push(cached.to_owned());
+                    // The split could not cover this pane (e.g. a single-list
+                    // cache): fall back to the whole cached text, at most
+                    // once across all panes.
+                    if !whole_cache_used {
+                        whole_cache_used = true;
+                        if !combined.iter().any(|existing| existing.as_str() == cached) {
+                            combined.push(cached.to_owned());
+                        }
                     }
                 }
             },
@@ -485,10 +599,7 @@ impl Blocker {
         } else if let Some(engine) = load_snapshot(cache) {
             engine
         } else {
-            match std::fs::read_to_string(cache)
-                .ok()
-                .filter(|cached| valid_cache(cached))
-            {
+            match read_cached_text(cache) {
                 Some(cached) => {
                     deferred_cache_parse = Some(cached);
                     bundled_engine()
@@ -567,7 +678,7 @@ impl Blocker {
         // thread. Only non-essential hosts pay for the real parse below, and
         // that parse is the single one `blocks_inspected` relies on.
         if let Some(host) = extract_host(uri) {
-            if crate::origins::is_essential_host_str(&host) {
+            if crate::origins::is_essential_host_str(host) {
                 return None;
             }
         }
@@ -623,16 +734,45 @@ impl Blocker {
         };
         let parsed_source = Url::parse(source).ok();
         let (source_host, third_party) = match &parsed_source {
-            Some(src) => (
-                src.host_str().unwrap_or_default().to_owned(),
-                registered_domain(src.host_str().unwrap_or_default())
-                    != registered_domain(url.host_str().unwrap_or_default()),
-            ),
+            Some(src) => {
+                let source_host_str = src.host_str().unwrap_or_default();
+                let (host, third_party) = self.classify_source(
+                    &url,
+                    Some((source_host_str, registered_domain_slice(source_host_str))),
+                    None,
+                );
+                (host, third_party)
+            }
             None => (String::new(), true),
         };
         // Unparseable source (empty string from WebView2 when no Referer):
         // keep Request::new's semantics — third-party with no source host.
         self.blocks_inspected(uri, &url, &source_host, third_party, kind)
+    }
+
+    /// Per-request source classification used by `blocks` (tests and the
+    /// unparsed-source path). The WebView2 handler in `main.rs` inlines the same
+    /// comparison with precomputed domains; keep the semantics identical:
+    /// a Referer source wins, else the tracked document, else "unknown source,
+    /// treat as third-party".
+    pub(crate) fn classify_source(
+        &self,
+        url: &Url,
+        referer: Option<(&str, &str)>,
+        document: Option<(&str, &str)>,
+    ) -> (String, bool) {
+        let request_domain = registered_domain_slice(url.host_str().unwrap_or_default());
+        match referer {
+            Some((source_host, source_domain)) => {
+                (source_host.to_owned(), source_domain != request_domain)
+            }
+            None => match document {
+                Some((page_host, page_domain)) => {
+                    (page_host.to_owned(), page_domain != request_domain)
+                }
+                None => (String::new(), true),
+            },
+        }
     }
 
     /// Session count plus the persisted total from previous launches.
@@ -681,9 +821,7 @@ impl Blocker {
                         .http_status_as_error(false)
                         .build()
                         .into();
-                    let cached_text = std::fs::read_to_string(&cache)
-                        .ok()
-                        .filter(|cached| valid_cache(cached));
+                    let cached_text = read_cached_text(&cache);
                     let existing_meta = cached_text.as_ref().map(|_| load_meta(&cache));
                     let Some((text, next_meta)) = fetch_all_lists(
                         &agent,
@@ -720,7 +858,9 @@ impl Blocker {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
                     write_cache(&cache, &text)?;
-                    let _ = write_bytes_atomic(&snapshot_path(&cache), &snapshot_bytes);
+                    if let Err(err) = write_bytes_atomic(&snapshot_path(&cache), &snapshot_bytes) {
+                        log_error!("Adblock snapshot write: {err}");
+                    }
                     save_meta(&cache, &next_meta);
                     prune_stale_snapshots(&cache);
                     Ok(())
@@ -746,8 +886,8 @@ fn write_cache(cache: &Path, text: &str) -> std::io::Result<()> {
 
 pub fn allow_navigation(url: &Url, verify: bool) -> bool {
     url.as_str() == "about:blank"
-        // Once our extension ID is known this is restricted to exactly it;
-        // before that the scheme check applies (see extension::is_own_extension).
+        // Only our bundled extension, and only once its ID is known (unknown
+        // ID denies: the ready-page navigation follows the ID being set).
         || crate::extension::is_own_extension(url)
         || (url.scheme() == "https" && crate::origins::allows_host(url))
         || (verify
@@ -1194,23 +1334,157 @@ mod tests {
     #[test]
     fn extract_host_scans_authority_without_parsing() {
         assert_eq!(
-            extract_host("https://example.com/path?q=1").as_deref(),
+            extract_host("https://example.com/path?q=1"),
             Some("example.com")
         );
         assert_eq!(
-            extract_host("http://user:pass@example.com:8080/p").as_deref(),
+            extract_host("http://user:pass@example.com:8080/p"),
             Some("example.com")
         );
+        assert_eq!(extract_host("https://EXAMPLE.com./"), Some("EXAMPLE.com"));
         assert_eq!(
-            extract_host("https://EXAMPLE.com./").as_deref(),
-            Some("EXAMPLE.com")
-        );
-        assert_eq!(
-            extract_host("http://[2001:db8::1]:8080/x").as_deref(),
+            extract_host("http://[2001:db8::1]:8080/x"),
             Some("2001:db8::1")
         );
         assert_eq!(extract_host("https:///nohost"), None);
         assert_eq!(extract_host("https://"), None);
+        // Slice equivalence: the host must borrow from the input URI.
+        let uri = "https://sub.example.co.uk:443/a?b#c";
+        let host = extract_host(uri).unwrap();
+        assert_eq!(host, "sub.example.co.uk");
+        assert!(std::ptr::addr_eq(
+            host.as_ptr(),
+            uri.as_ptr().wrapping_add(uri.find(host).unwrap())
+        ));
+    }
+
+    #[test]
+    fn registered_domain_slice_matches_string_form() {
+        for host in [
+            "www.example.com",
+            "example.com",
+            "a.b.example.co.uk",
+            "127.0.0.1",
+            "localhost",
+            "sub.deep.example.org.uk.",
+            "x.com.br",
+            "a.b.com.au",
+            "alone",
+            "2001:db8::1",
+        ] {
+            assert_eq!(
+                registered_domain_slice(host),
+                registered_domain(host),
+                "host {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_cached_panes_splits_on_list_headers() {
+        let first = "[Adblock Plus 2.0]\n||a.example^\n";
+        let second = "[Adblock Plus 2.0]\n||b.example^\n";
+        let combined = format!("{first}{second}");
+        assert_eq!(split_cached_panes(&combined), vec![first, second]);
+        // A leading BOM is stripped from the first pane (validator tolerates both).
+        let bom = format!("\u{feff}{combined}");
+        assert_eq!(split_cached_panes(&bom).len(), 2);
+        assert!(
+            split_cached_panes(&bom)[0].starts_with("[Adblock Plus"),
+            "BOM stripped from first pane: {:?}",
+            split_cached_panes(&bom)[0]
+        );
+        assert_eq!(split_cached_panes(""), Vec::<&str>::new());
+        assert_eq!(split_cached_panes("no headers"), vec!["no headers"]);
+    }
+
+    #[test]
+    fn partial_failure_rounds_do_not_duplicate_cached_rules() {
+        // Two consecutive refresh rounds where pane 2 is always dead and
+        // pane 1 keeps returning fresh text: round 1's output fed back as
+        // round 2's cache must not duplicate pane 2's rules or grow.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||fresh{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let cached_pane = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||cached{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let body_clone = fresh_body.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body_clone.len(),
+                    body_clone
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let good_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let round1 = fetch_all_lists(
+            &agent,
+            &[good_url.as_str(), dead_url.as_str()],
+            None,
+            Some(&cached_pane),
+        )
+        .unwrap()
+        .expect("round 1 partial success");
+        let round2 = fetch_all_lists(
+            &agent,
+            &[good_url.as_str(), dead_url.as_str()],
+            None,
+            Some(&round1.0),
+        )
+        .unwrap()
+        .expect("round 2 partial success");
+        assert_eq!(
+            round2.0.matches("||cached").count(),
+            1005,
+            "cached pane rules appear exactly once after two rounds"
+        );
+        assert_eq!(
+            round2.0.matches("||fresh").count(),
+            1005,
+            "fresh pane rules appear exactly once after two rounds"
+        );
+        assert!(valid_cache(&round2.0));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_cache_is_ignored_without_reading_it_to_string() {
+        let dir =
+            std::env::temp_dir().join(format!("everglow-bigcache-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        // One byte past the combined cap: must be treated as missing.
+        std::fs::write(&cache, vec![b'x'; MAX_COMBINED_CACHE_BYTES + 1]).unwrap();
+        assert!(read_cached_text(&cache).is_none());
+        let blocker = Blocker::new(&cache, false);
+        assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1248,6 +1522,9 @@ mod tests {
         write_cache(&cache, "rules").unwrap();
         write_bytes_atomic(&snapshot, b"snapshot").unwrap();
         let past = SystemTime::now() - Duration::from_secs(60);
+        // Backdate both files a full minute so `set_modified(now)` in
+        // touch_cache is unambiguously newer than either on any filesystem
+        // timestamp resolution, with the snapshot strictly newer than cache.
         std::fs::OpenOptions::new()
             .write(true)
             .open(&cache)
@@ -1258,11 +1535,31 @@ mod tests {
             .write(true)
             .open(&snapshot)
             .unwrap()
-            .set_modified(past)
+            .set_modified(past + Duration::from_secs(30))
             .unwrap();
         touch_cache(&cache);
         assert!(snapshot_is_current(&cache, &snapshot));
         assert!(cache_is_fresh(&cache, SystemTime::now()));
+        // Divergent case: the cache is strictly newer than the snapshot
+        // (snapshot write failed after the cache landed). A 304 touch must
+        // NOT stamp the stale snapshot current, or it stays stale forever.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&snapshot)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(past + Duration::from_secs(3600))
+            .unwrap();
+        touch_cache(&cache);
+        assert!(
+            !snapshot_is_current(&cache, &snapshot),
+            "divergent stale snapshot must not be touched current by a 304 round"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

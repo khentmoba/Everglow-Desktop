@@ -302,6 +302,9 @@ try {
   await showUpdate({ phase: 'available', version: '9.9.9', action: 'download', message: 'Desktop 9.9.9 is available. Download when you’re ready.' });
   assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-dot').hidden"), false);
   assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=check_updates] .label').textContent"), 'Download update');
+  // Background `available` only sets dot/label — it must never open a modal
+  // over playback (and the assert must check the UPDATE dialog, not settings).
+  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-dialog').open"), false, 'Background available status opens no update dialog');
   assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.settings').open"), false, 'Background update status opens no dialog');
   await clickControl('menu');
   await showUpdate({ phase: 'downloading', action: 'download', progress: 42, message: 'Downloading update: 42%. Keep watching.' });
@@ -311,9 +314,35 @@ try {
   // The ready state opens the update dialog; close it so the menu shows the restart action.
   await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-close').click(); true");
   await clickControl('menu');
+  // Clicking "Restart to update" must only OPEN the confirmation dialog —
+  // spy on postMessage so this can actually fail if the page sends
+  // `update:install` on menu click (verify mode blocks the native install,
+  // so process-exit checks alone cannot detect it).
+  await evaluate("window.__sentMessages = []; const originalPost = window.chrome.webview.postMessage.bind(window.chrome.webview); window.chrome.webview.postMessage = m => { window.__sentMessages.push(m); return originalPost(m); }; true");
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"check_updates\"]').click(); true");
+  await delay(400);
+  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-dialog').open"), true, 'Menu item opens the update dialog');
+  assert.equal(await evaluate("window.__sentMessages.some(m => m === 'everglow-window:update:install')"), false, 'Menu click must not send update:install before confirmation');
+  assert.equal(child.exitCode, null, 'App must not restart on menu click');
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-close').click(); true");
+  await delay(200);
   await delay(500);
   writeFileSync(evidence('update-menu.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
   results.push('Synthetic update states show a menu badge, download progress, and explicit restart action without opening dialogs');
+  results.push('Menu "Restart to update" opens the confirmation dialog without installing; background available status opens no modal');
+  // Dismissal persists: dismiss this version, then a fresh background
+  // `ready` for the same version must not reopen any dialog (only `ready`
+  // auto-opens, so this is the phase that can actually detect broken
+  // suppression — this is the headline dismissed-update behavior).
+  await showUpdate({ phase: 'available', version: '9.9.9', action: 'download', message: 'Desktop 9.9.9 is available. Download when you’re ready.' });
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"check_updates\"]').click(); true");
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-btn-secondary').click(); true");
+  await delay(200);
+  assert.equal(await evaluate("localStorage.getItem('everglow-dismissed-update-version')"), '9.9.9', 'Dismissed version persists in localStorage');
+  await showUpdate({ phase: 'ready', version: '9.9.9', action: 'install', message: 'Desktop 9.9.9 is verified and ready. Restart when you’re ready.' });
+  await delay(300);
+  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-dialog').open"), false, 'Dismissed version does not reopen the dialog on ready');
+  results.push('Dismissed update version persists and does not reopen on later background checks');
   await movePointer('Content');
   const restoredBeforeMax = await evaluate('({ w: innerWidth, h: innerHeight })');
   await evaluate(`(() => {
