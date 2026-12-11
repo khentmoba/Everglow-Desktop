@@ -1,6 +1,6 @@
 # Everglow Desktop
 
-Windows Tauri 2 app loading https://everglow-1c6db.web.app/ in its own window. Current release: 0.6.1.
+Windows Tauri 2 app loading https://everglow-1c6db.web.app/ in its own window. See `package.json` for the current version.
 
 ## Use
 Open **Everglow Desktop** on the desktop or Start menu. Sign in normally; this app has its own persistent browser profile and does not borrow browser cookies.

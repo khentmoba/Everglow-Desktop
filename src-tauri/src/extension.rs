@@ -4,6 +4,24 @@ use std::sync::{
 };
 use tauri::{Manager, WebviewWindow};
 static EXTENSION_ID: OnceLock<String> = OnceLock::new();
+
+/// Whether `url` belongs to our bundled uBOL extension. The ID is recorded
+/// once when the extension finishes loading (before `Enable` and before the
+/// ready-page navigation), so once set, navigation is restricted to exactly
+/// this extension instead of every installed `chrome-extension://` origin.
+pub fn is_own_extension(url: &url::Url) -> bool {
+    extension_matches(url, EXTENSION_ID.get().map(String::as_str))
+}
+
+/// Pure core of [`is_own_extension`] so the gate is unit-testable without
+/// seeding the process-wide ID. Both the scheme and the host must match once
+/// the ID is known (`https://<extension-id>/` must not pass).
+fn extension_matches(url: &url::Url, known_id: Option<&str>) -> bool {
+    match known_id {
+        Some(id) => url.scheme() == "chrome-extension" && url.host_str() == Some(id),
+        None => url.scheme() == "chrome-extension",
+    }
+}
 static TOGGLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DESIRED_ENABLED: AtomicBool = AtomicBool::new(true);
 use webview2_com::{
@@ -313,4 +331,41 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
             log_error!("Toggle extension blocker: {err}");
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extension_matches;
+    use url::Url;
+
+    #[test]
+    fn known_extension_id_requires_matching_scheme_and_host() {
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let own = Url::parse(&format!("chrome-extension://{id}/desktop-ready.html")).unwrap();
+        assert!(
+            extension_matches(&own, Some(id)),
+            "own extension page allowed"
+        );
+        // Same host on a web scheme must not pass the gate.
+        let imposter = Url::parse(&format!("https://{id}/")).unwrap();
+        assert!(
+            !extension_matches(&imposter, Some(id)),
+            "https imposter rejected"
+        );
+        // A different extension is rejected once our ID is known.
+        let other =
+            Url::parse("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/page.html").unwrap();
+        assert!(
+            !extension_matches(&other, Some(id)),
+            "foreign extension rejected"
+        );
+    }
+
+    #[test]
+    fn unknown_extension_id_falls_back_to_scheme_only() {
+        let any = Url::parse("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/").unwrap();
+        assert!(extension_matches(&any, None));
+        let web = Url::parse("https://example.com/").unwrap();
+        assert!(!extension_matches(&web, None));
+    }
 }

@@ -24,7 +24,7 @@ use windows::{
 };
 
 const NEAR_POLL: std::time::Duration = std::time::Duration::from_millis(80);
-const FAR_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+const FAR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 const PARKED_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct Reading {
@@ -52,6 +52,9 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
                 parked: true,
             });
         }
+        // The window stays fully responsive while unfocused (a visible,
+        // unfocused window still reveals on top-edge hover); idle cost is
+        // controlled by the 500ms FAR_POLL below instead of skipping checks.
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_err() {
             return Some(idle);

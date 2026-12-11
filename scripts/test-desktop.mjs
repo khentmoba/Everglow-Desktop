@@ -598,5 +598,7 @@ try {
     try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
   }
   server.close();
-  rmSync(settingsDir, { recursive: true, force: true });
+  // A still-locked profile file (antivirus/module unloading) must not throw
+  // inside finally and mask the real assertion failure.
+  try { rmSync(settingsDir, { recursive: true, force: true }); } catch (err) { console.error(`cleanup: could not remove ${settingsDir}: ${err.message}`); }
 }

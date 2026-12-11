@@ -1,9 +1,15 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 const debugPort = Number(process.env.EVERGLOW_VERIFY_DEBUG_PORT || 18766);
-const child = spawn(resolve(process.env.DESKTOP_EXE || 'src-tauri/target/debug/everglow-desktop.exe'), ['--verify-live'], { stdio: 'inherit' });
+const exePath = resolve(process.env.DESKTOP_EXE || 'src-tauri/target/debug/everglow-desktop.exe');
+assert(existsSync(exePath), `desktop exe is missing: ${exePath} (set DESKTOP_EXE or build first)`);
+const child = spawn(exePath, ['--verify-live'], { stdio: 'inherit' });
+// A spawn failure (missing DLL, AV block) must surface as a clean assertion
+// failure after cleanup, not as an unhandled 'error' event crash.
+let spawnError = null;
+child.on('error', err => { spawnError = err; });
 const delay = ms => new Promise(r => setTimeout(r, ms));
 let ws, id = 0;
 const waiting = new Map(), errors = [];
@@ -55,4 +61,11 @@ try {
   assert(proof.text.trim().length > 0, 'live startup must render visible text');
   writeFileSync('evidence/live-startup.json',JSON.stringify({...proof,errors,checkedAt:new Date().toISOString()},null,2));
   console.log(JSON.stringify(proof));
-}finally{ws?.close();child.kill();}
+}finally{
+  ws?.close();
+  if (spawnError) throw spawnError;
+  child.kill();
+  // Escalate if the app ignores termination so a hung child never holds CI.
+  const killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 5000);
+  killTimer.unref?.();
+}

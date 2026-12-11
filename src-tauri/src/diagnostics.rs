@@ -30,7 +30,15 @@ pub fn init(path: PathBuf) {
 pub fn record(message: &str) {
     eprintln!("{message}");
     let Some(log) = LOG.get() else { return };
-    let Ok(mut log) = log.lock() else { return };
+    // Recover from poisoning like every other module: diagnostics must keep
+    // working precisely when something else panicked while holding the lock.
+    let mut log = log.lock().unwrap_or_else(|error| error.into_inner());
+    record_into(&mut log, message);
+}
+
+/// Write one message into `log`, rotating to `.log.1` once the file exceeds
+/// [`MAX_LOG_BYTES`]. Split out so tests can drive it against a temp path.
+fn record_into(log: &mut Log, message: &str) {
     // Local-time conversion needs a tz database; UTC ISO-8601 stays readable and dependency-free.
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -79,13 +87,17 @@ fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
 }
 
 pub fn last_error() -> Option<String> {
-    LOG.get()?.lock().ok()?.last.clone()
+    LOG.get()?
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .last
+        .clone()
 }
 
 pub fn log_dir() -> Option<PathBuf> {
     LOG.get()?
         .lock()
-        .ok()?
+        .unwrap_or_else(|error| error.into_inner())
         .path
         .parent()
         .map(std::path::Path::to_path_buf)
@@ -93,7 +105,8 @@ pub fn log_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_timestamp;
+    use super::{format_timestamp, record_into, Log, MAX_LOG_BYTES};
+    use std::path::PathBuf;
 
     #[test]
     fn timestamps_are_utc_iso8601_including_leap_day() {
@@ -102,5 +115,64 @@ mod tests {
         assert_eq!(format_timestamp(951_825_600), "2000-02-29T12:00:00Z");
         // 2100 is not a leap year.
         assert_eq!(format_timestamp(4_102_444_800), "2100-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn log_rotates_once_past_the_size_cap() {
+        let dir = std::env::temp_dir().join(format!("everglow-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop.log");
+        let rotated = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&rotated);
+        // Pre-fill just past the cap, then record one line: the oversized file
+        // must land at .log.1 and the new line starts a fresh desktop.log.
+        std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
+        let mut log = Log {
+            path: path.clone(),
+            last: None,
+        };
+        record_into(&mut log, "after rotation");
+        assert!(rotated.exists(), "oversized log rotated to .log.1");
+        assert_eq!(
+            std::fs::metadata(&rotated).unwrap().len(),
+            MAX_LOG_BYTES + 1
+        );
+        let fresh = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            fresh.contains("after rotation"),
+            "new line in fresh log: {fresh}"
+        );
+        assert_eq!(log.last.as_deref(), Some("after rotation"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn poisoned_lock_still_records() {
+        use std::sync::Mutex;
+        let path: PathBuf =
+            std::env::temp_dir().join(format!("everglow-log-poison-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mutex = Mutex::new(Log {
+            path: path.clone(),
+            last: None,
+        });
+        // Poison the mutex: panic while holding it.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("intentional poison for test");
+        }));
+        assert!(mutex.is_poisoned());
+        // House-style recovery must still write the line.
+        {
+            let mut log = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            record_into(&mut log, "survived poison");
+        }
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            contents.contains("survived poison"),
+            "log contents: {contents}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

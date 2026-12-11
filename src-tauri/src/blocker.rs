@@ -39,6 +39,37 @@ pub(crate) fn registered_domain(host: &str) -> String {
     labels[labels.len() - take_last..].join(".")
 }
 
+/// Extract the host from an `http://`/`https://` URI by scanning, for the
+/// UI-thread request pre-filter. Handles `userinfo@`, `:port`, `[ipv6]`, and
+/// trailing-dot hosts. Returns `None` on anything malformed (the caller then
+/// falls back to a full parse, preserving fail-open behavior).
+fn extract_host(uri: &str) -> Option<String> {
+    let rest = uri
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .filter(|rest| !rest.is_empty())?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal: host is inside the brackets.
+        let close = stripped.find(']')?;
+        return Some(stripped[..close].to_owned());
+    }
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host);
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.trim_end_matches('.').to_owned())
+}
+
 fn env_port(name: &str, default: u16) -> u16 {
     std::env::var(name)
         .ok()
@@ -233,7 +264,15 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
+    // Flush before the rename so a power loss cannot leave a zero-length or
+    // stale cache/snapshot behind. Writes here are infrequent (settings,
+    // stats, the daily list cache), so the sync cost is negligible.
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
     std::fs::rename(&temporary, path)
 }
 
@@ -435,7 +474,12 @@ fn fetch_all_lists(
 
 impl Blocker {
     pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
-        let mut initial_snapshot = None;
+        // `deferred_cache_parse` holds the on-disk cache text when no snapshot
+        // exists yet (the one-time 0.6.x -> 0.7.0 upgrade path). Parsing the
+        // full ~136k-line cache inline would freeze first paint on the setup
+        // thread, so start from the bundled engine and parse in the background
+        // snapshot thread below.
+        let mut deferred_cache_parse: Option<String> = None;
         let compiled = if verify {
             bundled_engine()
         } else if let Some(engine) = load_snapshot(cache) {
@@ -446,14 +490,8 @@ impl Blocker {
                 .filter(|cached| valid_cache(cached))
             {
                 Some(cached) => {
-                    let engine = engine_from_lines(cached.lines());
-                    if cache
-                        .parent()
-                        .is_some_and(|p| !p.as_os_str().is_empty() && p.exists())
-                    {
-                        initial_snapshot = Some((snapshot_path(cache), engine.serialize()));
-                    }
-                    engine
+                    deferred_cache_parse = Some(cached);
+                    bundled_engine()
                 }
                 None => bundled_engine(),
             }
@@ -484,11 +522,29 @@ impl Blocker {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 prune_stale_snapshots(&cache_path);
-                if let Some((snapshot, bytes)) = initial_snapshot {
+                if let Some(cached) = deferred_cache_parse {
+                    // Upgrade path: parse the cached lists off the setup thread,
+                    // swap them in, and persist a snapshot for the next launch.
+                    // The generation check keeps a concurrent refresh() (which
+                    // bumps snapshot_generation) authoritative.
                     if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
                         return;
                     }
-                    if let Err(err) = write_bytes_atomic(&snapshot, &bytes) {
+                    let engine = engine_from_lines(cached.lines());
+                    let bytes = engine.serialize();
+                    {
+                        let mut slot = writer
+                            .engine
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        let old = std::mem::replace(&mut *slot, engine);
+                        drop(slot);
+                        drop(old);
+                    }
+                    if let Err(err) = write_bytes_atomic(&snapshot_path(&cache_path), &bytes) {
                         log_error!("Adblock snapshot write: {err}");
                     }
                 }
@@ -505,6 +561,15 @@ impl Blocker {
             || !(uri.starts_with("http://") || uri.starts_with("https://"))
         {
             return None;
+        }
+        // Fast path: extract the host by scanning instead of a full parse, so
+        // the common "skip this request" case costs no allocation on the UI
+        // thread. Only non-essential hosts pay for the real parse below, and
+        // that parse is the single one `blocks_inspected` relies on.
+        if let Some(host) = extract_host(uri) {
+            if crate::origins::is_essential_host_str(&host) {
+                return None;
+            }
         }
         let url = Url::parse(uri).ok()?;
         if matches!(url.scheme(), "http" | "https") && !crate::origins::is_essential_host(&url) {
@@ -637,10 +702,18 @@ impl Blocker {
                     let updated = engine_from_lines(text.lines());
                     let snapshot_bytes = updated.serialize();
                     // Build outside the lock so list downloads/parsing never stall the player.
-                    *blocker
-                        .engine
-                        .write()
-                        .unwrap_or_else(|error| error.into_inner()) = updated;
+                    // Drop the old engine after releasing the write lock so
+                    // UI-thread request callbacks are not stalled by the drop
+                    // of ~136k rules.
+                    {
+                        let mut slot = blocker
+                            .engine
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let old = std::mem::replace(&mut *slot, updated);
+                        drop(slot);
+                        drop(old);
+                    }
                     blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
                     let _guard = blocker
                         .snapshot_lock
@@ -673,7 +746,9 @@ fn write_cache(cache: &Path, text: &str) -> std::io::Result<()> {
 
 pub fn allow_navigation(url: &Url, verify: bool) -> bool {
     url.as_str() == "about:blank"
-        || url.scheme() == "chrome-extension"
+        // Once our extension ID is known this is restricted to exactly it;
+        // before that the scheme check applies (see extension::is_own_extension).
+        || crate::extension::is_own_extension(url)
         || (url.scheme() == "https" && crate::origins::allows_host(url))
         || (verify
             && url.scheme() == "http"
@@ -968,6 +1043,174 @@ mod tests {
             result.expect_err("no-cache partial success must fail so the delayed retry repolls");
         assert!(err.contains("incomplete"), "unexpected error: {err}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn mixed_304_and_network_error_without_fresh_keeps_old_engine() {
+        // One list answers 304 (and its unconditional refetch also answers
+        // 304, so the pane stays Cached) while the other list is unreachable.
+        // Nothing fresh landed, so the round must FAIL: refresh keeps the old
+        // engine/cache untouched and the delayed retry repolls, rather than
+        // rewriting the cache with its own contents or losing rules.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cached_text = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||cached{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let server = std::thread::spawn(move || {
+            // Two requests expected: the conditional one (304) and the
+            // unconditional refetch after a 304 pane (also answered 304 here,
+            // which fetch_list treats as "keep cached").
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let conditional_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let mut meta = RefreshMeta::new();
+        meta.insert(
+            conditional_url.clone(),
+            ListMeta {
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+            },
+        );
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let err = fetch_all_lists(
+            &agent,
+            &[conditional_url.as_str(), dead_url.as_str()],
+            Some(&meta),
+            Some(&cached_text),
+        )
+        .expect_err("no-fresh mixed 304/error round must fail so the old engine is kept");
+        assert!(
+            err.contains("no adblock list fetch succeeded"),
+            "unexpected error: {err}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mixed_fresh_and_network_error_keeps_cached_pane() {
+        // One list refetches fresh (304-then-200 through the unconditional
+        // path) while the other fails: the fresh pane lands and the cached
+        // text covers the failed pane exactly once.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||fresh{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let cached_text = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||cached{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let body_clone = fresh_body.clone();
+        let server = std::thread::spawn(move || {
+            // Request 1 (conditional): 304. Request 2 (unconditional refetch): 200.
+            for n in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if n == 0 {
+                    let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let conditional_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let mut meta = RefreshMeta::new();
+        meta.insert(
+            conditional_url.clone(),
+            ListMeta {
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+            },
+        );
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let (text, next_meta) = fetch_all_lists(
+            &agent,
+            &[conditional_url.as_str(), dead_url.as_str()],
+            Some(&meta),
+            Some(&cached_text),
+        )
+        .expect("fresh + error with a cache must succeed")
+        .expect("fresh pane returned");
+        assert!(text.contains("||fresh0.example.test^"), "fresh pane kept");
+        assert!(
+            text.contains("||cached0.example.test^"),
+            "cached pane covers the failed list"
+        );
+        assert_eq!(
+            text.matches("||cached0.example.test^").count(),
+            1,
+            "cached text included exactly once"
+        );
+        assert_eq!(
+            next_meta
+                .get(&conditional_url)
+                .and_then(|m| m.etag.as_deref()),
+            Some("\"v2\"")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn extract_host_scans_authority_without_parsing() {
+        assert_eq!(
+            extract_host("https://example.com/path?q=1").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host("http://user:pass@example.com:8080/p").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host("https://EXAMPLE.com./").as_deref(),
+            Some("EXAMPLE.com")
+        );
+        assert_eq!(
+            extract_host("http://[2001:db8::1]:8080/x").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(extract_host("https:///nohost"), None);
+        assert_eq!(extract_host("https://"), None);
     }
 
     #[test]
