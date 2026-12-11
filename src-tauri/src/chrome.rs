@@ -323,9 +323,18 @@ pub fn install(
                                         window.set_always_on_top(prefs.always_on_top)
                                     {
                                         log_error!("Set always on top: {error}");
-                                        let _ = window
+                                        if let Err(rollback_error) = window
                                             .state::<Arc<crate::desktop::DesktopState>>()
-                                            .toggle(setting);
+                                            .toggle(setting)
+                                        {
+                                            // Prefs now lie about the window
+                                            // state (toggle is fail-atomic, so
+                                            // the write itself failed); the
+                                            // error event below still fires,
+                                            // and the log makes the desync
+                                            // diagnosable, so record it here.
+                                            log_error!("Always-on-top rollback: {rollback_error}");
+                                        }
                                         let _ = window.eval(
                                             "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update Always on top. Please try again.'}))",
                                         );

@@ -147,7 +147,7 @@ fn unique_path(dir: &Path, filename: &str) -> PathBuf {
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    for n in 0.. {
+    for n in 0..10_000u32 {
         let name = if n == 0 {
             filename.to_owned()
         } else if extension.is_empty() {
@@ -170,7 +170,33 @@ fn unique_path(dir: &Path, filename: &str) -> PathBuf {
             }
         }
     }
-    unreachable!("counter overflows only after 2^64 collisions")
+    // 10k collisions means the verify dir is pre-filled or wedged; rather
+    // than spin (or overflow the counter), fall back to a timestamped name,
+    // collision-checked with the same create_new reservation.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamped = |suffix: u32| {
+        if extension.is_empty() {
+            format!("{stem} ({stamp}-{suffix})")
+        } else {
+            format!("{stem} ({stamp}-{suffix}).{extension}")
+        }
+    };
+    for suffix in 0..10_000u32 {
+        let candidate = dir.join(stamped(suffix));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return candidate,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return candidate,
+        }
+    }
+    dir.join(stamped(0))
 }
 
 fn verify_downloads_dir(fallback_dir: &Path) -> PathBuf {
@@ -339,7 +365,16 @@ pub fn install(
                     let _ = std::fs::create_dir_all(&dir);
                     unique_path(&dir, &filename)
                 } else {
-                    let owner = window.hwnd().unwrap_or(HWND(std::ptr::null_mut()));
+                    // No HWND, no dialog: an unowned modal can hide behind
+                    // the main window and hang DownloadStarting invisibly.
+                    // Fail visibly like a dialog-layer failure instead.
+                    let Some(owner) = window.hwnd().ok() else {
+                        log_error!("Download save dialog: window handle unavailable");
+                        notify(&window, "interrupted", &filename);
+                        let _ = args.SetCancel(true);
+                        let _ = args.SetHandled(true);
+                        return Ok(());
+                    };
                     match prompt_save_path(owner, &filename) {
                         SavePath::Path(path) => path,
                         SavePath::Cancelled => {

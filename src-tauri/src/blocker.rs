@@ -567,15 +567,12 @@ fn fetch_all_lists(
             }
         };
         match source {
+            // Fresh and cached panes both append unconditionally: panes are
+            // per-index, so a pane can only equal an earlier one when two
+            // lists are byte-identical — and then skipping it wrote a
+            // one-pane cache tagged fresh for both URLs.
             PaneSource::Fresh(text) => combined.push(text),
-            PaneSource::Cached(pane) => {
-                if !combined
-                    .iter()
-                    .any(|existing| existing.as_str() == pane.as_str())
-                {
-                    combined.push(pane);
-                }
-            }
+            PaneSource::Cached(pane) => combined.push(pane),
             PaneSource::Failed => {
                 // No per-pane cached slice covers this list (no cache, or a
                 // split that cannot cover it — e.g. a single-list legacy
@@ -655,16 +652,15 @@ impl Blocker {
             let cache_path = cache.to_path_buf();
             let writer = Arc::clone(&blocker);
             std::thread::spawn(move || {
-                let _guard = writer
-                    .snapshot_lock
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
                 prune_stale_snapshots(&cache_path);
                 if let Some(cached) = deferred_cache_parse {
                     // Upgrade path: parse the cached lists off the setup thread,
                     // swap them in, and persist a snapshot for the next launch.
                     // The generation check keeps a concurrent refresh() (which
-                    // bumps snapshot_generation) authoritative.
+                    // bumps snapshot_generation) authoritative. Parse+serialize
+                    // run unlocked: snapshot_lock only serializes file writes
+                    // (refresh() takes it for cache/snapshot/meta), and holding
+                    // it across the multi-second parse stalled refresh writes.
                     if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
                         return;
                     }
@@ -681,6 +677,13 @@ impl Blocker {
                         let old = std::mem::replace(&mut *slot, engine);
                         drop(slot);
                         drop(old);
+                    }
+                    let _guard = writer
+                        .snapshot_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                        return;
                     }
                     if let Err(err) = write_bytes_atomic(&snapshot_path(&cache_path), &bytes) {
                         log_error!("Adblock snapshot write: {err}");

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -69,7 +69,7 @@ try {
   await delay(500);
   // Evidence goes to a temp dir (like test-desktop.mjs), never the repo:
   // tracked evidence/ screenshots must not churn on every local run.
-  const evidenceDir = process.env.EVERGLOW_EVIDENCE_DIR || resolve(tmpdir(), 'everglow-live-evidence');
+  const evidenceDir = process.env.EVERGLOW_EVIDENCE_DIR || mkdtempSync(resolve(tmpdir(), 'everglow-live-evidence-'));
   mkdirSync(evidenceDir, { recursive: true });
   const shot = await cdp('Page.captureScreenshot', { format: 'png' });
   writeFileSync(resolve(evidenceDir, 'live-login.png'), Buffer.from(shot.data, 'base64'));

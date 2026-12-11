@@ -79,9 +79,12 @@ async function until(check, timeoutMs = 5000) {
 // Every probe carries a timeout: a hung PowerShell otherwise holds the job
 // to its 20-minute limit instead of failing in seconds.
 async function untilNative(check, timeoutMs = 5000) {
-  for (let elapsed = 0; elapsed <= timeoutMs; elapsed += 100) {
+  // 250 ms, not 100 ms: every probe is a synchronous PowerShell spawn
+  // (~50-150 ms); at 100 ms the spawn rate itself saturates a loaded
+  // runner and becomes a flake source.
+  for (let elapsed = 0; elapsed <= timeoutMs; elapsed += 250) {
     try { if (check()) return true; } catch {}
-    await delay(100);
+    await delay(250);
   }
   return false;
 }
@@ -105,6 +108,11 @@ async function connectTarget(target) {
 }
 async function waitForTarget(matches) {
   for (let n = 0; n < 200; n++) {
+    // Fail fast on a late spawn error / early exit instead of burning the
+    // full ~40 s budget with a misleading "webview did not start" message:
+    // launch()'s one-tick check can miss a slow-runner 'error' event.
+    if (spawnError) throw new Error(`Cannot launch verification app: ${spawnError.message}`);
+    if (child && child.exitCode !== null) throw new Error(`Verification app exited early with code ${child.exitCode}`);
     try {
       const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
       const target = targets.find(t => t.type === 'page' && matches(t));

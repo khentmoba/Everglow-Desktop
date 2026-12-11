@@ -479,9 +479,35 @@ where
                                 found = true;
                                 break;
                             }
-                            if !found {
-                                // Extension still loading (or already gone): the completion
-                                // path re-reads DESIRED_ENABLED, so the intent lands then.
+                            if !found && EXTENSION_ID.get().is_some() {
+                                // ID known means install completed, so a
+                                // missing entry is a genuinely gone extension,
+                                // not the still-loading race: roll back like
+                                // every other toggle failure instead of
+                                // leaving the UI claiming a state the
+                                // extension layer doesn't have.
+                                log_error!(
+                                    "Toggle extension blocker: extension not found (reverting adblock state)"
+                                );
+                                DESIRED_ENABLED.store(
+                                    EXTENSION_ENABLED.load(Ordering::Acquire),
+                                    Ordering::Release,
+                                );
+                                let callback = on_error
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .take();
+                                if let Some(callback) = callback {
+                                    callback();
+                                }
+                                // Generation was already checked on entry to
+                                // this completion; the cell is once-only, so a
+                                // newer toggle keeps its own rollback intact.
+                            } else if !found {
+                                // Extension still loading: the ID is set at
+                                // install before Enable and the install
+                                // completion path re-reads DESIRED_ENABLED,
+                                // so the intent lands then.
                                 log_error!("Toggle extension blocker: extension is not loaded yet");
                             }
                         }
