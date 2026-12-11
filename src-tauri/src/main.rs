@@ -144,6 +144,16 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
         );
     }
     let result = window.set_fullscreen(fullscreen);
+    // The native menu stays attached outside fullscreen (the frameless
+    // title bar hides it visually); detach it only in fullscreen so it
+    // cannot appear above the video, and restore it on exit.
+    if result.is_ok() {
+        if fullscreen {
+            let _ = window.hide_menu();
+        } else {
+            let _ = window.show_menu();
+        }
+    }
     if result.is_err() {
         // The subclass uses this flag to hide the window border; keep it in sync with the
         // actual window state when the native call fails.
@@ -707,9 +717,10 @@ fn main() {
                 log_error!("Window handle unavailable for fullscreen subclass: {err}");
             }
         }
-        if let Err(err) = window.hide_menu() {
-            log_error!("Hide native menu: {err}");
-        }
+        // The native menu stays attached (hidden only during fullscreen via
+        // set_fullscreen). Detaching it here permanently would strand the
+        // menu_command path — the E2E toggle helper proves it must remain
+        // reachable through GetMenu.
         chrome::watch_top_edge(&window);
         let resized_window = window.clone();
         // Layout persists on close, but a crash or kill would lose the last move/resize.
