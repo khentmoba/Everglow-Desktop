@@ -22,6 +22,7 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -57,7 +58,10 @@ jobs:
         run: cargo test
 
       - name: Build signed draft release
-        uses: tauri-apps/tauri-action@v0
+        # Pinned to a commit SHA (v0 as of 2026-12-11): this step handles the
+        # signing secret and publishes the release, so a floating tag retag
+        # must not change its behavior silently. Dependabot proposes bumps.
+        uses: tauri-apps/tauri-action@fce9c6108b31ea247710505d3aaaa893ee6768d4 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

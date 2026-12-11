@@ -13,7 +13,10 @@ mod startup;
 mod updater;
 mod website_bridge;
 use blocker::{allow_navigation, Blocker, HOME};
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     Manager, WebviewUrl, WebviewWindowBuilder,
@@ -191,15 +194,41 @@ fn install_blocking(
                 let Some(args) = args else {
                     return Ok(());
                 };
-                let request = args.Request()?;
+                // COM failures here previously propagated with `?`, letting the
+                // request through uninspected with nothing in the log. Fail open
+                // deliberately and log (throttled: a broken controller could
+                // otherwise spam the log file on every request forever).
+                static REQUEST_WARNED: OnceLock<AtomicBool> = OnceLock::new();
+                let request_failed = |err: windows::core::Error| {
+                    let flag = REQUEST_WARNED.get_or_init(|| AtomicBool::new(false));
+                    if !flag.swap(true, Ordering::Relaxed) {
+                        log_error!("WebResourceRequested inspection failed (failing open): {err}");
+                    }
+                };
+                let request = match args.Request() {
+                    Ok(request) => request,
+                    Err(err) => {
+                        request_failed(err);
+                        return Ok(());
+                    }
+                };
                 let mut uri = PWSTR::null();
-                request.Uri(&mut uri)?;
+                if let Err(err) = request.Uri(&mut uri) {
+                    request_failed(err);
+                    return Ok(());
+                }
                 let uri = take_pwstr(uri);
                 let Some(url) = blocker.should_inspect(&uri) else {
                     return Ok(());
                 };
                 let mut referer = PWSTR::null();
-                let headers = request.Headers()?;
+                let headers = match request.Headers() {
+                    Ok(headers) => headers,
+                    Err(err) => {
+                        request_failed(err);
+                        return Ok(());
+                    }
+                };
                 let referer_header = if headers.GetHeader(w!("Referer"), &mut referer).is_ok() {
                     Some(take_pwstr(referer))
                 } else {
@@ -230,7 +259,10 @@ fn install_blocking(
                     },
                 };
                 let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-                args.ResourceContext(&mut context)?;
+                if let Err(err) = args.ResourceContext(&mut context) {
+                    request_failed(err);
+                    return Ok(());
+                }
                 if blocker.blocks_inspected(
                     &uri,
                     &url,
@@ -243,8 +275,17 @@ fn install_blocking(
                         204,
                         w!("Blocked by Everglow Desktop"),
                         w!("Access-Control-Allow-Origin: *\r\n"),
-                    )?;
-                    args.SetResponse(&response)?;
+                    );
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(err) => {
+                            request_failed(err);
+                            return Ok(());
+                        }
+                    };
+                    if let Err(err) = args.SetResponse(&response) {
+                        request_failed(err);
+                    }
                 }
                 Ok(())
             })),
@@ -266,6 +307,31 @@ fn install_blocking(
         )?;
     }
     Ok(())
+}
+
+/// Fatal pre-window startup failure: show a dialog and exit. Returning
+/// `Ok(())` from setup with no window would leave a windowless process
+/// running forever (no console in release, single-instance blocks relaunch,
+/// nothing triggers exit when `windows: []`). The log line may itself fail
+/// (e.g. the data folder could not be created), so the dialog is the trace.
+fn fatal_startup(detail: &str) -> ! {
+    eprintln!("Everglow Desktop could not start: {detail}");
+    diagnostics::record(&format!("Fatal startup: {detail}"));
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text = HSTRING::from(format!(
+            "Everglow Desktop could not start.\n\n{detail}\n\nPlease reinstall Everglow Desktop."
+        ));
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                &text,
+                &HSTRING::from("Everglow Desktop"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    std::process::exit(1);
 }
 
 /// The native Everglow menu and the shared controls handle for the in-page title bar.
@@ -357,28 +423,67 @@ fn main() {
     .plugin(tauri_plugin_updater::Builder::new().build())
     .manage(updater::UpdateState::default())
     .setup(move |app| {
-        let data = app.path().app_local_data_dir()?;
-        std::fs::create_dir_all(&data)?;
+        let data = match app.path().app_local_data_dir() {
+            Ok(data) => data,
+            Err(err) => fatal_startup(&format!("Could not locate the app data folder: {err}")),
+        };
+        // Init logging before creating the folder so later failures are
+        // recorded; a failure of create_dir_all itself still cannot write
+        // the log (the parent dir is the thing that failed), so that branch
+        // exits via dialog instead of returning with no window.
         diagnostics::init(data.join("desktop.log"));
+        if let Err(err) = std::fs::create_dir_all(&data) {
+            fatal_startup(&format!("Could not create the app data folder {data:?}: {err}"));
+        }
         diagnostics::record(&format!(
             "started Everglow Desktop {} (verify={verify})",
             env!("CARGO_PKG_VERSION")
         ));
         let settings_dir = if verify { std::env::var_os("EVERGLOW_VERIFY_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| data.clone()) } else { data.clone() };
-        std::fs::create_dir_all(&settings_dir)?;
+        if let Err(err) = std::fs::create_dir_all(&settings_dir) {
+            log_error!("Create settings folder {settings_dir:?}: {err}");
+            fatal_startup(&format!("Could not create the settings folder: {err}"));
+        }
         let desktop_state = Arc::new(desktop::DesktopState::load(settings_dir.join("desktop-settings.json")));
         app.manage(Arc::clone(&desktop_state));
         let target = if verify && !verify_live { format!("http://127.0.0.1:{}/", blocker::verification_port()) } else { HOME.to_owned() };
         let profile = data.join(if verify { format!("verification-profile-{}", std::process::id()) } else { "profile".to_owned() });
         app.manage(startup::StartupState::new(target, profile.clone(), verify));
-        startup::create(app.handle(), &profile, verify)?;
+        if let Err(err) = startup::create(app.handle(), &profile, verify) {
+            log_error!("Create startup window: {err}");
+            // The fail screen needs the startup window itself, which is what
+            // just failed to build; if none materialized, exit via dialog.
+            startup::fail(app.handle(), "Could not create the startup window. Update Microsoft Edge WebView2 Runtime, then retry.");
+            if app.get_webview_window("startup").is_none()
+                && app.get_webview_window("main").is_none()
+            {
+                fatal_startup(&format!("Could not create the startup window: {err}"));
+            }
+            return Ok(());
+        }
         let cache = data.join("adblock-lists.txt");
         let blocker = Blocker::new(&cache, verify);
         app.manage(Arc::clone(&blocker));
-        let (menu, submenu, controls) = everglow_menu(app.handle(), &blocker)?;
+        let (menu, submenu, controls) = match everglow_menu(app.handle(), &blocker) {
+            Ok(parts) => parts,
+            Err(err) => {
+                log_error!("Create Everglow menu: {err}");
+                startup::fail(app.handle(), "Could not prepare the desktop controls. Please retry.");
+                return Ok(());
+            }
+        };
         let extension_path = if cfg!(debug_assertions) {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ubol")
-        } else { app.path().resource_dir()?.join("ubol") };
+        } else {
+            match app.path().resource_dir() {
+                Ok(dir) => dir.join("ubol"),
+                Err(err) => {
+                    log_error!("Locate bundled extension folder: {err}");
+                    startup::fail(app.handle(), "Could not load protection. Please reinstall Everglow Desktop.");
+                    return Ok(());
+                }
+            }
+        };
         let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse()?))
             .title("Everglow Desktop — protected")
             .inner_size(1280.0, 850.0).min_inner_size(420.0, 600.0)
@@ -402,28 +507,80 @@ fn main() {
                 return Ok(());
             }
         };
-        if let Ok(hwnd) = window.hwnd() {
-            let raw = Arc::into_raw(Arc::clone(&desktop_state)) as usize;
-            unsafe {
-                if !SetWindowSubclass(hwnd, Some(fullscreen_subclass), 1, raw).as_bool() {
-                    drop(Arc::from_raw(raw as *const desktop::DesktopState));
+        match window.hwnd() {
+            Ok(hwnd) => {
+                let raw = Arc::into_raw(Arc::clone(&desktop_state)) as usize;
+                unsafe {
+                    if !SetWindowSubclass(hwnd, Some(fullscreen_subclass), 1, raw).as_bool() {
+                        log_error!("Install fullscreen window subclass failed (borderless-fullscreen fix inactive)");
+                        drop(Arc::from_raw(raw as *const desktop::DesktopState));
+                    }
                 }
             }
+            Err(err) => {
+                log_error!("Window handle unavailable for fullscreen subclass: {err}");
+            }
         }
-        window.hide_menu()?;
+        if let Err(err) = window.hide_menu() {
+            log_error!("Hide native menu: {err}");
+        }
         chrome::watch_top_edge(&window);
         let resized_window = window.clone();
         // Layout persists on close, but a crash or kill would lose the last move/resize.
         // Debounce saves while dragging; GetWindowPlacement is safe off the UI thread
         // (the updater already saves layout from a blocking thread).
         let move_generation = Arc::clone(&layout_generation);
+        // One long-lived debouncer instead of a sleeping task per move/resize
+        // event: each event bumps the generation and notifies; the task saves
+        // only after 500ms of quiet with the generation unchanged. Close sets
+        // `layout_closed` (and bumps the generation) so a pending save can
+        // never overwrite the layout saved during teardown.
+        let layout_wake = Arc::new(tokio::sync::Notify::new());
+        let layout_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let debouncer_window = resized_window.clone();
+            let debouncer_generation = Arc::clone(&layout_generation);
+            let debouncer_wake = Arc::clone(&layout_wake);
+            let debouncer_closed = Arc::clone(&layout_closed);
+            tauri::async_runtime::spawn(async move {
+                let mut last_saved = 0u64;
+                'outer: loop {
+                    debouncer_wake.notified().await;
+                    loop {
+                        if debouncer_closed.load(Ordering::Acquire) {
+                            break 'outer;
+                        }
+                        let seen = debouncer_generation.load(Ordering::Acquire);
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        if debouncer_closed.load(Ordering::Acquire) {
+                            break 'outer;
+                        }
+                        if debouncer_generation.load(Ordering::Acquire) != seen {
+                            // Still moving (or a notification was missed while
+                            // sleeping): keep waiting for quiet instead of
+                            // awaiting a notify that may never come again.
+                            continue;
+                        }
+                        if seen != last_saved {
+                            desktop::save_layout(&debouncer_window);
+                            last_saved = seen;
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+        let move_wake = Arc::clone(&layout_wake);
+        let move_closed = Arc::clone(&layout_closed);
         // Resize fires continuously while dragging; the page only tracks the maximized flag, so sync on change.
         let maximized_seen = std::sync::atomic::AtomicBool::new(false);
         window.on_window_event(move |event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 // Cancel any pending debounced save so it cannot overwrite the
                 // layout saved here while the window is being torn down.
+                move_closed.store(true, Ordering::Release);
                 move_generation.fetch_add(1, Ordering::AcqRel);
+                move_wake.notify_one();
                 desktop::save_layout(&resized_window);
                 resized_window
                     .state::<Arc<desktop::DesktopState>>()
@@ -442,15 +599,8 @@ fn main() {
                 event,
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
             ) {
-                let generation = move_generation.fetch_add(1, Ordering::AcqRel) + 1;
-                let debounce_window = resized_window.clone();
-                let debounce_generation = Arc::clone(&move_generation);
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    if debounce_generation.load(Ordering::Acquire) == generation {
-                        desktop::save_layout(&debounce_window);
-                    }
-                });
+                move_generation.fetch_add(1, Ordering::AcqRel);
+                move_wake.notify_one();
             }
             if matches!(event, tauri::WindowEvent::Resized(_)) {
                 if let Ok(maximized) = resized_window.is_maximized() {
@@ -469,10 +619,11 @@ fn main() {
         let lists = Arc::clone(&blocker);
         let start_window = window.clone();
         let app_handle = app.handle().clone();
+        let install_app_handle = app_handle.clone();
         let install_controls = controls.clone();
         let popup_blocker = Arc::clone(&blocker);
         let downloads_fallback = data.clone();
-        window.with_webview(move |view| {
+        if let Err(err) = window.with_webview(move |view| {
             if let Err(err) = chrome::install(&view, start_window.clone(), submenu, install_controls, verify) {
                 log_error!("Unable to install desktop top bar: {err}");
                 startup::fail(&app_handle, "Could not prepare the desktop controls. Please retry.");
@@ -509,7 +660,12 @@ fn main() {
                 log_error!("Install extension: {err}");
                 startup::fail(&app_handle, "Could not load protection. Please retry.");
             }
-        })?;
+        }) {
+            // The closure already reported every install failure above; this
+            // only fires if the webview itself was unavailable.
+            log_error!("Install webview handlers: {err}");
+            startup::fail(&install_app_handle, "Could not prepare Everglow. Please retry.");
+        }
         if !verify { lists.refresh(cache); }
         updater::check_on_startup(app.handle(), verify);
         Ok(())
@@ -517,27 +673,7 @@ fn main() {
     let built = builder.build(context);
     let app = match built {
         Ok(app) => app,
-        Err(err) => {
-            // Release builds run windowless: a bare expect() here panics with
-            // no console, no dialog, and (diagnostics::init runs inside
-            // setup) possibly no log line either. Leave a trace instead.
-            eprintln!("Everglow Desktop could not start: {err}");
-            {
-                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-                let text = HSTRING::from(format!(
-                    "Everglow Desktop could not start.\n\n{err}\n\nPlease reinstall Everglow Desktop."
-                ));
-                unsafe {
-                    let _ = MessageBoxW(
-                        None,
-                        &text,
-                        &HSTRING::from("Everglow Desktop"),
-                        MB_OK | MB_ICONERROR,
-                    );
-                }
-            }
-            std::process::exit(1);
-        }
+        Err(err) => fatal_startup(&format!("{err}")),
     };
     app.run(move |app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {

@@ -118,7 +118,14 @@ impl DesktopState {
 
     fn write(&self, preferences: &Preferences) -> Result<(), Box<dyn std::error::Error>> {
         let temporary = self.path.with_extension("tmp");
-        std::fs::write(&temporary, serde_json::to_vec_pretty(preferences)?)?;
+        // Flush before the rename so a power loss cannot leave a zero-length
+        // or stale settings file. Settings are tiny; the sync cost is nil.
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(&serde_json::to_vec_pretty(preferences)?)?;
+            file.sync_all()?;
+        }
         std::fs::rename(temporary, &self.path)?;
         Ok(())
     }

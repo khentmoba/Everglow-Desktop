@@ -35,6 +35,15 @@ pub fn is_essential_host(url: &Url) -> bool {
             .is_some_and(|host| ESSENTIAL_HOSTS.contains(&host))
 }
 
+/// Host-string form of [`is_essential_host`] for the cheap request pre-filter:
+/// case-insensitive exact match against HOSTS/ESSENTIAL_HOSTS, no parsing.
+pub fn is_essential_host_str(host: &str) -> bool {
+    HOSTS
+        .iter()
+        .chain(ESSENTIAL_HOSTS.iter())
+        .any(|known| known.eq_ignore_ascii_case(host))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +92,20 @@ mod tests {
         ] {
             assert!(!is_essential_host(&Url::parse(url).unwrap()), "{url}");
         }
+    }
+
+    #[test]
+    fn essential_host_str_matches_case_insensitively_and_exactly() {
+        for host in ESSENTIAL_HOSTS {
+            assert!(is_essential_host_str(host), "{host}");
+            assert!(
+                is_essential_host_str(&host.to_ascii_uppercase()),
+                "case-insensitive: {host}"
+            );
+        }
+        assert!(is_essential_host_str("everglow-1c6db.web.app"));
+        assert!(!is_essential_host_str("firestore.googleapis.com.evil.test"));
+        assert!(!is_essential_host_str("evil.test"));
+        assert!(!is_essential_host_str(""));
     }
 }

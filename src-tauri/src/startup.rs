@@ -317,11 +317,23 @@ pub fn install(
                 && nav_id != 0
                 && nav_id == tracked_nav_id.load(Ordering::Acquire);
             if !matched_nav {
-                let mut source = PWSTR::null(); source_core.Source(&mut source)?;
+                let mut source = PWSTR::null();
+                if let Err(err) = source_core.Source(&mut source) {
+                    log_error!("Navigation source: {err}");
+                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    return Ok(());
+                }
                 let Ok(url) = url::Url::parse(&take_pwstr(source)) else { return Ok(()); };
                 if !matches!(url.scheme(), "http" | "https") || !crate::blocker::allow_navigation(&url, verify) { return Ok(()); }
             }
-            let mut success = BOOL::default(); args.IsSuccess(&mut success)?;
+            let mut success = BOOL::default();
+            if let Err(err) = args.IsSuccess(&mut success) {
+                // A COM failure here must not abort the handler silently and
+                // strand the user on the startup screen until the watchdog.
+                log_error!("Navigation completion check: {err}");
+                fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                return Ok(());
+            }
             // ICoreWebView2NavigationCompletedEventArgs2 needs a recent WebView2
             // runtime; on older ones fall back to IsSuccess alone (status 0 =
             // "unknown, don't let it veto a success") instead of aborting the
@@ -332,7 +344,11 @@ pub fn install(
             }
             if !success.as_bool() || status >= 400 {
                 let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-                args.WebErrorStatus(&mut error)?;
+                if let Err(err) = args.WebErrorStatus(&mut error) {
+                    log_error!("Navigation error status: {err}");
+                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    return Ok(());
+                }
                 if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                     log_error!("Everglow did not load: HTTP {status}, WebView2 error {}", error.0);
                     fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
