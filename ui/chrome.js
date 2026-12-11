@@ -665,7 +665,6 @@
       menuBtn.setAttribute('aria-expanded', 'false');
       if (refocus) menuBtn.focus();
       scheduleHide();
-      maybeOpenPendingUpdate();
     };
     const toggleMenu = () => {
       if (menuOpen) closeMenu();
@@ -684,6 +683,7 @@
       open();
       menuBtn.focus();
       scheduleHide();
+      maybeOpenPendingUpdate();
     });
     settings.addEventListener('change', event => {
       if (event.target.matches('input')) send(`settings:${event.target.name}`);
@@ -708,12 +708,14 @@
       scheduleHide();
       if (menuOpen && !root.contains(event.relatedTarget)) {
         closeMenu();
+        maybeOpenPendingUpdate();
       }
     });
 
     window.addEventListener('pointerdown', event => {
       if (menuOpen && !event.composedPath().includes(host)) {
         closeMenu();
+        maybeOpenPendingUpdate();
       }
     }, true);
 
@@ -787,11 +789,14 @@
     let downloadTimer;
     window.addEventListener('everglow-download-state', event => {
       const status = root.querySelector('.status');
+      // A permanent inspection warning (everglow-inspection-error) outranks
+      // download chatter: don't clobber it or blank it after 6s.
+      if (status.dataset.permanent) return;
       status.textContent = event.detail.state === 'completed'
         ? `Downloaded ${event.detail.filename}`
         : `Download failed: ${event.detail.filename}`;
       clearTimeout(downloadTimer);
-      downloadTimer = setTimeout(() => { status.textContent = ''; }, 6000);
+      downloadTimer = setTimeout(() => { if (!status.dataset.permanent) status.textContent = ''; }, 6000);
     });
     const applyUpdate = update => {
       if (!update) return;
@@ -813,13 +818,15 @@
       if (updateDialog.open) {
         renderUpdatePrompt(update);
         pendingReady = false;
-      } else {
+      } else if (update.phase === 'ready') {
         // Remember a `ready` that arrives while the menu is open or the
-        // window is fullscreen; `closeMenu`/fullscreen-exit retry via
-        // `maybeOpenPendingUpdate` (audit L-7).
-        pendingReady = update.phase === 'ready'
-          && !(update.version && dismissedUpdateKey === update.version);
-        if (pendingReady) maybeOpenPendingUpdate();
+        // window is fullscreen; the dismissal/fullscreen-exit paths retry
+        // via `maybeOpenPendingUpdate` (audit L-7). A non-`ready` phase
+        // for the same version does not clear the deferral.
+        if (!(update.version && dismissedUpdateKey === update.version)) {
+          pendingReady = true;
+        }
+        maybeOpenPendingUpdate();
       }
     };
 
@@ -836,7 +843,15 @@
     }
 
     window.addEventListener('everglow-update-state', event => applyUpdate(event.detail));
-    window.addEventListener('everglow-inspection-error', event => { root.querySelector('.feedback').textContent = event.detail; });
+    // Audit L-2/D6: a session-long fail-open must not present as
+    // "protected". Route the warning to the visible status line (not only
+    // the settings dialog's feedback) and keep it until dismissed by a
+    // newer status message, so it cannot be silently overwritten.
+    window.addEventListener('everglow-inspection-error', event => {
+      const status = root.querySelector('.status');
+      status.textContent = event.detail;
+      status.dataset.permanent = 'true';
+    });
     window.addEventListener('everglow-window-state', event => {
       host.toggleAttribute('fullscreen', event.detail.fullscreen);
       if (event.detail.fullscreen) {
@@ -865,7 +880,11 @@
       const label = event.detail.maximized ? 'Restore' : 'Maximize';
       maximize.setAttribute('aria-label', label);
       maximize.title = label;
-      root.querySelector('.status').textContent = event.detail.title?.replace(/^Everglow Desktop\s*[—-]?\s*/, '') || '';
+      // The inspection-failure warning stays until a newer title arrives
+      // (window-title sync), so a fail-open session never reads "protected".
+      const statusEl = root.querySelector('.status');
+      statusEl.textContent = event.detail.title?.replace(/^Everglow Desktop\s*[—-]?\s*/, '') || '';
+      delete statusEl.dataset.permanent;
 
       const isAdblock = event.detail.adblock !== undefined
         ? event.detail.adblock

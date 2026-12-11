@@ -37,11 +37,16 @@ const evidence = name => resolve(evidenceDir, name);
 const appEnvironment = { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir };
 // A spawn-level failure (missing exe/DLL) is an unhandled 'error' event that
 // crashes the harness before its structured finally cleanup runs; capture it
-// like verify-live.mjs and surface it as a fast assertion failure instead.
+// like verify-live.mjs. The error fires asynchronously, so the check must
+// await a tick after spawn — a synchronous read right after launch() can
+// never observe it.
 let spawnError = null;
-const launch = () => {
+const launch = async () => {
+  spawnError = null;
   const proc = spawn(exe, ['--verify'], { stdio: 'inherit', windowsHide: true, env: appEnvironment });
   proc.on('error', err => { spawnError = err; });
+  await new Promise(r => setImmediate(r));
+  if (spawnError) throw new Error(`Cannot launch verification app: ${spawnError.message}`);
   return proc;
 };
 let child;
@@ -113,8 +118,7 @@ async function waitForDebuggerExit() {
 const results = [];
 try {
   await waitForDebuggerExit();
-  child = launch();
-  if (spawnError) throw new Error(`Cannot launch verification app: ${spawnError.message}`);
+  child = await launch();
   const startupTarget = await waitForTarget(t => t.url.startsWith('http://tauri.localhost/') && t.url.includes(`verifyPid=${child.pid}`));
   await connectTarget(startupTarget);
   for (let n = 0; n < 50 && !await evaluate('!!document.getElementById("heading")'); n++) await delay(100);
@@ -158,9 +162,12 @@ try {
   results.push('Remote page cannot forge the trusted extension startup message');
 
   await evaluate("location.href='https://navigation-test.invalid'; 'attempted'");
-  // A denied navigation leaves the page in place; poll the origin instead of
-  // a fixed 400ms sleep so a loaded runner can't flake the negative.
-  assert(await until(async () => (await evaluate('location.origin')) === `http://127.0.0.1:${port}`), 'Denied navigation must keep the page on the verify origin');
+  // A denied navigation leaves the page in place. This is a must-not-happen
+  // negative, so give a wrongly-allowed navigation a grace period to commit
+  // (fixed sleep), then assert the origin never moved — polling for
+  // "unchanged" would pass vacuously at t=0 before any bad nav lands.
+  await delay(400);
+  assert.equal(await evaluate('location.origin'), `http://127.0.0.1:${port}`);
   results.push('External top-level navigation denied');
 
   assert.equal(await evaluate("window.__TAURI_INTERNALS__.invoke(\'plugin:window|set_title\', {label:\'main\',title:\'UNAUTHORIZED\'}).then(()=>false,()=>true)"), true);
@@ -260,7 +267,7 @@ try {
   assert(await untilNative(() => windowState().maximized === false), 'Restore button restores the native window');
   await clickControl('minimize');
   assert(await untilNative(() => windowState().minimized), 'Minimize button minimizes the native window');
-  const duplicate = launch();
+  const duplicate = await launch();
   await new Promise((resolve, reject) => { duplicate.once('error', reject); duplicate.once('exit', code => { try { assert.equal(code, 0); resolve(); } catch (error) { reject(error); } }); });
   await delay(300);
   assert.equal(windowState().minimized, false, 'Second launch restores the existing window');
@@ -498,7 +505,7 @@ try {
     await delay(300);
     const adblockItem = "document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]')";
     const before = await evaluate(`${adblockItem}.getAttribute('aria-checked')`);
-    execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true, env: { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir } });
+    execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true, timeout: 30_000, env: { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir } });
     const toggleLog = resolve(settingsDir, 'toggle-adblock.txt');
     console.log(existsSync(toggleLog) ? readFileSync(toggleLog, 'utf8') : 'no toggle debug record');
     await delay(600);
@@ -640,7 +647,7 @@ try {
   const saved = JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json')));
   assert.equal(saved.layout.maximized, true, `Maximized state persists on close: ${JSON.stringify(saved.layout)}`);
   await waitForDebuggerExit();
-  child = launch();
+  child = await launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
   await delay(500);
   nativeHandle = undefined;
@@ -659,7 +666,7 @@ try {
   for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
   assert.equal(child.exitCode, 0);
   await waitForDebuggerExit();
-  child = launch();
+  child = await launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
   await delay(500);
   nativeHandle = undefined;
@@ -681,7 +688,7 @@ try {
 } finally {
   ws?.close();
   if (child && child.exitCode === null) {
-    try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
+    try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 30_000 }); } catch {}
   }
   server.close();
   // A still-locked profile file (antivirus/module unloading) must not throw

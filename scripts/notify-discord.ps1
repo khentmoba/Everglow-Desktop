@@ -168,7 +168,7 @@ try {
             throw "HTTP $([int]$response.StatusCode): $($response.ReasonPhrase)"
         }
     } else {
-        Invoke-RestMethod -Uri "$env:DISCORD_WEBHOOK_URL${separator}wait=true" -Method Post -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($jsonString)) | Out-Null
+        Invoke-RestMethod -Uri "$env:DISCORD_WEBHOOK_URL${separator}wait=true" -Method Post -ContentType 'application/json' -TimeoutSec 120 -Body ([Text.Encoding]::UTF8.GetBytes($jsonString)) | Out-Null
     }
 } catch {
     # Keep the cause for retries, but never echo the webhook URL back into the log.
