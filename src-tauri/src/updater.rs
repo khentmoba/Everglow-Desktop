@@ -68,6 +68,22 @@ impl Drop for BusyGuard {
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 
+/// Audit L-3: eval failures were discarded at every publish site, so a
+/// status lost mid-navigation was undiagnosable. Log throttled (first,
+/// then every 100th) — the page mount resyncs most of these, but a lost
+/// progress/final phase has no retry.
+fn log_eval_failure(context: &str, err: tauri::Error) {
+    static FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+        std::sync::OnceLock::new();
+    let count = FAILURES
+        .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+        .fetch_add(1, Ordering::Relaxed)
+        + 1;
+    if count == 1 || count.is_multiple_of(100) {
+        log_error!("Update status eval failed ({context}, #{count}): {err}");
+    }
+}
+
 /// Re-send the stored status without changing it. Used wherever an action
 /// cannot proceed (busy, nothing available, nothing ready) after the page
 /// already transitioned optimistically on click, so the dialog resyncs to
@@ -75,11 +91,21 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 fn publish_resync<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<UpdateState>();
     let status = state.status();
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.eval(format!(
+    eval_status(
+        app,
+        format!(
             "window.dispatchEvent(new CustomEvent('everglow-update-state', {{detail:{}}}))",
             serde_json::json!(status)
-        ));
+        ),
+        "resync",
+    );
+}
+
+fn eval_status<R: Runtime>(app: &AppHandle<R>, script: String, context: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(err) = window.eval(script) {
+            log_eval_failure(context, err);
+        }
     }
 }
 
@@ -104,12 +130,14 @@ fn publish<R: Runtime>(
         action: "check",
     };
     let status = state.status();
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.eval(format!(
+    eval_status(
+        app,
+        format!(
             "window.dispatchEvent(new CustomEvent('everglow-update-state', {{detail:{}}}))",
             serde_json::json!(status)
-        ));
-    }
+        ),
+        "publish",
+    );
 }
 
 pub fn check_for_updates<R: Runtime>(app: &AppHandle<R>, interactive: bool) {
@@ -248,10 +276,17 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
                 let percent = total
                     .filter(|n| *n > 0)
                     .map(|n| (downloaded.saturating_mul(100) / n).min(100));
-                let should_emit = match percent {
-                    Some(_) => percent != last_percent,
-                    None => last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE),
-                };
+                // Audit L-6: the 200ms floor applies whether or not the
+                // total is known — with an unknown total this fired every
+                // chunk for up to 15 minutes (~4500 full-JSON publishes).
+                // A percent change with a known total is an additional
+                // trigger, still floored by the same throttle.
+                let throttled = last_emit.is_some_and(|t| t.elapsed() < PROGRESS_THROTTLE);
+                let should_emit = !throttled
+                    && match percent {
+                        Some(_) => percent != last_percent,
+                        None => true,
+                    };
                 if should_emit {
                     last_percent = percent;
                     last_emit = Some(Instant::now());

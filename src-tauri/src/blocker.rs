@@ -136,6 +136,8 @@ pub struct Blocker {
     stats_lock: Mutex<()>,
     // Last persisted totals; guarded by stats_lock. `save_stats_if_changed`
     // skips the serialize+fsync write when nothing moved since the last save.
+    // Audit M-6: the 60s saver (and the crash handler) skip their fsync
+    // write when nothing changed; forced saves (exit, update) bypass it.
     last_saved_stats: Mutex<Option<(usize, usize)>>,
     stats_path: PathBuf,
     blocked_base: usize,
@@ -644,6 +646,8 @@ impl Blocker {
             snapshot_generation: AtomicU64::new(0),
             refreshing: AtomicBool::new(false),
             stats_lock: Mutex::new(()),
+            // `None` until the first successful write: an untouched counter
+            // still persists once (harmless), then the saver goes quiet.
             last_saved_stats: Mutex::new(None),
             stats_path: stats_path(cache),
             blocked_base: lifetime.blocked,
@@ -828,6 +832,8 @@ impl Blocker {
     /// Spawn a background thread that persists lifetime totals every 60s, so
     /// a kill/crash/power loss loses at most a minute of counts instead of the
     /// whole session. Exits when the last `Arc` is dropped (app teardown).
+    /// Audit M-6: the periodic save skips the fsync write when the totals
+    /// are unchanged since the last persist (idle session = quiet disk).
     pub fn spawn_stats_saver(self: &Arc<Self>) {
         if self.verify {
             return;
@@ -858,14 +864,17 @@ impl Blocker {
             popups: self.lifetime_popups(),
         };
         if let Ok(bytes) = serde_json::to_vec(&stats) {
-            if let Err(err) = write_bytes_atomic(&self.stats_path, &bytes) {
-                log_error!("Save lifetime protection counts: {err}");
-            } else {
-                let mut last = self
-                    .last_saved_stats
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                *last = Some((stats.blocked, stats.popups));
+            match write_bytes_atomic(&self.stats_path, &bytes) {
+                Ok(()) => {
+                    let mut last = self
+                        .last_saved_stats
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    *last = Some((stats.blocked, stats.popups));
+                }
+                Err(err) => {
+                    log_error!("Save lifetime protection counts: {err}");
+                }
             }
         }
     }

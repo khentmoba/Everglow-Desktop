@@ -185,7 +185,9 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
         "adblock": adblock,
         "stats": stats,
         "preferences": preferences,
-        "update": update
+        "update": update,
+        // Audit M-1: a session-long fail-open must survive any window sync.
+        "inspectionFailed": crate::INSPECTION_FAILED.load(Ordering::Acquire),
     });
     window.eval(format!(
         "window.dispatchEvent(new CustomEvent('everglow-window-state', {{detail:{state}}}))"
@@ -281,7 +283,12 @@ pub fn install(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut source = PWSTR::null();
-                args.Source(&mut source)?;
+                // Audit L-4: a transient COM failure here must not surface
+                // as an unlogged handler error — log and drop the message.
+                if let Err(err) = args.Source(&mut source) {
+                    log_error!("Window-control message source: {err}");
+                    return Ok(());
+                }
                 let source = take_pwstr(source);
                 if !trusted(&source, verify) {
                     return Ok(());

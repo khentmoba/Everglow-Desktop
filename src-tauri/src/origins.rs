@@ -7,6 +7,16 @@ pub const PRIMARY: &str = "https://everglow-1c6db.web.app";
 pub const ALTERNATE: &str = "https://everglow-1c6db.firebaseapp.com";
 pub const HOME: &str = "https://everglow-1c6db.web.app/";
 
+/// `HOME` parsed once (audit L-5): the `expect` here fires at first use,
+/// pinned by the startup/origin tests, instead of panicking in a UI-thread
+/// action handler if the const is ever edited into an invalid literal.
+pub fn home_url() -> Url {
+    static HOME_URL: std::sync::OnceLock<Url> = std::sync::OnceLock::new();
+    HOME_URL
+        .get_or_init(|| Url::parse(HOME).expect("HOME const must be a valid URL"))
+        .clone()
+}
+
 pub const ORIGINS: [&str; 2] = [PRIMARY, ALTERNATE];
 pub const HOSTS: [&str; 2] = ["everglow-1c6db.web.app", "everglow-1c6db.firebaseapp.com"];
 

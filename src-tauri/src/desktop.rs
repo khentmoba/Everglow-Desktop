@@ -3,7 +3,10 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::Duration,
 };
 use tauri::{Manager, WebviewWindow};
@@ -73,6 +76,10 @@ pub struct DesktopState {
     write_lock: Mutex<()>,
     edge_wake: (Mutex<()>, Condvar),
     pub cache_busy: std::sync::atomic::AtomicBool,
+    /// Audit M-4: bumped per clear; the 30s watchdog only resets the busy
+    /// flag when its generation still owns the slot (a completion that
+    /// landed first bumps it too, so the watchdog never races a success).
+    cache_generation: AtomicU64,
     pub fullscreen_transition: std::sync::atomic::AtomicBool,
     pub fullscreen: std::sync::atomic::AtomicBool,
     pub always_show_titlebar: std::sync::atomic::AtomicBool,
@@ -102,6 +109,7 @@ impl DesktopState {
             write_lock: Mutex::new(()),
             edge_wake: (Mutex::new(()), Condvar::new()),
             cache_busy: false.into(),
+            cache_generation: AtomicU64::new(0),
             fullscreen_transition: false.into(),
             fullscreen: false.into(),
             always_show_titlebar: always_show_titlebar.into(),
@@ -134,16 +142,11 @@ impl DesktopState {
     }
 
     fn write(&self, preferences: &Preferences) -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = self.path.with_extension("tmp");
-        // Flush before the rename so a power loss cannot leave a zero-length
-        // or stale settings file. Settings are tiny; the sync cost is nil.
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&temporary)?;
-            file.write_all(&serde_json::to_vec_pretty(preferences)?)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(temporary, &self.path)?;
+        // Audit M-5: delegate to the shared atomic writer, which creates
+        // the parent directory first — every other writer does; the
+        // hand-rolled version failed every save forever if the dir was
+        // deleted mid-session.
+        crate::blocker::write_bytes_atomic(&self.path, &serde_json::to_vec_pretty(preferences)?)?;
         Ok(())
     }
 
@@ -358,10 +361,22 @@ pub fn restore_layout(window: &WebviewWindow) -> Result<(), Box<dyn std::error::
 }
 
 fn cache_status(window: &WebviewWindow, message: &str) {
-    let _ = window.eval(format!(
+    // Audit L-3: log failures (throttled) instead of discarding them — the
+    // clear-cache completion status has no retry.
+    if let Err(err) = window.eval(format!(
         "window.dispatchEvent(new CustomEvent('everglow-cache-status', {{detail:{}}}))",
         serde_json::json!(message)
-    ));
+    )) {
+        static CACHE_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+            std::sync::OnceLock::new();
+        let count = CACHE_FAILURES
+            .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count == 1 || count.is_multiple_of(100) {
+            log_error!("Cache status eval failed (#{count}): {err}");
+        }
+    }
 }
 
 pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
@@ -372,6 +387,31 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
     {
         return Ok(());
     }
+    // Audit M-4: `cache_busy` is cleared by the completion handler and the
+    // synchronous error paths only — if the completion never fires (browser
+    // process dies mid-clear), every later click silently no-ops. A
+    // generation-tokened watchdog (like the extension handshake timeout)
+    // resets the flag after 30s so Clear stays usable.
+    let generation = window
+        .state::<Arc<DesktopState>>()
+        .cache_generation
+        .fetch_add(1, Ordering::AcqRel)
+        + 1;
+    let watchdog_window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let state = watchdog_window.state::<Arc<DesktopState>>();
+        if state.cache_generation.load(Ordering::Acquire) == generation
+            && state.cache_busy.swap(false, Ordering::AcqRel)
+        {
+            state.cache_generation.fetch_add(1, Ordering::AcqRel);
+            log_error!("Clear cache: completion never arrived; reset busy flag");
+            cache_status(
+                &watchdog_window,
+                "Could not clear cached files. Please try again.",
+            );
+        }
+    });
     cache_status(window, "Clearing cached files…");
     let callback_window = window.clone();
     let result = window.with_webview(move |view| unsafe {
@@ -386,6 +426,12 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
             profile.ClearBrowsingData(
                 COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
                 &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                    // Audit M-4: bump the generation so the 30s watchdog
+                    // stands down instead of overwriting this completion.
+                    completed_window
+                        .state::<Arc<DesktopState>>()
+                        .cache_generation
+                        .fetch_add(1, Ordering::AcqRel);
                     completed_window
                         .state::<Arc<DesktopState>>()
                         .cache_busy
@@ -406,6 +452,10 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
             log_error!("Clear cache: {error}");
             callback_window
                 .state::<Arc<DesktopState>>()
+                .cache_generation
+                .fetch_add(1, Ordering::AcqRel);
+            callback_window
+                .state::<Arc<DesktopState>>()
                 .cache_busy
                 .store(false, Ordering::Release);
             cache_status(
@@ -415,6 +465,10 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
         }
     });
     if result.is_err() {
+        window
+            .state::<Arc<DesktopState>>()
+            .cache_generation
+            .fetch_add(1, Ordering::AcqRel);
         window
             .state::<Arc<DesktopState>>()
             .cache_busy
@@ -553,17 +607,21 @@ mod tests {
 
     #[test]
     fn toggle_failure_leaves_preferences_unchanged() {
-        // Point the settings path into a nonexistent directory: the write
-        // fails, and the in-memory preferences must stay put (fail-atomic).
-        let dir = std::env::temp_dir().join(format!(
-            "everglow-prefs-fail-test-{}-missing",
-            std::process::id()
-        ));
-        let path = dir.join("desktop-settings.json");
+        // Audit M-5: the writer now creates the parent dir, so a missing dir
+        // is no longer a failure — block the path with a regular FILE
+        // instead (file-as-parent cannot be created), and the in-memory
+        // preferences must stay put (fail-atomic).
+        let dir =
+            std::env::temp_dir().join(format!("everglow-prefs-fail-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker_file = dir.join("blocking-file");
+        std::fs::write(&blocker_file, b"x").unwrap();
+        let path = blocker_file.join("desktop-settings.json");
         let state = DesktopState::load(path);
         let before = state.preferences();
         assert!(state.toggle(Setting::Titlebar).is_err());
         assert_eq!(state.preferences(), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

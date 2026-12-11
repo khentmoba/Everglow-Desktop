@@ -1,7 +1,15 @@
 // Reports what the installer actually ships from vendor/ubol, by top-level area.
 // Informational in CI; run locally before vendoring a new uBOL build.
+// `--check` gates on a size/file-count budget so bundle growth fails CI
+// instead of shipping unnoticed (audit L-2).
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+
+// Budget measured on the pruned bundle (defaults + regional lists only):
+// 867 files / ~30.4 MB. Found via the informational report; bump only
+// alongside a deliberate vendoring change.
+const MAX_FILES = 880;
+const MAX_BYTES = 32 * 1024 * 1024;
 
 const root = 'vendor/ubol';
 if (!existsSync(root)) {
@@ -46,4 +54,17 @@ if (process.argv.includes('--json')) {
   if (generatedPresent) {
     console.log('warning: _metadata/generated_indexed_rulesets is present (runtime-generated cache; gitignored, regenerated on first run).');
   }
+}
+
+if (process.argv.includes('--check')) {
+  const overFiles = files.length > MAX_FILES;
+  const overBytes = totalBytes > MAX_BYTES;
+  if (overFiles || overBytes) {
+    console.error(
+      `Bundle budget exceeded: ${files.length} files (max ${MAX_FILES}), ${mb(totalBytes)} MB (max ${mb(MAX_BYTES)} MB). ` +
+        'Prune unneeded rulesets or raise the budget in scripts/audit-bundle.mjs with the vendoring change.'
+    );
+    process.exit(1);
+  }
+  console.log(`Bundle within budget: ${files.length} files, ${mb(totalBytes)} MB.`);
 }

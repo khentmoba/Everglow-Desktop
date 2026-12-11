@@ -33,7 +33,7 @@ jobs:
         with:
           tool: cargo-audit@0.22.0
       - run: cargo audit --file src-tauri/Cargo.lock
-      - run: node scripts/audit-bundle.mjs
+      - run: node scripts/audit-bundle.mjs --check
       - run: node --check ui/chrome.js
       - run: node --check ui/startup.js
       - run: node --test scripts/release-contract.test.mjs

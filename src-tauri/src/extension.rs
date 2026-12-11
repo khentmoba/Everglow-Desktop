@@ -83,7 +83,11 @@ fn wait_for_protection(
                     return Ok(());
                 };
                 let mut source = PWSTR::null();
-                args.Source(&mut source)?;
+                // Audit L-4: log and drop instead of propagating.
+                if let Err(err) = args.Source(&mut source) {
+                    log_error!("Extension ready message source: {err}");
+                    return Ok(());
+                }
                 // No general-purpose IPC: only our local extension's exact ready page is accepted.
                 if take_pwstr(source) != expected_source {
                     return Ok(());

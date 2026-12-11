@@ -39,7 +39,11 @@ pub fn install(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut source = PWSTR::null();
-                args.Source(&mut source)?;
+                // Audit L-4: log and drop instead of propagating the COM error.
+                if let Err(err) = args.Source(&mut source) {
+                    log_error!("Website bridge message source: {err}");
+                    return Ok(());
+                }
                 let source = take_pwstr(source);
                 let mut message = PWSTR::null();
                 if args.TryGetWebMessageAsString(&mut message).is_ok()
