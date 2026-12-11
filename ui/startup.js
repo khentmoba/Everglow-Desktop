@@ -1,4 +1,4 @@
-﻿const send = action => window.chrome.webview.postMessage(`everglow-startup:${action}`);
+﻿const send = action => window.chrome?.webview?.postMessage(`everglow-startup:${action}`);
 window.addEventListener('everglow-startup-state', event => {
   const failed = event.detail.phase === 'error';
   document.querySelector('main').setAttribute('aria-busy', String(!failed));

@@ -379,41 +379,73 @@ fn cache_status(window: &WebviewWindow, message: &str) {
     }
 }
 
-pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
-    if window
-        .state::<Arc<DesktopState>>()
-        .cache_busy
-        .swap(true, Ordering::AcqRel)
+/// How long a clear-cache operation may run before the COM completion is
+/// presumed lost (e.g. the browser process died mid-clear). Clearing the
+/// disk cache is a seconds-scale operation; 30 s is generous headroom.
+const CACHE_CLEAR_WATCHDOG: Duration = Duration::from_secs(30);
+
+/// Claim and release the clear-cache latch for `generation`, atomically:
+/// the winner of the generation `compare_exchange` (generation ->
+/// generation+1) is the only caller allowed to clear `cache_busy` and
+/// report status. A stale completion (its operation already timed out
+/// and a newer clear is running) loses the claim and touches neither
+/// the newer operation's latch nor its status; and because the claim is
+/// a single atomic step, there is no check-then-act window for a
+/// watchdog claim + reclick to slip through between a load and a CAS.
+/// Returns whether this call claimed and released.
+fn release_cache_latch(state: &DesktopState, generation: u64) -> bool {
+    if state
+        .cache_generation
+        .compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
     {
+        return false;
+    }
+    state.cache_busy.store(false, Ordering::Release);
+    true
+}
+
+/// Watchdog for a clear-cache operation whose completion callback never
+/// fires: without this, `cache_busy` stays set forever, every later click
+/// is silently dropped, and the button stays disabled until restart.
+/// Spawns a `std::thread` (the completion path already runs off the UI
+/// thread's event loop) that, after `CACHE_CLEAR_WATCHDOG`, claims the
+/// operation via the same atomic `release_cache_latch` the completions
+/// use and reports failure — unless the operation already finished and
+/// claimed the release itself.
+fn spawn_cache_watchdog(window: WebviewWindow, generation: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(CACHE_CLEAR_WATCHDOG);
+        let state = window.state::<Arc<DesktopState>>();
+        if release_cache_latch(&state, generation) {
+            cache_status(&window, "Could not clear cached files. Please try again.");
+        }
+    });
+}
+
+pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
+    let state = window.state::<Arc<DesktopState>>();
+    if state.cache_busy.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
     // Audit M-4: `cache_busy` is cleared by the completion handler and the
     // synchronous error paths only — if the completion never fires (browser
     // process dies mid-clear), every later click silently no-ops. A
     // generation-tokened watchdog (like the extension handshake timeout)
-    // resets the flag after 30s so Clear stays usable.
-    let generation = window
-        .state::<Arc<DesktopState>>()
-        .cache_generation
-        .fetch_add(1, Ordering::AcqRel)
-        + 1;
-    let watchdog_window = window.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        let state = watchdog_window.state::<Arc<DesktopState>>();
-        if state.cache_generation.load(Ordering::Acquire) == generation
-            && state.cache_busy.swap(false, Ordering::AcqRel)
-        {
-            state.cache_generation.fetch_add(1, Ordering::AcqRel);
-            log_error!("Clear cache: completion never arrived; reset busy flag");
-            cache_status(
-                &watchdog_window,
-                "Could not clear cached files. Please try again.",
-            );
-        }
-    });
+    // resets the flag after 30s so Clear stays usable. The release is an
+    // atomic generation claim (`release_cache_latch`): whichever of the
+    // completion or the watchdog claims first wins, and a late completion
+    // can never clear a newer operation's latch or overwrite its status.
+    let generation = state.cache_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    spawn_cache_watchdog(window.clone(), generation);
     cache_status(window, "Clearing cached files…");
     let callback_window = window.clone();
+    let callback_generation = generation;
     let result = window.with_webview(move |view| unsafe {
         let result = (|| -> windows::core::Result<()> {
             let profile = view
@@ -426,53 +458,41 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
             profile.ClearBrowsingData(
                 COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
                 &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
-                    // Audit M-4: bump the generation so the 30s watchdog
-                    // stands down instead of overwriting this completion.
-                    completed_window
-                        .state::<Arc<DesktopState>>()
-                        .cache_generation
-                        .fetch_add(1, Ordering::AcqRel);
-                    completed_window
-                        .state::<Arc<DesktopState>>()
-                        .cache_busy
-                        .store(false, Ordering::Release);
-                    cache_status(
-                        &completed_window,
-                        if result.is_ok() {
-                            "Cached files cleared. You’re still signed in."
-                        } else {
-                            "Could not clear cached files. Please try again."
-                        },
-                    );
+                    // Guarded release: a late completion for a timed-out
+                    // operation must not clear a newer operation's latch
+                    // (and must not overwrite its status with our stale
+                    // "Cleared" message either).
+                    if release_cache_latch(
+                        &completed_window.state::<Arc<DesktopState>>(),
+                        callback_generation,
+                    ) {
+                        cache_status(
+                            &completed_window,
+                            if result.is_ok() {
+                                "Cached files cleared. You’re still signed in."
+                            } else {
+                                "Could not clear cached files. Please try again."
+                            },
+                        );
+                    }
                     Ok(())
                 })),
             )
         })();
         if let Err(error) = result {
             log_error!("Clear cache: {error}");
-            callback_window
-                .state::<Arc<DesktopState>>()
-                .cache_generation
-                .fetch_add(1, Ordering::AcqRel);
-            callback_window
-                .state::<Arc<DesktopState>>()
-                .cache_busy
-                .store(false, Ordering::Release);
-            cache_status(
-                &callback_window,
-                "Could not clear cached files. Please try again.",
-            );
+            if release_cache_latch(
+                &callback_window.state::<Arc<DesktopState>>(),
+                callback_generation,
+            ) {
+                cache_status(
+                    &callback_window,
+                    "Could not clear cached files. Please try again.",
+                );
+            }
         }
     });
-    if result.is_err() {
-        window
-            .state::<Arc<DesktopState>>()
-            .cache_generation
-            .fetch_add(1, Ordering::AcqRel);
-        window
-            .state::<Arc<DesktopState>>()
-            .cache_busy
-            .store(false, Ordering::Release);
+    if result.is_err() && release_cache_latch(&state, generation) {
         cache_status(window, "Could not clear cached files. Please try again.");
     }
     result

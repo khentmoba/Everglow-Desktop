@@ -150,7 +150,24 @@ fn crash_path(data_dir: &std::path::Path) -> PathBuf {
 }
 
 pub(crate) fn load_crash_record(data_dir: &std::path::Path) -> CrashRecord {
-    if let Some(bytes) = crate::blocker::read_capped(&crash_path(data_dir), 8192) {
+    load_crash_record_detailed(data_dir).0
+}
+
+/// Like `load_crash_record`, but also reports whether the on-disk file
+/// was present yet unusable. Callers that skip a write when the record
+/// reads `{0, 0}` need the distinction: any present-but-unusable file
+/// (invalid JSON, wrong shape, oversized, or unreadable after metadata
+/// succeeds) must still be rewritten (self-healed), not treated as
+/// already-clear forever. A missing file is the only clean `{0, 0}`.
+pub(crate) fn load_crash_record_detailed(data_dir: &std::path::Path) -> (CrashRecord, bool) {
+    let path = crash_path(data_dir);
+    // Present but `read_capped` refuses it (oversized — it logs itself —
+    // or a read error after metadata succeeds): corrupt, not missing.
+    // `read_capped` conflates the two, so probe existence first.
+    if std::fs::metadata(&path).is_ok() {
+        let Some(bytes) = crate::blocker::read_capped(&path, 8192) else {
+            return (CrashRecord { count: 0, last: 0 }, true);
+        };
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             let count = value
                 .get("count")
@@ -160,11 +177,27 @@ pub(crate) fn load_crash_record(data_dir: &std::path::Path) -> CrashRecord {
                 .get("last")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
-            return CrashRecord { count, last };
+            // Valid JSON of the wrong shape (non-object, or count/last
+            // missing/non-numeric) reads {0,0} through the tolerant
+            // defaults above but is still not a crash record: flag it so
+            // the clear rewrites a proper one. The returned record keeps
+            // the tolerant defaults either way.
+            let well_shaped = value.as_object().is_some_and(|object| {
+                object
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some()
+                    && object
+                        .get("last")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some()
+            });
+            return (CrashRecord { count, last }, !well_shaped);
         }
         log_error!("Browser crash record unreadable; starting fresh");
+        return (CrashRecord { count: 0, last: 0 }, true);
     }
-    CrashRecord { count: 0, last: 0 }
+    (CrashRecord { count: 0, last: 0 }, false)
 }
 
 pub(crate) fn save_crash_record(data_dir: &std::path::Path, record: &CrashRecord) {
@@ -215,6 +248,22 @@ pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
     should_stop_restarting(&record, now)
 }
 
+/// Clear the crash streak in `data_dir`. The on-disk record is already
+/// `{0, 0}` in the steady state, so skip the create+fsync+rename when
+/// there is nothing to clear: this runs on the UI thread per navigation.
+/// A present-but-unusable file (invalid JSON, wrong shape, oversized,
+/// unreadable) also reads `{0, 0}` but is NOT skipped: rewriting it
+/// self-heals the file (and stops the unreadable-record error from
+/// repeating on every navigation). Backs `clear_browser_crash`'s
+/// dirty-gated fast path once a crash was noted this session.
+pub(crate) fn clear_crash_record(data_dir: &std::path::Path) {
+    let (current, corrupt) = load_crash_record_detailed(data_dir);
+    if current.count == 0 && current.last == 0 && !corrupt {
+        return;
+    }
+    save_crash_record(data_dir, &CrashRecord { count: 0, last: 0 });
+}
+
 /// A successful navigation proves the app can run; clear the streak so one
 /// bad day cannot haunt the next month. Audit M-2: runs on every
 /// `NavigationCompleted` on the UI thread — skip the atomic fsync write
@@ -227,7 +276,7 @@ pub(crate) fn clear_browser_crash(app: &AppHandle) {
     let Some(dir) = crash_dir(app) else {
         return;
     };
-    save_crash_record(&dir, &CrashRecord { count: 0, last: 0 });
+    clear_crash_record(&dir);
 }
 
 pub fn fail(app: &AppHandle, message: &str) {
@@ -578,6 +627,102 @@ mod tests {
         let cleared = super::load_crash_record(&dir);
         assert_eq!(cleared.count, 0);
         assert_eq!(cleared.last, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clearing_an_already_clear_crash_record_leaves_the_file_untouched() {
+        // Steady state: every successful navigation calls
+        // `clear_browser_crash`. When the record is already {0, 0} the
+        // clear must not rewrite the file (create + fsync + rename on the
+        // UI thread per navigation).
+        let dir =
+            std::env::temp_dir().join(format!("everglow-crash-clear-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::save_crash_record(&dir, &CrashRecord { count: 0, last: 0 });
+        let path = super::crash_path(&dir);
+        let before = std::fs::metadata(&path).unwrap();
+        let before_bytes = std::fs::read(&path).unwrap();
+        // `clear_browser_crash` delegates here; already clear -> no write.
+        super::clear_crash_record(&dir);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(before_bytes, std::fs::read(&path).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clearing_a_corrupt_crash_record_rewrites_it() {
+        // A corrupt file reads {0, 0} but must NOT be treated as
+        // already-clear: the clear rewrites it so the unreadable-record
+        // error does not repeat on every navigation.
+        let dir = std::env::temp_dir().join(format!(
+            "everglow-crash-corrupt-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = super::crash_path(&dir);
+        std::fs::write(&path, b"not json at all").unwrap();
+        super::clear_crash_record(&dir);
+        let healed = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            healed.contains("\"count\":0"),
+            "corrupt record rewritten: {healed}"
+        );
+        let loaded = super::load_crash_record(&dir);
+        assert_eq!((loaded.count, loaded.last), (0, 0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wrong_shape_and_oversized_crash_records_are_corrupt() {
+        // Every present-but-unusable shape must report corrupt so the
+        // clear rewrites it; only a missing file or a well-shaped record
+        // is clean.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-crash-shape-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = super::crash_path(&dir);
+        // Missing file: clean {0, 0}.
+        let (record, corrupt) = super::load_crash_record_detailed(&dir);
+        assert_eq!((record.count, record.last, corrupt), (0, 0, false));
+        // Well-shaped record: clean, values kept.
+        std::fs::write(&path, br#"{"count":2,"last":99}"#).unwrap();
+        let (record, corrupt) = super::load_crash_record_detailed(&dir);
+        assert_eq!((record.count, record.last, corrupt), (2, 99, false));
+        // Valid JSON, wrong shape: corrupt; the returned record keeps the
+        // tolerant per-field defaults (present numeric fields survive,
+        // missing/non-numeric ones read 0).
+        for wrong in [
+            br#"[1,2]"#.as_slice(),
+            br#"{"count":2}"#.as_slice(),
+            br#"{"count":"x","last":1}"#.as_slice(),
+        ] {
+            std::fs::write(&path, wrong).unwrap();
+            let (record, corrupt) = super::load_crash_record_detailed(&dir);
+            assert!(
+                corrupt,
+                "wrong shape must be corrupt: {}",
+                String::from_utf8_lossy(wrong)
+            );
+            let expected = match wrong as &[u8] {
+                br#"{"count":2}"# => (2, 0),
+                br#"{"count":"x","last":1}"# => (0, 1),
+                _ => (0, 0),
+            };
+            assert_eq!((record.count, record.last), expected);
+            // And the clear heals it into a proper record.
+            super::clear_crash_record(&dir);
+            let healed = super::load_crash_record_detailed(&dir);
+            assert_eq!((healed.0.count, healed.0.last, healed.1), (0, 0, false));
+        }
+        // Oversized file (past the 8192 cap): present but refused -> corrupt.
+        std::fs::write(&path, vec![b'x'; 8193]).unwrap();
+        let (_, corrupt) = super::load_crash_record_detailed(&dir);
+        assert!(corrupt, "oversized record must be corrupt");
+        super::clear_crash_record(&dir);
+        let healed = super::load_crash_record_detailed(&dir);
+        assert_eq!((healed.0.count, healed.0.last, healed.1), (0, 0, false));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
