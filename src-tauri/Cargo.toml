@@ -28,3 +28,11 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dw
 lto = "thin"
 codegen-units = 1
 strip = true
+# Dozens of WebView2 event handlers are `extern "system"` trampolines over
+# Rust closures. Unwinding a panic through C++/COM frames is UB in Rust's
+# FFI model; abort instead so the panic hook logs and the process dies
+# cleanly (and the binary shrinks). The tradeoff — a detached-thread panic
+# now kills the process instead of silently killing the thread — is the
+# intent: the codebase's own comments treat a silently-dead thread as a
+# defect class, not a feature.
+panic = "abort"

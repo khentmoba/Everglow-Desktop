@@ -166,13 +166,21 @@ fn wait_for_protection(
                     .and_then(|slot| *slot)
                     .unwrap_or(0);
                 let core_for_removal = timeout_window.clone();
-                let _ = core_for_removal.with_webview(move |view| {
+                // Audit D1 (review round 1): `with_webview` failure here must log,
+                // not swallow — a lost removal leaks the handler for the launch,
+                // and the timeout path below already fails visibly either way.
+                if let Err(error) = core_for_removal.with_webview(move |view| {
                     if let Ok(core) = view.controller().CoreWebView2() {
                         if let Err(err) = core.remove_WebMessageReceived(token) {
                             log_error!("Remove protection-ready handler on timeout: {err}");
                         }
                     }
-                });
+                }) {
+                    crate::diagnostics::log_eval_failure(
+                        "extension handler removal with_webview",
+                        &error,
+                    );
+                }
                 // Pausing during the handshake disables the extension and reloads,
                 // so the ready page will never answer; open Everglow paused
                 // rather than failing. `timeout_window` is a WebviewWindow clone

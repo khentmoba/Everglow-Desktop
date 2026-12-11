@@ -33,24 +33,24 @@ pub struct UpdateState {
 
 impl UpdateState {
     pub fn status(&self) -> Status {
+        // Audit L-7: derive `action` inside one critical section, in the
+        // same ready -> available -> status lock order download() uses
+        // when it publishes the ready slot and clears available, so a
+        // concurrent publish can never hand sync_window a torn
+        // (phase ready, stale action) snapshot.
+        let ready = self.ready.lock().unwrap_or_else(|error| error.into_inner());
+        let available = self
+            .available
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut status = self
             .status
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        status.action = if self
-            .ready
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-        {
+        status.action = if ready.is_some() {
             "install"
-        } else if self
-            .available
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-        {
+        } else if available.is_some() {
             "download"
         } else {
             "check"

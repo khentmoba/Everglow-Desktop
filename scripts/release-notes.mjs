@@ -2,7 +2,8 @@
 //   node scripts/release-notes.mjs [version] [--out file]
 // The version defaults to package.json. The release workflow, the release contract test and
 // local previews all use this script so there is one changelog parser.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const COMMIT_STYLE = /^- (?:Merge (?:pull request|branch)\b|(?:feat|fix|chore|ci|docs|test|refactor|perf|build|style)(?:\([^)]*\))?!?:)/i;
@@ -24,7 +25,27 @@ export function extractReleaseNotes(changelog, version) {
   return notes;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Audit L-9: compare realpaths — raw string equality between a normalized
+// absolute path and argv as-passed breaks (script exits 0 printing nothing)
+// under relative paths, `.\scripts\...`, or 8.3-name roots.
+const selfPath = (() => {
+  try {
+    return realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return fileURLToPath(import.meta.url);
+  }
+})();
+const invokedPath = process.argv[1]
+  ? (() => {
+      try {
+        return realpathSync(resolve(process.cwd(), process.argv[1]));
+      } catch {
+        return process.argv[1];
+      }
+    })()
+  : null;
+
+if (invokedPath && invokedPath === selfPath) {
   const args = process.argv.slice(2);
   const outIndex = args.indexOf('--out');
   const out = outIndex === -1 ? null : args.splice(outIndex, 2)[1];
