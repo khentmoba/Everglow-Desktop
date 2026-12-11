@@ -236,7 +236,10 @@ pub fn install(
                         }
                         return Ok(());
                     }
-                    let extension = extension.expect("checked extension");
+                    let Some(extension) = extension else {
+                        log_error!("Unable to load cosmetic/scriptlet blocker: missing extension");
+                        return Ok(());
+                    };
                     let init_result = (|| -> windows::core::Result<()> {
                         let mut id = PWSTR::null();
                         extension.Id(&mut id)?;

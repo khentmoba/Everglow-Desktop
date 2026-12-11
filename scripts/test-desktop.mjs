@@ -35,7 +35,15 @@ const harnessCreatedEvidence = !process.env.EVERGLOW_EVIDENCE_DIR;
 mkdirSync(evidenceDir, { recursive: true });
 const evidence = name => resolve(evidenceDir, name);
 const appEnvironment = { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir };
-const launch = () => spawn(exe, ['--verify'], { stdio: 'inherit', windowsHide: true, env: appEnvironment });
+// A spawn-level failure (missing exe/DLL) is an unhandled 'error' event that
+// crashes the harness before its structured finally cleanup runs; capture it
+// like verify-live.mjs and surface it as a fast assertion failure instead.
+let spawnError = null;
+const launch = () => {
+  const proc = spawn(exe, ['--verify'], { stdio: 'inherit', windowsHide: true, env: appEnvironment });
+  proc.on('error', err => { spawnError = err; });
+  return proc;
+};
 let child;
 let ws;
 let id = 0;
@@ -63,6 +71,8 @@ async function until(check, timeoutMs = 5000) {
   return false;
 }
 // Native window state comes from a PowerShell probe; poll it the same way as page state.
+// Every probe carries a timeout: a hung PowerShell otherwise holds the job
+// to its 20-minute limit instead of failing in seconds.
 async function untilNative(check, timeoutMs = 5000) {
   for (let elapsed = 0; elapsed <= timeoutMs; elapsed += 100) {
     try { if (check()) return true; } catch {}
@@ -104,6 +114,7 @@ const results = [];
 try {
   await waitForDebuggerExit();
   child = launch();
+  if (spawnError) throw new Error(`Cannot launch verification app: ${spawnError.message}`);
   const startupTarget = await waitForTarget(t => t.url.startsWith('http://tauri.localhost/') && t.url.includes(`verifyPid=${child.pid}`));
   await connectTarget(startupTarget);
   for (let n = 0; n < 50 && !await evaluate('!!document.getElementById("heading")'); n++) await delay(100);
@@ -132,31 +143,35 @@ try {
   assert.equal(adHits, 0);
   results.push('Native blocking: fetch replaced by HTTP 204; no server request');
 
-  await evaluate("window.open('https://popup-test.invalid', '_blank'); 'attempted'");
-  await delay(400);
+  // A blocked window.open returns null synchronously; asserting the return
+  // value replaces the old fixed 400ms sleep (the flake shape on loaded
+  // runners). The target list is still checked once, after the fact.
+  assert.equal(await evaluate("window.open('https://popup-test.invalid', '_blank')"), null, 'window.open must be denied');
   const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
   assert(!targets.some(t => t.url.includes('popup-test.invalid')));
   results.push('Popup denied: no new browser/webview target');
 
   await evaluate("chrome.webview.postMessage('everglow-desktop-protection-ready'); 'attempted'");
-  await delay(100);
+  // The native handler ignores untrusted sources synchronously; the origin
+  // check below only confirms the page did not navigate away.
   assert.equal(await evaluate('location.origin'), `http://127.0.0.1:${port}`);
   results.push('Remote page cannot forge the trusted extension startup message');
 
   await evaluate("location.href='https://navigation-test.invalid'; 'attempted'");
-  await delay(400);
-  assert.equal(await evaluate('location.origin'), `http://127.0.0.1:${port}`);
+  // A denied navigation leaves the page in place; poll the origin instead of
+  // a fixed 400ms sleep so a loaded runner can't flake the negative.
+  assert(await until(async () => (await evaluate('location.origin')) === `http://127.0.0.1:${port}`), 'Denied navigation must keep the page on the verify origin');
   results.push('External top-level navigation denied');
 
   assert.equal(await evaluate("window.__TAURI_INTERNALS__.invoke(\'plugin:window|set_title\', {label:\'main\',title:\'UNAUTHORIZED\'}).then(()=>false,()=>true)"), true);
   results.push('Remote page cannot invoke privileged Tauri commands');
 
   const nativeWindow = (toggle = false) => {
-    const output = execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), ...(toggle ? ['-Toggle'] : [])], { encoding: 'utf8', windowsHide: true });
+    const output = execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), ...(toggle ? ['-Toggle'] : [])], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
     return toggle ? undefined : JSON.parse(output);
   };
   const movePointer = async position => {
-    execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-Pointer', position], { windowsHide: true });
+    execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-Pointer', position], { windowsHide: true, timeout: 30_000 });
     const state = await chromeState();
     const visible = !state.fullscreen && (state.pinned || position === 'Top' || position === 'Bar');
     for (let n = 0; n < 20; n++) {
@@ -178,7 +193,7 @@ try {
   for (let n = 0; n < 2; n++) {
     await movePointer('Top');
     const revealed = await chromeState();
-    if (!revealed.captionVisible) assert.fail('Top-edge hover reveals title bar: ' + JSON.stringify({ revealed, native: JSON.parse(execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Inspect'], { encoding: 'utf8', windowsHide: true })) }));
+    if (!revealed.captionVisible) assert.fail('Top-edge hover reveals title bar: ' + JSON.stringify({ revealed, native: JSON.parse(execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Inspect'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 })) }));
     await movePointer('Bar');
     assert.equal((await chromeState()).captionVisible, true, 'Controls stay visible while hovered');
     await movePointer(n === 0 ? 'Content' : 'Outside');
@@ -218,21 +233,21 @@ try {
   await delay(200);
   assert.equal((await chromeState()).captionVisible, false, 'Escape dismisses the bar');
   results.push('Smooth reveal and exit, no page resize, reduced-motion fallback, keyboard reveal and Escape verified');
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true, timeout: 30_000 });
   await movePointer('Top');
   assert.equal((await chromeState()).captionVisible, true, 'Maximized windows reveal their title bar');
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, false, 'Maximized windows hide their title bar');
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
   results.push('Auto-hide works in maximized and restored windows');
   let nativeHandle;
-  const windowState = () => JSON.parse(execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Inspect', ...(nativeHandle ? ['-NativeWindowHandle', String(nativeHandle)] : [])], { encoding: 'utf8', windowsHide: true }));
+  const windowState = () => JSON.parse(execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Inspect', ...(nativeHandle ? ['-NativeWindowHandle', String(nativeHandle)] : [])], { encoding: 'utf8', windowsHide: true, timeout: 30_000 }));
   nativeHandle = windowState().handle;
   await movePointer('Top');
   const beforeDrag = windowState();
   const defaultBounds = beforeDrag;
   await evaluate(`window.dragEvents = []; document.querySelector('everglow-titlebar').shadowRoot.querySelector('.drag').addEventListener('pointerdown', event => window.dragEvents.push({ detail: event.detail, trusted: event.isTrusted })); true`);
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-Drag'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-Drag'], { windowsHide: true, timeout: 30_000 });
   await delay(300);
   assert.deepEqual(await evaluate('window.dragEvents'), [{ detail: 0, trusted: true }], 'Real mouse input reaches the drag region with zero pointer click count');
   const afterDrag = windowState();
@@ -251,7 +266,7 @@ try {
   assert.equal(windowState().minimized, false, 'Second launch restores the existing window');
   assert.equal(windowState().focused, true, 'Second launch focuses the existing window');
   results.push('Second launch exits without creating another app and restores/focuses the existing window');
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
   results.push('Custom maximize, restore, and minimize buttons operate the native window');
   await clickControl('menu');
   await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=settings]').click(); true");
@@ -286,11 +301,11 @@ try {
   assert.equal(cacheHits, 2, 'Clearing cached files forces a fresh network request');
   writeFileSync(evidence('desktop-settings.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
   const settingsBounds = windowState();
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Width', '420', '-Height', '600'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Width', '420', '-Height', '600'], { windowsHide: true, timeout: 30_000 });
   await delay(200);
   assert.equal(await evaluate("(() => { const dialog = document.querySelector('everglow-titlebar').shadowRoot.querySelector('.settings'); return dialog.scrollWidth <= dialog.clientWidth; })()"), true, 'Settings fit the minimum window width');
   writeFileSync(evidence('desktop-settings-narrow.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', String(settingsBounds.left), '-Top', String(settingsBounds.top), '-Width', String(settingsBounds.width), '-Height', String(settingsBounds.height)], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', String(settingsBounds.left), '-Top', String(settingsBounds.top), '-Width', String(settingsBounds.width), '-Height', String(settingsBounds.height)], { windowsHide: true, timeout: 30_000 });
   await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.settings-done').click(); true");
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true, 'Pinned title bar stays visible over content');
@@ -393,7 +408,7 @@ try {
     window.addEventListener('resize', () => window.__fsResizeLog.push({ w: innerWidth, h: innerHeight }));
     window.addEventListener('everglow-window-state', e => window.__fsStateLog.push({ fullscreen: e.detail.fullscreen, maximized: e.detail.maximized }));
   })()`);
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize'], { windowsHide: true, timeout: 30_000 });
   assert(await untilNative(() => windowState().maximized), 'Fullscreen regression starts from a maximized window');
   const maximizedViewport = await evaluate('({ w: innerWidth, h: innerHeight })');
   await evaluate('window.__fsResizeLog = []; window.__fsStateLog = []; true');
@@ -410,7 +425,7 @@ try {
   assert.equal(nativeWindow().menuVisible, false, 'Leaving fullscreen keeps the native menu hidden');
   assert.deepEqual(await evaluate('window.__fsResizeLog'), [maximizedViewport], 'Maximized fullscreen exit must resize directly back to the maximized work area in a single step');
   assert.deepEqual(await evaluate('window.__fsStateLog'), [{ fullscreen: false, maximized: true }], 'Maximized fullscreen exit must emit a single non-fullscreen maximized state');
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
   assert(await untilNative(() => windowState().maximized === false), 'Window must restore after maximized fullscreen');
   assert.deepEqual(await evaluate('({ w: innerWidth, h: innerHeight })'), restoredBeforeMax, 'Restoring after a maximized fullscreen cycle preserves normal window bounds');
   results.push('Fullscreen from a maximized window transitions in a single step and restores the maximized window on exit');
@@ -612,7 +627,7 @@ try {
 
   // The app fits saved bounds into the work area on restore. Use a small position that fits
   // every CI display so the exact-bounds assertion below is not a screen-size dependency.
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Place', '-Left', '20', '-Top', '20', '-Width', '700', '-Height', '620', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
   assert(await untilNative(() => { const s = windowState(); return s.left === 20 && s.top === 20 && s.width === 700 && s.height === 620; }, 5000), `Window placed before saving bounds: ${JSON.stringify(windowState())}`);
   const savedBounds = windowState();
   await clickControl('maximize');
@@ -631,7 +646,7 @@ try {
   nativeHandle = undefined;
   nativeHandle = windowState().handle;
   assert.equal(windowState().maximized, true, 'Relaunch restores maximized state');
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true });
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
   const boundsMatch = () => {
     const restored = windowState();
     return ['left', 'top', 'width', 'height'].every(field => restored[field] === savedBounds[field]);

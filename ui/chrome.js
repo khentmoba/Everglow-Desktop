@@ -588,6 +588,10 @@
     window.addEventListener('everglow-open-update', () => openUpdateDialog());
     let pinned = false;
     let updateAction = 'check';
+    // Set when an update becomes `ready` while the menu is open or the
+    // window is fullscreen, so the auto-open isn't permanently skipped
+    // (audit L-7); cleared as soon as the dialog opens or a newer phase arrives.
+    let pendingReady = false;
     let menuOpen = false;
     let findOpen = false;
     let atEdge = false;
@@ -661,6 +665,7 @@
       menuBtn.setAttribute('aria-expanded', 'false');
       if (refocus) menuBtn.focus();
       scheduleHide();
+      maybeOpenPendingUpdate();
     };
     const toggleMenu = () => {
       if (menuOpen) closeMenu();
@@ -801,26 +806,45 @@
       status.textContent = update.message;
       status.hidden = !update.message;
 
+      // Only a completed, user-initiated download announces itself by
+      // opening the dialog; a background `available` check just sets the
+      // dot/label so a modal never steals focus over playback on first
+      // sight of a new release. Dismissal is per version, not per phase.
       if (updateDialog.open) {
         renderUpdatePrompt(update);
-      } else if (update.phase === 'ready' && !host.hasAttribute('fullscreen') && !menuOpen) {
-        // Only a completed, user-initiated download announces itself by
-        // opening the dialog; a background `available` check just sets the
-        // dot/label so a modal never steals focus over playback on first
-        // sight of a new release. Dismissal is per version, not per phase.
-        if (update.version && dismissedUpdateKey !== update.version) {
-          openUpdateDialog();
-        }
+        pendingReady = false;
+      } else {
+        // Remember a `ready` that arrives while the menu is open or the
+        // window is fullscreen; `closeMenu`/fullscreen-exit retry via
+        // `maybeOpenPendingUpdate` (audit L-7).
+        pendingReady = update.phase === 'ready'
+          && !(update.version && dismissedUpdateKey === update.version);
+        if (pendingReady) maybeOpenPendingUpdate();
       }
     };
 
+    // Open the update dialog for a completed download whose auto-open was
+    // deferred (menu open / fullscreen) once the blocking state clears.
+    function maybeOpenPendingUpdate() {
+      if (!pendingReady || host.hasAttribute('fullscreen') || menuOpen || updateDialog.open) return;
+      if (currentUpdate?.version && dismissedUpdateKey === currentUpdate.version) {
+        pendingReady = false;
+        return;
+      }
+      pendingReady = false;
+      openUpdateDialog();
+    }
+
     window.addEventListener('everglow-update-state', event => applyUpdate(event.detail));
+    window.addEventListener('everglow-inspection-error', event => { root.querySelector('.feedback').textContent = event.detail; });
     window.addEventListener('everglow-window-state', event => {
       host.toggleAttribute('fullscreen', event.detail.fullscreen);
       if (event.detail.fullscreen) {
         if (settings.open) settings.close();
         if (updateDialog.open) updateDialog.close();
         hide();
+      } else {
+        maybeOpenPendingUpdate();
       }
       if (event.detail.preferences) {
         pinned = event.detail.preferences.alwaysShowTitlebar;

@@ -26,13 +26,19 @@ pub struct StartupState {
     opened: AtomicBool,
     closing_startup: AtomicBool,
     generation: AtomicU64,
-    target: String,
+    /// Parsed once at construction (with the `HOME` fallback) so `connect`
+    /// never panics on the UI thread.
+    target_url: url::Url,
     profile: PathBuf,
     verify: bool,
+    /// App data dir for the persisted browser-crash counter.
+    data_dir: Option<PathBuf>,
 }
 
 impl StartupState {
-    pub fn new(target: String, profile: PathBuf, verify: bool) -> Self {
+    pub fn new(target: String, profile: PathBuf, verify: bool, data_dir: PathBuf) -> Self {
+        let target_url = url::Url::parse(&target)
+            .unwrap_or_else(|_| url::Url::parse(crate::blocker::HOME).expect("fixed Everglow URL"));
         Self {
             status: Mutex::new(Status {
                 phase: "loading",
@@ -43,9 +49,10 @@ impl StartupState {
             opened: false.into(),
             closing_startup: false.into(),
             generation: AtomicU64::new(0),
-            target,
+            target_url,
             profile,
             verify,
+            data_dir: Some(data_dir),
         }
     }
 
@@ -96,6 +103,16 @@ fn show_failure(app: &AppHandle) {
     if !is_error(app) {
         return;
     }
+    // No recovery window to show the error on (WebView2 itself is broken —
+    // the exact scenario this screen exists for): hiding `main` anyway
+    // would leave a windowless process holding the single-instance lock.
+    // Exit via dialog like `fatal_startup` instead.
+    if app.get_webview_window("startup").is_none() {
+        log_error!("Recovery window unavailable; exiting via fatal dialog");
+        crate::fatal_startup(
+            "Could not show the recovery screen. Update Microsoft Edge WebView2 Runtime, then retry.",
+        );
+    }
     sync(app);
     if let Some(window) = app.get_webview_window("startup") {
         let _ = window.show();
@@ -103,6 +120,87 @@ fn show_failure(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
+}
+
+/// Persisted counter of browser-process deaths, so a deterministic crash
+/// (broken GPU driver, corrupt profile) stops restarting forever.
+pub(crate) struct CrashRecord {
+    pub count: u32,
+    pub last: u64,
+}
+
+fn crash_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("browser-crash.json")
+}
+
+pub(crate) fn load_crash_record(data_dir: &std::path::Path) -> CrashRecord {
+    if let Some(bytes) = crate::blocker::read_capped(&crash_path(data_dir), 8192) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            let count = value
+                .get("count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let last = value
+                .get("last")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            return CrashRecord { count, last };
+        }
+        log_error!("Browser crash record unreadable; starting fresh");
+    }
+    CrashRecord { count: 0, last: 0 }
+}
+
+pub(crate) fn save_crash_record(data_dir: &std::path::Path, record: &CrashRecord) {
+    let bytes = serde_json::json!({ "count": record.count, "last": record.last }).to_string();
+    if let Err(err) = crate::blocker::write_bytes_atomic(&crash_path(data_dir), bytes.as_bytes()) {
+        log_error!("Save browser crash record: {err}");
+    }
+}
+
+/// The data dir recorded in `StartupState` at construction (empty in tests
+/// that never reach the browser-crash path).
+pub(crate) fn crash_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.state::<StartupState>().data_dir.clone()
+}
+
+/// Whether a new browser-process death should stop restarting: 3+ deaths
+/// inside a 5-minute window means the cause survives every restart.
+pub(crate) const CRASH_LIMIT: u32 = 3;
+pub(crate) const CRASH_WINDOW_SECS: u64 = 300;
+
+pub(crate) fn should_stop_restarting(record: &CrashRecord, now: u64) -> bool {
+    record.count >= CRASH_LIMIT && now.saturating_sub(record.last) <= CRASH_WINDOW_SECS
+}
+
+/// Called when the browser process dies. Increments and persists the crash
+/// counter; returns `true` when restarting must stop and the fatal dialog
+/// should be shown instead.
+pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
+    let Some(dir) = crash_dir(app) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut record = load_crash_record(&dir);
+    // A death outside the window starts a fresh streak.
+    if now.saturating_sub(record.last) > CRASH_WINDOW_SECS {
+        record.count = 0;
+    }
+    record.count += 1;
+    record.last = now;
+    save_crash_record(&dir, &record);
+    should_stop_restarting(&record, now)
+}
+
+/// A successful navigation proves the app can run; clear the streak so one
+/// bad day cannot haunt the next month.
+pub(crate) fn clear_browser_crash(app: &AppHandle) {
+    let Some(dir) = crash_dir(app) else {
+        return;
+    };
+    save_crash_record(&dir, &CrashRecord { count: 0, last: 0 });
 }
 
 pub fn fail(app: &AppHandle, message: &str) {
@@ -129,7 +227,7 @@ pub fn connect(window: &WebviewWindow) -> tauri::Result<()> {
         details: String::new(),
     };
     sync(window.app_handle());
-    window.navigate(state.target.parse().expect("fixed Everglow URL"))?;
+    window.navigate(state.target_url.clone())?;
     watch_timeout(window.app_handle());
     Ok(())
 }
@@ -364,6 +462,10 @@ pub fn install(
                 .status
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Status { phase: "ready", message: String::new(), details: String::new() };
+            // A completed navigation proves the browser process can run:
+            // clear the crash streak so a later isolated hiccup cannot
+            // inherit an old count and stop restarting at 3.
+            clear_browser_crash(window.app_handle());
             state.generation.fetch_add(1, Ordering::AcqRel);
             if !state.opened.swap(true, Ordering::AcqRel) {
                 if let Err(error) = crate::desktop::restore_layout(&window) { log_error!("Restore layout: {error}"); }
@@ -390,7 +492,7 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::local_source;
+    use super::{local_source, should_stop_restarting, CrashRecord, CRASH_WINDOW_SECS};
     #[test]
     fn recovery_controls_only_accept_the_bundled_page() {
         assert!(local_source("http://tauri.localhost/index.html"));
@@ -402,5 +504,72 @@ mod tests {
         ] {
             assert!(!local_source(source));
         }
+    }
+
+    #[test]
+    fn restart_stops_only_after_a_dense_crash_streak() {
+        // Below the limit, or a stale streak from long ago: keep restarting.
+        assert!(!should_stop_restarting(
+            &CrashRecord {
+                count: 2,
+                last: 1_000
+            },
+            1_001
+        ));
+        assert!(!should_stop_restarting(
+            &CrashRecord {
+                count: 3,
+                last: 1_000
+            },
+            1_000 + CRASH_WINDOW_SECS + 1
+        ));
+        // Three deaths inside the window: stop restarting forever.
+        assert!(should_stop_restarting(
+            &CrashRecord {
+                count: 3,
+                last: 1_000
+            },
+            1_100
+        ));
+        assert!(should_stop_restarting(
+            &CrashRecord {
+                count: 9,
+                last: 1_000
+            },
+            1_000 + CRASH_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn invalid_target_falls_back_to_the_home_url() {
+        let state = super::StartupState::new(
+            "not a url at all".to_owned(),
+            std::path::PathBuf::new(),
+            false,
+            std::path::PathBuf::new(),
+        );
+        assert_eq!(state.target_url.as_str(), crate::blocker::HOME);
+    }
+
+    #[test]
+    fn crash_record_round_trips_through_disk() {
+        let dir = std::env::temp_dir().join(format!("everglow-crash-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::save_crash_record(
+            &dir,
+            &CrashRecord {
+                count: 2,
+                last: 123_456,
+            },
+        );
+        let loaded = super::load_crash_record(&dir);
+        assert_eq!(loaded.count, 2);
+        assert_eq!(loaded.last, 123_456);
+        // Cleared record reads back as a fresh streak.
+        super::save_crash_record(&dir, &CrashRecord { count: 0, last: 0 });
+        let cleared = super::load_crash_record(&dir);
+        assert_eq!(cleared.count, 0);
+        assert_eq!(cleared.last, 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

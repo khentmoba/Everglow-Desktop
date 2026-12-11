@@ -39,6 +39,23 @@ test('CHANGELOG.md has user-facing notes for the package version', () => {
   assert.match(notes, /^- /m);
 });
 
+test('vendored NSIS template matches the pinned CLI and keeps its safety markers', () => {
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+  const nsi = readFileSync('src-tauri/windows/installer.nsi', 'utf8');
+  // Pairing verified against the tauri-bundler 2.10.1 template (Tauri CLI
+  // 2.12.1). Bump deliberately when upgrading: the EVERGLOW markers and the
+  // .onInit downgrade guard below must survive any template refresh.
+  const BUNDLER_BY_CLI = { '2.12.1': '2.10.1' };
+  const expectedBundler = BUNDLER_BY_CLI[pkg.devDependencies['@tauri-apps/cli']];
+  assert.ok(expectedBundler, `no recorded bundler pairing for @tauri-apps/cli ${pkg.devDependencies['@tauri-apps/cli']}`);
+  assert.match(nsi, new RegExp(`^; Based on tauri-bundler ${expectedBundler.replaceAll('.', '\\.')}`, 'm'), 'NSIS template header must pin the paired tauri-bundler version');
+  // Everglow invariants the template refresh must not lose: custom changes
+  // are marked, and downgrades are refused in .onInit before any section.
+  assert.match(nsi, /^; EVERGLOW: /m, 'EVERGLOW change markers present');
+  assert.match(nsi, /Function \.onInit/, '.onInit present');
+  assert.match(nsi, /SetErrorLevel 1638/, 'downgrade refusal (1638) present');
+});
+
 test('release notes extraction rejects missing, empty and commit-style sections', () => {
   const changelog = [
     '# Changelog',

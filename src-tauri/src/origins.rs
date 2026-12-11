@@ -20,28 +20,58 @@ pub const ESSENTIAL_HOSTS: [&str; 5] = [
     "everglow-stream.khentplaysmoba.workers.dev",
 ];
 
+/// Normalize a host for comparison: the `url` crate folds case but keeps a
+/// trailing FQDN dot (`everglow-1c6db.web.app.` ≠ `everglow-1c6db.web.app`), so
+/// every gate trims the dot and compares case-insensitively. All of
+/// `allows_host`/`allows_origin`/`is_essential_host*` go through here so the
+/// four origin gates can never disagree on a host spelling.
+fn normalized_host(host: &str) -> &str {
+    host.trim_end_matches('.')
+}
+
+fn host_matches(host: &str, known: &[&str]) -> bool {
+    let host = normalized_host(host);
+    known.iter().any(|known| known.eq_ignore_ascii_case(host))
+}
+
 pub fn allows_host(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| HOSTS.contains(&host))
+    url.host_str()
+        .is_some_and(|host| host_matches(host, &HOSTS))
 }
 
 pub fn allows_origin(url: &Url) -> bool {
-    ORIGINS.contains(&url.origin().ascii_serialization().as_str())
+    // Compare scheme + normalized host + effective port against the trusted
+    // origins instead of the serialized origin, which keeps a trailing dot
+    // (`https://everglow-1c6db.web.app.`) and would reject a valid spelling.
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    ORIGINS.iter().any(|origin| {
+        let Ok(expected) = Url::parse(origin) else {
+            return false;
+        };
+        url.scheme() == expected.scheme()
+            && expected.host_str().is_some_and(|expected_host| {
+                normalized_host(host).eq_ignore_ascii_case(expected_host)
+            })
+            && expected.port_or_known_default() == Some(port)
+    })
 }
 
 pub fn is_essential_host(url: &Url) -> bool {
     allows_host(url)
         || url
             .host_str()
-            .is_some_and(|host| ESSENTIAL_HOSTS.contains(&host))
+            .is_some_and(|host| host_matches(host, &ESSENTIAL_HOSTS))
 }
 
 /// Host-string form of [`is_essential_host`] for the cheap request pre-filter:
 /// case-insensitive exact match against HOSTS/ESSENTIAL_HOSTS, no parsing.
 pub fn is_essential_host_str(host: &str) -> bool {
-    HOSTS
-        .iter()
-        .chain(ESSENTIAL_HOSTS.iter())
-        .any(|known| known.eq_ignore_ascii_case(host))
+    host_matches(host, &HOSTS) || host_matches(host, &ESSENTIAL_HOSTS)
 }
 
 #[cfg(test)]
@@ -92,6 +122,40 @@ mod tests {
         ] {
             assert!(!is_essential_host(&Url::parse(url).unwrap()), "{url}");
         }
+    }
+
+    #[test]
+    fn trailing_dot_and_case_variants_match_the_same_gates() {
+        // `url` keeps the trailing FQDN dot in `host_str`/origin, so the
+        // gates must normalize it (audit M-1) or the same host spelled two
+        // ways would be trusted by one gate and rejected by another.
+        for dotted in [
+            "https://everglow-1c6db.web.app./",
+            "https://EVERGLOW-1C6DB.WEB.APP./",
+            "https://firestore.googleapis.com./",
+        ] {
+            let url = Url::parse(dotted).unwrap();
+            assert!(is_essential_host(&url), "{dotted}");
+            assert!(is_essential_host_str(url.host_str().unwrap()), "{dotted}");
+        }
+        let dotted_home = Url::parse("https://everglow-1c6db.web.app./").unwrap();
+        assert!(allows_host(&dotted_home));
+        assert!(allows_origin(&dotted_home));
+        assert!(is_essential_host_str("everglow-1c6db.web.app."));
+        // Normalizing must not widen trust: lookalikes and other ports/schemes
+        // with a trailing dot still fail every gate.
+        assert!(!allows_host(
+            &Url::parse("https://everglow-1c6db.web.app.evil.test./").unwrap()
+        ));
+        assert!(!allows_origin(
+            &Url::parse("https://everglow-1c6db.web.app.:444/").unwrap()
+        ));
+        assert!(!allows_origin(
+            &Url::parse("http://everglow-1c6db.web.app./").unwrap()
+        ));
+        assert!(!is_essential_host_str(
+            "firestore.googleapis.com.evil.test."
+        ));
     }
 
     #[test]

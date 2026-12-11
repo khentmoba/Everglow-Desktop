@@ -338,12 +338,11 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     }
     // Install from the guard's handle: the shared bytes stay owned by the
     // guard, so a panic anywhere in install restores the slot intact.
-    let installed = {
-        let (_, guard_bytes) = guard
-            .slot
-            .as_ref()
-            .expect("install slot present until commit");
-        update.install(&**guard_bytes)
+    let installed = match guard.slot.as_ref() {
+        Some((_, guard_bytes)) => update.install(&**guard_bytes),
+        None => {
+            return Err("update install slot missing".into());
+        }
     };
     if let Err(error) = installed {
         return Err(error.into());
