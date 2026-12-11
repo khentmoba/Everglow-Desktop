@@ -507,14 +507,19 @@ try {
     const before = await evaluate(`${adblockItem}.getAttribute('aria-checked')`);
     execFileSync('powershell', ['-NoProfile', '-File', 'scripts/toggle-adblock.ps1', '-AppProcessId', String(child.pid)], { windowsHide: true, timeout: 30_000, env: { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir } });
     const toggleLog = resolve(settingsDir, 'toggle-adblock.txt');
-    console.log(existsSync(toggleLog) ? readFileSync(toggleLog, 'utf8') : 'no toggle debug record');
+    const logText = existsSync(toggleLog) ? readFileSync(toggleLog, 'utf8') : '';
+    console.log(logText || 'no toggle debug record');
     await delay(600);
-    // The helper's coordinate fallback depends on dropdown layout/DPI; if the
-    // native toggle did not take effect, click the same in-page item directly.
-    if (await evaluate(`${adblockItem}.getAttribute('aria-checked')`) === before) {
-      await evaluate(`${adblockItem}.click(); true`);
-      await delay(300);
-    }
+    // The native-menu path is what this step exists to prove: fail loudly if
+    // the helper fell back to coordinate clicks, and never rescue a broken
+    // native toggle with an in-page DOM click (that would hide exactly the
+    // regression this test guards).
+    assert(!logText.includes('fallback click'), 'Native menu toggle must not use the coordinate fallback');
+    // aria-checked syncs asynchronously (menu command -> extension toggle ->
+    // title sync), so poll like the cosmetic-ad checks below instead of
+    // asserting once after the fixed delay.
+    const expectedChecked = before === 'true' ? 'false' : 'true';
+    assert(await until(async () => (await evaluate(`${adblockItem}.getAttribute('aria-checked')`)) === expectedChecked, 15000), 'Native menu toggle flips the adblock checkmark');
   };
   await movePointer('Top');
   await toggle();

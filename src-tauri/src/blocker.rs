@@ -49,7 +49,7 @@ pub(crate) fn registered_domain_slice(host: &str) -> &str {
 /// malformed — including `userinfo@`/backslash authorities, which bail so
 /// the fast path can never disagree with WHATWG parsing (the caller then
 /// falls back to a full parse, preserving fail-open behavior).
-fn extract_host(uri: &str) -> Option<&str> {
+pub(crate) fn extract_host(uri: &str) -> Option<&str> {
     let rest = uri
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -134,6 +134,9 @@ pub struct Blocker {
     // saves, and concurrent writers would share write_bytes_atomic's fixed
     // `.tmp` path and could tear stats.json.
     stats_lock: Mutex<()>,
+    // Last persisted totals; guarded by stats_lock. `save_stats_if_changed`
+    // skips the serialize+fsync write when nothing moved since the last save.
+    last_saved_stats: Mutex<Option<(usize, usize)>>,
     stats_path: PathBuf,
     blocked_base: usize,
     popups_base: usize,
@@ -641,6 +644,7 @@ impl Blocker {
             snapshot_generation: AtomicU64::new(0),
             refreshing: AtomicBool::new(false),
             stats_lock: Mutex::new(()),
+            last_saved_stats: Mutex::new(None),
             stats_path: stats_path(cache),
             blocked_base: lifetime.blocked,
             popups_base: lifetime.popups,
@@ -834,7 +838,9 @@ impl Blocker {
             if Arc::strong_count(&saver) <= 1 {
                 break;
             }
-            saver.save_stats();
+            // Skip the fsync write when the totals haven't moved; exit-time
+            // `save_stats` still persists unconditionally.
+            saver.save_stats_if_changed();
         });
     }
 
@@ -854,8 +860,36 @@ impl Blocker {
         if let Ok(bytes) = serde_json::to_vec(&stats) {
             if let Err(err) = write_bytes_atomic(&self.stats_path, &bytes) {
                 log_error!("Save lifetime protection counts: {err}");
+            } else {
+                let mut last = self
+                    .last_saved_stats
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                *last = Some((stats.blocked, stats.popups));
             }
         }
+    }
+
+    /// Persist lifetime totals only when they moved since the last save.
+    /// Used by the 60s saver and the crash handler so an unchanged stats
+    /// file is not re-serialized and fsynced every tick; the unconditional
+    /// `save_stats` on exit/update-restart is unchanged. No-op in verify
+    /// mode (same as `save_stats`).
+    pub fn save_stats_if_changed(&self) {
+        if self.verify {
+            return;
+        }
+        // Fast path: skip locking the write mutex entirely when unchanged.
+        {
+            let last = self
+                .last_saved_stats
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *last == Some((self.lifetime_blocked(), self.lifetime_popups())) {
+                return;
+            }
+        }
+        self.save_stats();
     }
 
     pub fn refresh(self: &Arc<Self>, cache: PathBuf) {

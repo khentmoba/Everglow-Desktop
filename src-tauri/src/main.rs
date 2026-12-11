@@ -43,8 +43,19 @@ fn referer_classification(referer: &str) -> Option<(String, String)> {
                 return Some((host.clone(), domain.clone()));
             }
         }
-        let url = url::Url::parse(referer).ok()?;
-        let host = url.host_str().unwrap_or_default().to_owned();
+        // Cache miss: take the host via the allocation-free scan used for
+        // request URIs (Referers are always absolute URLs); only the
+        // malformed authorities `extract_host` bails on pay a full parse.
+        let host = match blocker::extract_host(referer) {
+            // Url::parse lowercases hosts; match it so the PSL/domain
+            // compare stays case-insensitive on the fast path too.
+            Some(host) => host.to_ascii_lowercase(),
+            None => url::Url::parse(referer)
+                .ok()?
+                .host_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
         let domain = blocker::registered_domain_slice(&host).to_owned();
         *slot = Some((referer.to_owned(), host.clone(), domain.clone()));
         Some((host, domain))
@@ -400,13 +411,22 @@ fn install_blocking(
                 let Some(args) = args else {
                     return Ok(());
                 };
+                // A crash-looping GPU/renderer must not spam the log or
+                // fsync on every event: throttle like the request path
+                // (first + every 10,000th) and only persist changed stats.
+                static PROCESS_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+                    OnceLock::new();
+                let counter = PROCESS_FAILURES.get_or_init(|| std::sync::atomic::AtomicU64::new(0));
+                let failures = counter.fetch_add(1, Ordering::Relaxed) + 1;
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
                 if let Err(err) = args.ProcessFailedKind(&mut kind) {
-                    log_error!("WebView2 process failure kind: {err}");
-                } else {
+                    if should_log_request_failure(failures) {
+                        log_error!("WebView2 process failure kind: {err}");
+                    }
+                } else if should_log_request_failure(failures) {
                     log_error!("WebView2 process failed: kind {}", kind.0);
                 }
-                crash_blocker.save_stats();
+                crash_blocker.save_stats_if_changed();
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                     // A deterministic browser death (broken GPU driver, corrupt
                     // profile) survives the restart every time because

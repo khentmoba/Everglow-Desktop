@@ -20,6 +20,13 @@ use windows::{
     },
 };
 
+/// Throttle for download-handler COM failure logs: first failure and every
+/// 1,000th thereafter. Pure so the policy is unit-testable (the COM failure
+/// itself is not), mirroring main.rs's request-inspection throttle.
+fn should_log_download_failure(count: u64) -> bool {
+    count == 1 || count.is_multiple_of(1_000)
+}
+
 const MAX_FILENAME_CHARS: usize = 200;
 const RESERVED_STEMS: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -246,6 +253,19 @@ fn notify(window: &WebviewWindow, state: &str, filename: &str) {
     ));
 }
 
+static DOWNLOAD_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+    std::sync::OnceLock::new();
+
+/// Log a download-handler COM failure, throttled (first + every 1,000th).
+fn log_download_failure(context: &str, err: &windows::core::Error) {
+    use std::sync::atomic::Ordering;
+    let counter = DOWNLOAD_FAILURES.get_or_init(|| std::sync::atomic::AtomicU64::new(0));
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_download_failure(count) {
+        log_error!("Download handler {context} failed (#{count}): {err}");
+    }
+}
+
 pub fn install(
     view: &tauri::webview::PlatformWebview,
     window: WebviewWindow,
@@ -269,12 +289,37 @@ pub fn install(
         core.add_DownloadStarting(
             &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                let operation = args.DownloadOperation()?;
+                // A COM failure here must not propagate: WebView2 treats the
+                // event as unhandled and silently uses its browser default
+                // (user's Downloads folder, no prompt, no page event). Fail
+                // visibly instead: cancel the download and tell the page.
+                let operation = match args.DownloadOperation() {
+                    Ok(operation) => operation,
+                    Err(err) => {
+                        log_download_failure("DownloadOperation", &err);
+                        let _ = args.SetCancel(true);
+                        let _ = args.SetHandled(true);
+                        notify(&window, "interrupted", "download");
+                        return Ok(());
+                    }
+                };
                 let mut suggested = PWSTR::null();
-                args.ResultFilePath(&mut suggested)?;
+                if let Err(err) = args.ResultFilePath(&mut suggested) {
+                    log_download_failure("ResultFilePath", &err);
+                    let _ = args.SetCancel(true);
+                    let _ = args.SetHandled(true);
+                    notify(&window, "interrupted", "download");
+                    return Ok(());
+                }
                 let suggested = take_pwstr(suggested);
                 let mut uri = PWSTR::null();
-                operation.Uri(&mut uri)?;
+                if let Err(err) = operation.Uri(&mut uri) {
+                    log_download_failure("Uri", &err);
+                    let _ = args.SetCancel(true);
+                    let _ = args.SetHandled(true);
+                    notify(&window, "interrupted", "download");
+                    return Ok(());
+                }
                 let uri = take_pwstr(uri);
                 let filename = download_filename(&suggested, &uri);
                 let destination = if verify {
@@ -286,33 +331,48 @@ pub fn install(
                     match prompt_save_path(owner, &filename) {
                         SavePath::Path(path) => path,
                         SavePath::Cancelled => {
-                            args.SetCancel(true)?;
-                            args.SetHandled(true)?;
+                            // Deliberate user cancel: best-effort, no notify.
+                            let _ = args.SetCancel(true);
+                            let _ = args.SetHandled(true);
                             return Ok(());
                         }
                         SavePath::Failed => {
                             // The dialog itself broke: cancel the download but
                             // tell the user, or the click just vanishes.
                             notify(&window, "interrupted", &filename);
-                            args.SetCancel(true)?;
-                            args.SetHandled(true)?;
+                            let _ = args.SetCancel(true);
+                            let _ = args.SetHandled(true);
                             return Ok(());
                         }
                     }
                 };
-                args.SetResultFilePath(&HSTRING::from(destination.as_path()))?;
-                args.SetHandled(true)?;
+                if let Err(err) = args.SetResultFilePath(&HSTRING::from(destination.as_path())) {
+                    log_download_failure("SetResultFilePath", &err);
+                    let _ = args.SetCancel(true);
+                    let _ = args.SetHandled(true);
+                    notify(&window, "interrupted", &filename);
+                    return Ok(());
+                }
+                if let Err(err) = args.SetHandled(true) {
+                    log_download_failure("SetHandled", &err);
+                    let _ = args.SetCancel(true);
+                    notify(&window, "interrupted", &filename);
+                    return Ok(());
+                }
                 let completed_window = window.clone();
                 let completed_filename = filename.clone();
                 let completed_destination = destination.clone();
                 let mut state_token = 0;
-                operation.add_StateChanged(
+                let result = operation.add_StateChanged(
                     &StateChangedEventHandler::create(Box::new(move |sender, _| {
                         let Some(operation) = sender else {
                             return Ok(());
                         };
                         let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
-                        operation.State(&mut state)?;
+                        if let Err(err) = operation.State(&mut state) {
+                            log_download_failure("StateChanged State", &err);
+                            return Ok(());
+                        }
                         if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                             if verify {
                                 let dir = completed_destination
@@ -328,7 +388,13 @@ pub fn install(
                         Ok(())
                     })),
                     &mut state_token,
-                )?;
+                );
+                if let Err(err) = result {
+                    // SetHandled already succeeded; the download proceeds but
+                    // completion/interruption will never be reported. Log it
+                    // (throttled) instead of propagating over the handler.
+                    log_download_failure("add_StateChanged", &err);
+                }
                 Ok(())
             })),
             &mut token,
@@ -339,7 +405,7 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::{download_filename, sanitize_filename, unique_path};
+    use super::{download_filename, sanitize_filename, should_log_download_failure, unique_path};
 
     #[test]
     fn filenames_are_sanitized_and_derived() {
@@ -400,5 +466,17 @@ mod tests {
         assert_eq!(unique_path(&dir, "clip.mp4"), dir.join("clip (2).mp4"));
         assert_eq!(unique_path(&dir, "fresh"), dir.join("fresh"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn download_failure_log_is_throttled() {
+        assert!(should_log_download_failure(1));
+        for count in 2..1_000 {
+            assert!(
+                !should_log_download_failure(count),
+                "count {count} must not log"
+            );
+        }
+        assert!(should_log_download_failure(1_000));
     }
 }

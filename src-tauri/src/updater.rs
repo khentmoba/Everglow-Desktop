@@ -68,6 +68,21 @@ impl Drop for BusyGuard {
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 
+/// Re-send the stored status without changing it. Used wherever an action
+/// cannot proceed (busy, nothing available, nothing ready) after the page
+/// already transitioned optimistically on click, so the dialog resyncs to
+/// the real phase instead of sticking on a spinner.
+fn publish_resync<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<UpdateState>();
+    let status = state.status();
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval(format!(
+            "window.dispatchEvent(new CustomEvent('everglow-update-state', {{detail:{}}}))",
+            serde_json::json!(status)
+        ));
+    }
+}
+
 fn publish<R: Runtime>(
     app: &AppHandle<R>,
     phase: &'static str,
@@ -113,13 +128,7 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
         // downloading, install -> installing with both buttons hidden), so
         // a silent busy-reject would stick the dialog forever. Re-publish
         // the current status so the page resyncs to the real phase.
-        let status = state.status();
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.eval(format!(
-                "window.dispatchEvent(new CustomEvent('everglow-update-state', {{detail:{}}}))",
-                serde_json::json!(status)
-            ));
-        }
+        publish_resync(app);
         return;
     }
     let guard = BusyGuard(state.busy.clone());
@@ -153,6 +162,10 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         .unwrap_or_else(|error| error.into_inner())
         .is_some()
     {
+        // The page transitions optimistically on click; re-publish the
+        // current status so it resyncs instead of sticking (same hazard
+        // as the busy-reject in `run`).
+        publish_resync(app);
         return Ok(());
     }
     publish(
@@ -209,6 +222,9 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         .unwrap_or_else(|error| error.into_inner())
         .clone();
     let Some(mut update) = update else {
+        // Nothing to download (e.g. the update was withdrawn upstream
+        // mid-retry): re-publish so the optimistic page resyncs.
+        publish_resync(app);
         return Ok(());
     };
     update.timeout = Some(Duration::from_secs(15 * 60));
@@ -313,6 +329,9 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         .unwrap_or_else(|error| error.into_inner())
         .take();
     let Some((update, bytes)) = ready else {
+        // Nothing ready to install: re-publish so the optimistic page
+        // resyncs instead of sticking on "installing".
+        publish_resync(app);
         return Ok(());
     };
     // Guard owns the taken slot: any panic before commit restores it. The

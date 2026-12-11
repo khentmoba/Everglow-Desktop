@@ -9,7 +9,7 @@ use std::{
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, WebMessageReceivedEventHandler,
+    WebMessageReceivedEventHandler,
 };
 use windows::core::{Interface, BOOL, PWSTR};
 
@@ -386,39 +386,16 @@ pub fn install(
 ) -> windows::core::Result<()> {
     unsafe {
         let core = view.controller().CoreWebView2()?;
-        let tracked_nav_id = Arc::new(AtomicU64::new(0));
-        let start_nav_id = Arc::clone(&tracked_nav_id);
-        let mut start_token = 0;
-        core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                let mut uri = PWSTR::null();
-                args.Uri(&mut uri)?;
-                if let Ok(url) = url::Url::parse(&take_pwstr(uri)) {
-                    if matches!(url.scheme(), "http" | "https")
-                        && crate::blocker::allow_navigation(&url, verify)
-                    {
-                        let mut nav_id = 0;
-                        if args.NavigationId(&mut nav_id).is_ok() {
-                            start_nav_id.store(nav_id, Ordering::Release);
-                        }
-                    }
-                }
-                Ok(())
-            })),
-            &mut start_token,
-        )?;
         let source_core = core.clone();
         let mut token = 0;
         core.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()); };
-            let mut nav_id = 0;
-            let matched_nav = args.NavigationId(&mut nav_id).is_ok()
-                && nav_id != 0
-                && nav_id == tracked_nav_id.load(Ordering::Acquire);
-            if !matched_nav {
+            {
+                // The source decides readiness even for a tracked nav id: the
+                // own-extension ready page also passes allow_navigation, and
+                // treating its completion as "Everglow opened" would flash the
+                // blank extension page in the main window before connect()
+                // navigates to HOME.
                 let mut source = PWSTR::null();
                 if let Err(err) = source_core.Source(&mut source) {
                     log_error!("Navigation source: {err}");
