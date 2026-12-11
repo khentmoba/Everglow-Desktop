@@ -1,5 +1,8 @@
 node_modules/
 src-tauri/target/
+# Tauri build regenerates these from Cargo.lock on every build; tracking them
+# only produces lockfile drift the build then overwrites (R9).
+src-tauri/gen/schemas/
 *.log
 # Tauri update signing key. The public key lives in
 # src-tauri/tauri.conf.json; the private key must never be committed.

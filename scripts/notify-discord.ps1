@@ -145,16 +145,17 @@ $jsonString = $payloadObj | ConvertTo-Json -Depth 6 -Compress
 
 $separator = if ($env:DISCORD_WEBHOOK_URL.Contains('?')) { '&' } else { '?' }
 
-$client = $null
-$multipart = $null
-try {
+function Invoke-DiscordPost {
+    # One POST attempt. Throws on failure; the caller decides whether to retry.
+    # Failures are normalized to "HTTP {code}: {reason}" (or a bare network
+    # message) so the retry classifier works across PowerShell 5.1 WebException,
+    # PowerShell 7 HttpResponseException/HttpRequestException, and HttpClient (D2).
+    # Timeouts are set on the clients so a hung endpoint fails fast into the
+    # retry loop instead of hanging the release job.
     if ($hasFile) {
         Add-Type -AssemblyName System.Net.Http
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $client = [System.Net.Http.HttpClient]::new()
-        # Without an explicit timeout a hung endpoint hangs the release job
-        # to its 60-minute limit; the installer is already published by then,
-        # so a hang only looks like a failed release.
         $client.Timeout = [TimeSpan]::FromSeconds(120)
         $multipart = [System.Net.Http.MultipartFormDataContent]::new()
         $jsonContent = [System.Net.Http.StringContent]::new($jsonString, [System.Text.Encoding]::UTF8, "application/json")
@@ -163,18 +164,100 @@ try {
         $fileContent = [System.Net.Http.ByteArrayContent]::new($fileBytes)
         $fileContent.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
         $multipart.Add($fileContent, "files[0]", $installerName)
-        $response = $client.PostAsync("$env:DISCORD_WEBHOOK_URL${separator}wait=true", $multipart).GetAwaiter().GetResult()
-        if (-not $response.IsSuccessStatusCode) {
-            throw "HTTP $([int]$response.StatusCode): $($response.ReasonPhrase)"
+        try {
+            $response = $client.PostAsync("$env:DISCORD_WEBHOOK_URL${separator}wait=true", $multipart).GetAwaiter().GetResult()
+            if (-not $response.IsSuccessStatusCode) {
+                $statusCode = [int]$response.StatusCode
+                $retryAfter = $null
+                if ($statusCode -eq 429 -and $response.Headers.TryGetValues('Retry-After', [ref]$retryAfter)) {
+                    $script:discordRetryAfterSeconds = [int](@($retryAfter)[0])
+                }
+                throw "HTTP $statusCode`: $($response.ReasonPhrase)"
+            }
+        } finally {
+            $multipart.Dispose()
+            $client.Dispose()
         }
     } else {
-        Invoke-RestMethod -Uri "$env:DISCORD_WEBHOOK_URL${separator}wait=true" -Method Post -ContentType 'application/json' -TimeoutSec 120 -Body ([Text.Encoding]::UTF8.GetBytes($jsonString)) | Out-Null
+        try {
+            Invoke-RestMethod -Uri "$env:DISCORD_WEBHOOK_URL${separator}wait=true" -Method Post -ContentType 'application/json' -TimeoutSec 120 -Body ([Text.Encoding]::UTF8.GetBytes($jsonString)) | Out-Null
+        } catch {
+            $response = $_.Exception.Response
+            if ($response -and $response.StatusCode) {
+                $code = [int]$response.StatusCode
+                if ($code -eq 429) {
+                    # Type-agnostic header read (D2 step-back): PS 7's
+                    # HttpResponseHeaders has TryGetValues, PS 5.1's
+                    # WebHeaderCollection does not (the call throws), and
+                    # GetValues throws on a missing header on both. Treat any
+                    # read failure as "no header" and fall back to backoff.
+                    try {
+                        $retryAfterValues = $null
+                        $hasRetryAfter = $false
+                        if ($response.Headers.PSObject.Methods['TryGetValues']) {
+                            $hasRetryAfter = $response.Headers.TryGetValues('Retry-After', [ref]$retryAfterValues)
+                        } else {
+                            $retryAfterValues = @($response.Headers['Retry-After'])
+                            # A PSObject-wrapped collection (test double) may not
+                            # expose the CLR indexer through ETS; try the property.
+                            if ($retryAfterValues.Count -eq 0 -or $null -eq $retryAfterValues[0]) {
+                                $prop = $response.Headers.PSObject.Properties['Retry-After']
+                                if ($prop) { $retryAfterValues = @($prop.Value) }
+                            }
+                            $hasRetryAfter = $retryAfterValues.Count -gt 0 -and $null -ne $retryAfterValues[0] -and '' -ne [string]$retryAfterValues[0]
+                        }
+                        if ($hasRetryAfter) {
+                            $retryAfter = @($retryAfterValues) -join ','
+                            if ($retryAfter -match '^\d+$') {
+                                $script:discordRetryAfterSeconds = [int]$retryAfter
+                            }
+                        }
+                    } catch {}
+                }
+                throw "HTTP $code`: $($_.Exception.Message)"
+            }
+            throw
+        }
     }
-} catch {
+}
+
+# A transient 429/5xx or network blip must not lose the announcement for an
+# already-published release (R8). Retry up to 3 attempts; honor Retry-After on
+# 429, exponential backoff otherwise. A duplicate on a lost-response retry is
+# preferable to a missing announcement.
+$maxAttempts = 3
+$lastError = $null
+for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    try {
+        Invoke-DiscordPost
+        $lastError = $null
+        break
+    } catch {
+        $lastError = $_
+        $message = $_.Exception.Message
+        # Normalized "HTTP {code}:" messages classify directly; a response-less
+        # network exception (WebException, or HttpRequestException per D2) is
+        # transient by definition. Type check by name so PS 5.1 (no HttpClient
+        # types loaded on this path) never fails resolving the type. Walk the
+        # InnerException chain: GetAwaiter().GetResult() wraps the real fault in
+        # a MethodInvocationException whose inner is the HttpRequestException (D2).
+        $isTransient = $message -match '^HTTP (429|5\d\d)\b' -or $message -match 'timed out|timeout'
+        if (-not $isTransient) {
+            $chain = $_.Exception
+            while ($chain -and -not $isTransient) {
+                $isTransient = $chain -is [System.Net.WebException] -or $chain.GetType().FullName -in @('System.Net.Http.HttpRequestException', 'Microsoft.PowerShell.Commands.HttpResponseException')
+                $chain = $chain.InnerException
+            }
+        }
+        if (-not $isTransient -or $attempt -eq $maxAttempts) { break }
+        $delay = if ($message -match '^HTTP 429\b' -and $script:discordRetryAfterSeconds) { [int]$script:discordRetryAfterSeconds } elseif ($message -match '^HTTP (429|5\d\d)\b') { [math]::Pow(2, $attempt - 1) } else { [math]::Pow(2, $attempt - 1) }
+        $script:discordRetryAfterSeconds = $null
+        Start-Sleep -Seconds $delay
+    }
+}
+
+if ($lastError) {
     # Keep the cause for retries, but never echo the webhook URL back into the log.
-    $detail = $_.Exception.Message -replace [regex]::Escape($env:DISCORD_WEBHOOK_URL), '<webhook>'
+    $detail = $lastError.Exception.Message -replace [regex]::Escape($env:DISCORD_WEBHOOK_URL), '<webhook>'
     throw "Discord notification failed. Detail: $detail. The release is already published; check the webhook secret before retrying."
-} finally {
-    if ($multipart) { $multipart.Dispose() }
-    if ($client) { $client.Dispose() }
 }

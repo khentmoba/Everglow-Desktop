@@ -75,4 +75,7 @@ try {
   } catch {
     Write-Warning "Installer test cleanup failed: $_"
   }
+  # The uninstaller normally removes this key; if it was missing/failed, remove
+  # it here so the fixture never blocks reruns at the guard above (B6/D3).
+  if (Test-Path $uninstallKey) { Remove-Item -LiteralPath $uninstallKey -Recurse -Force }
 }

@@ -22,6 +22,8 @@ public class DesktopMenu {
 '@
 [DesktopMenu]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) | Out-Null
 $window = (Get-Process -Id $AppProcessId).MainWindowHandle
+# Never fall through to a fixed-coordinate click with no window (R11).
+if ($window -eq [IntPtr]::Zero) { throw 'App window handle is zero; refusing coordinate fallback' }
 # Verification runs record which path the toggle took; CI logs surface it on failure.
 function Write-ToggleDebug([string]$message) {
   $dir = $env:EVERGLOW_VERIFY_DATA_DIR
@@ -69,6 +71,9 @@ if ($menu -ne [IntPtr]::Zero) {
 }
 $origin = New-Object DesktopMenu+Point
 [DesktopMenu]::ClientToScreen($window, [ref]$origin) | Out-Null
+# A (0,0) origin means ClientToScreen failed; clicking fixed desktop
+# coordinates would hit whatever is under the cursor (R11).
+if ($origin.X -eq 0 -and $origin.Y -eq 0) { throw 'Fallback click origin is (0,0); refusing coordinate click' }
 Write-ToggleDebug "fallback click menu=$menu"
 # Scale fixed layout offsets by the window's DPI so the fallback row lands on
 # the in-page adblock item at resolutions above 100%.

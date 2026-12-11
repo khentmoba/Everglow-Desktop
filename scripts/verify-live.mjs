@@ -89,6 +89,8 @@ try {
   assert(proof.url.startsWith('https://everglow-1c6db.web.app/'));
   assert(proof.text.trim().length > 0, 'live startup must render visible text');
   writeFileSync(resolve(evidenceDir, 'live-startup.json'), JSON.stringify({ ...proof, errors, checkedAt: new Date().toISOString() }, null, 2));
+  // A startup that throws during boot must fail the smoke check, not just be recorded (R7).
+  assert(errors.length === 0, `live startup threw ${errors.length} page exception(s): ${errors.join(' | ')}`);
   console.log(JSON.stringify(proof));
 } finally {
   ws?.close();
