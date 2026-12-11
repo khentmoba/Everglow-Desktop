@@ -534,7 +534,7 @@
       if (!updateDialog.open) {
         if (settings.open) settings.close();
         closeMenu();
-        updateDialog.showModal();
+        try { updateDialog.showModal(); } catch { return; }
         renderUpdatePrompt(overrideUpdate ?? currentUpdate);
       } else if (overrideUpdate !== undefined) {
         renderUpdatePrompt(overrideUpdate);
@@ -663,7 +663,9 @@
     const openSettings = () => {
       closeMenu();
       send('state');
-      if (!settings.open) settings.showModal();
+      if (!settings.open) {
+        try { settings.showModal(); } catch { /* already modal via another path */ }
+      }
     };
     root.querySelector('.settings-done').addEventListener('click', () => settings.close());
     settings.addEventListener('close', () => {

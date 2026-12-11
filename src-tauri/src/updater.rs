@@ -26,7 +26,9 @@ pub struct UpdateState {
     status: Mutex<Status>,
     available: Mutex<Option<Update>>,
     // Only signature-verified bytes enter this slot. Closing the app discards them.
-    ready: Mutex<Option<(Update, Vec<u8>)>>,
+    // `Arc` so the install-time restore guard shares the bytes instead of
+    // cloning the whole installer (tens of MB) on every install attempt.
+    ready: Mutex<Option<(Update, Arc<Vec<u8>>)>>,
 }
 
 impl UpdateState {
@@ -244,7 +246,7 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     *state
         .ready
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some((update, bytes));
+        .unwrap_or_else(|error| error.into_inner()) = Some((update, Arc::new(bytes)));
     *state
         .available
         .lock()
@@ -268,7 +270,7 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
 /// disables the restore.
 struct ReadySlotGuard<'a> {
     state: &'a UpdateState,
-    slot: Option<(Update, Vec<u8>)>,
+    slot: Option<(Update, Arc<Vec<u8>>)>,
 }
 
 impl<'a> ReadySlotGuard<'a> {
@@ -321,7 +323,7 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     if let Some(blocker) = app.try_state::<Arc<crate::blocker::Blocker>>() {
         blocker.save_stats();
     }
-    if let Err(error) = update.install(&bytes) {
+    if let Err(error) = update.install(&*bytes) {
         return Err(error.into());
     }
     // Committed: clear the slot, then drop the guard without restoring

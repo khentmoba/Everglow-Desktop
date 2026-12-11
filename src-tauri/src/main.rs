@@ -23,7 +23,7 @@ use tauri::{
 };
 use webview2_com::{
     take_pwstr, ContainsFullScreenElementChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
-    WebResourceRequestedEventHandler,
+    ProcessFailedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     core::{w, Interface, BOOL, HSTRING, PWSTR},
@@ -206,8 +206,10 @@ fn install_blocking(
             })),
             &mut token,
         )?;
+        let request_blocker = Arc::clone(&blocker);
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let blocker = &request_blocker;
                 if !blocker.enabled.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -314,6 +316,33 @@ fn install_blocking(
                     if let Err(err) = args.SetResponse(&response) {
                         request_failed(err);
                     }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // A dead browser/renderer process leaves a frozen, unclickable window
+        // with no log entry; route process failures through the startup
+        // recovery UI instead. Browser-process death needs a full restart —
+        // the controller is gone, so reconnecting cannot work.
+        let crash_app = window.app_handle().clone();
+        let crash_blocker = Arc::clone(&blocker);
+        core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                if let Err(err) = args.ProcessFailedKind(&mut kind) {
+                    log_error!("WebView2 process failure kind: {err}");
+                } else {
+                    log_error!("WebView2 process failed: kind {}", kind.0);
+                }
+                crash_blocker.save_stats();
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                    crash_app.restart();
+                } else {
+                    startup::fail(&crash_app, "Everglow stopped responding. Please retry.");
                 }
                 Ok(())
             })),
@@ -697,7 +726,10 @@ fn main() {
             log_error!("Install webview handlers: {err}");
             startup::fail(&install_app_handle, "Could not prepare Everglow. Please retry.");
         }
-        if !verify { lists.refresh(cache); }
+        if !verify {
+            lists.refresh(cache);
+            lists.spawn_stats_saver();
+        }
         updater::check_on_startup(app.handle(), verify);
         Ok(())
     });
