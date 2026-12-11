@@ -276,21 +276,15 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     // Serialize file writes (see DesktopState::write_lock): snapshot under
     // `preferences`, write unlocked, then assign under the same write lock
     // so disk and memory never diverge. Readers still never queue behind fsync.
-    // Audit S1/D4: placement is re-queried UNDER write_lock so a debounced
-    // save that captured a stale position before the close/exit save cannot
-    // overwrite the newer one — the lock winner re-reads the window, so
-    // whichever acquires write_lock last writes the truth. The re-query is
-    // the *last* under-lock operation before the preferences snapshot
-    // (no further UI-thread round-trips follow under the lock), and
-    // `write_lock` is never held while waiting on anything else, so a
-    // debouncer/updater thread blocked here always makes forward
-    // progress: the UI thread either holds the lock briefly (query +
-    // snapshot, no awaits) or is pumping messages to serve the query.
+    // Audit S1: placement is queried BEFORE the lock (a Tauri `hwnd()`
+    // round-trip to the UI thread must never happen while holding
+    // `write_lock` — a debouncer holding the lock and waiting for the UI
+    // thread deadlocks against a close/exit save on the UI thread
+    // blocked on the lock without pumping; CI caught exactly that hang).
+    // Such a stale capture can only land if this save acquired
+    // `write_lock` BEFORE the newer close/exit save, in which case the
+    // close/exit save — acquiring last — overwrites it with the truth.
     // The preferences check is repeated under the lock for the same reason.
-    let _write_guard = state
-        .write_lock
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let next_layout = match query_layout(window) {
         Ok(layout) => layout,
         Err(error) => {
@@ -298,6 +292,10 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
             return;
         }
     };
+    let _write_guard = state
+        .write_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let next_preferences = {
         let preferences = state
             .preferences
