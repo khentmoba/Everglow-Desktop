@@ -57,14 +57,22 @@ if (process.argv.includes('--json')) {
 }
 
 if (process.argv.includes('--check')) {
-  const overFiles = files.length > MAX_FILES;
-  const overBytes = totalBytes > MAX_BYTES;
+  // Review D2: the gitignored, runtime-generated
+  // `_metadata/generated_indexed_rulesets` is not shipped (regenerated on
+  // first run from the tracked rulesets), so it must not count against the
+  // budget — otherwise --check false-trips on any dev machine that has run
+  // the app. The informational warning above still flags its presence.
+  const generatedPrefix = ['_metadata', 'generated_indexed_rulesets'].join(sep) + sep;
+  const shipped = files.filter(file => !file.path.startsWith(generatedPrefix));
+  const shippedBytes = shipped.reduce((sum, file) => sum + file.size, 0);
+  const overFiles = shipped.length > MAX_FILES;
+  const overBytes = shippedBytes > MAX_BYTES;
   if (overFiles || overBytes) {
     console.error(
-      `Bundle budget exceeded: ${files.length} files (max ${MAX_FILES}), ${mb(totalBytes)} MB (max ${mb(MAX_BYTES)} MB). ` +
+      `Bundle budget exceeded: ${shipped.length} files (max ${MAX_FILES}), ${mb(shippedBytes)} MB (max ${mb(MAX_BYTES)} MB). ` +
         'Prune unneeded rulesets or raise the budget in scripts/audit-bundle.mjs with the vendoring change.'
     );
     process.exit(1);
   }
-  console.log(`Bundle within budget: ${files.length} files, ${mb(totalBytes)} MB.`);
+  console.log(`Bundle within budget: ${shipped.length} files, ${mb(shippedBytes)} MB.`);
 }
