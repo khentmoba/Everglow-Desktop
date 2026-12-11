@@ -239,6 +239,27 @@ fn workspace_areas(
         .collect()
 }
 
+fn query_layout<R: tauri::Runtime>(
+    window: &WebviewWindow<R>,
+) -> Result<Layout, Box<dyn std::error::Error>> {
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetWindowPlacement(window.hwnd()?, &mut placement)?;
+    }
+    let rect = placement.rcNormalPosition;
+    Ok(Layout {
+        left: rect.left,
+        top: rect.top,
+        width: (rect.right - rect.left).max(420) as u32,
+        height: (rect.bottom - rect.top).max(600) as u32,
+        maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+            || placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
+    })
+}
+
 pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     let state = window.state::<Arc<DesktopState>>();
     if state.fullscreen.load(Ordering::Acquire) {
@@ -252,36 +273,25 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     if !remember_layout || window.is_fullscreen().unwrap_or(false) {
         return;
     }
-    // Query window placement without holding the preferences mutex so off-UI-thread callers
-    // (such as the updater) cannot deadlock with UI-thread preference readers.
-    let next_layout = (|| -> Result<Layout, Box<dyn std::error::Error>> {
-        let mut placement = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            GetWindowPlacement(window.hwnd()?, &mut placement)?;
-        }
-        let rect = placement.rcNormalPosition;
-        Ok(Layout {
-            left: rect.left,
-            top: rect.top,
-            width: (rect.right - rect.left).max(420) as u32,
-            height: (rect.bottom - rect.top).max(600) as u32,
-            maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
-                || placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
-        })
-    })();
-    let next_layout = match next_layout {
+    // Serialize file writes (see DesktopState::write_lock): snapshot under
+    // `preferences`, write unlocked, then assign under the same write lock
+    // so disk and memory never diverge. Readers still never queue behind fsync.
+    // Audit S1: placement is queried BEFORE the lock (a Tauri `hwnd()`
+    // round-trip to the UI thread must never happen while holding
+    // `write_lock` — a debouncer holding the lock and waiting for the UI
+    // thread deadlocks against a close/exit save on the UI thread
+    // blocked on the lock without pumping; CI caught exactly that hang).
+    // Such a stale capture can only land if this save acquired
+    // `write_lock` BEFORE the newer close/exit save, in which case the
+    // close/exit save — acquiring last — overwrites it with the truth.
+    // The preferences check is repeated under the lock for the same reason.
+    let next_layout = match query_layout(window) {
         Ok(layout) => layout,
         Err(error) => {
             log_error!("Save window layout: {error}");
             return;
         }
     };
-    // Serialize file writes (see DesktopState::write_lock): snapshot under
-    // `preferences`, write unlocked, then assign under the same write lock
-    // so disk and memory never diverge. Readers still never queue behind fsync.
     let _write_guard = state
         .write_lock
         .lock()

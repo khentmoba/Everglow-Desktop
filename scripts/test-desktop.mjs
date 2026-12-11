@@ -68,11 +68,16 @@ async function evaluate(expression, extra = {}) {
 }
 const delay = ms => new Promise(r => setTimeout(r, ms));
 // Polls a condition instead of sleeping a fixed time; a thrown error (page mid-reload) counts as not yet.
+// Audit S5: the budget is wall-clock, not iteration count — each check
+// can block up to the 15 s CDP timeout, so counting iterations turned a
+// 5 s budget into ~12 minutes on a hung page.
 async function until(check, timeoutMs = 5000) {
-  for (let elapsed = 0; elapsed <= timeoutMs; elapsed += 100) {
+  const deadline = Date.now() + timeoutMs;
+  do {
     try { if (await check()) return true; } catch {}
+    if (Date.now() >= deadline) break;
     await delay(100);
-  }
+  } while (Date.now() < deadline);
   return false;
 }
 // Native window state comes from a PowerShell probe; poll it the same way as page state.
@@ -82,10 +87,12 @@ async function untilNative(check, timeoutMs = 5000) {
   // 250 ms, not 100 ms: every probe is a synchronous PowerShell spawn
   // (~50-150 ms); at 100 ms the spawn rate itself saturates a loaded
   // runner and becomes a flake source.
-  for (let elapsed = 0; elapsed <= timeoutMs; elapsed += 250) {
+  const deadline = Date.now() + timeoutMs;
+  do {
     try { if (check()) return true; } catch {}
+    if (Date.now() >= deadline) break;
     await delay(250);
-  }
+  } while (Date.now() < deadline);
   return false;
 }
 async function connectTarget(target) {
@@ -114,7 +121,9 @@ async function waitForTarget(matches) {
     if (spawnError) throw new Error(`Cannot launch verification app: ${spawnError.message}`);
     if (child && child.exitCode !== null) throw new Error(`Verification app exited early with code ${child.exitCode}`);
     try {
-      const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+      // Audit S5: bound every poll fetch — a TCP-accepting but silent
+      // endpoint otherwise hangs on undici's ~300 s headers timeout.
+      const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
       const target = targets.find(t => t.type === 'page' && matches(t));
       if (target) return target;
     } catch {}
@@ -123,10 +132,14 @@ async function waitForTarget(matches) {
   assert.fail('Expected verification webview did not start');
 }
 async function waitForDebuggerExit() {
-  for (let n = 0; n < 100; n++) {
-    try { await fetch(`http://127.0.0.1:${debugPort}/json/version`); } catch { return; }
+  // Audit D5: wall-clock deadline like `until` — counting iterations
+  // (100 × up-to-5 s fetch) could burn ~8 minutes on a wedged endpoint.
+  const deadline = Date.now() + 10000;
+  do {
+    try { await fetch(`http://127.0.0.1:${debugPort}/json/version`, { signal: AbortSignal.timeout(5000) }); } catch { return; }
+    if (Date.now() >= deadline) break;
     await delay(100);
-  }
+  } while (Date.now() < deadline);
   assert.fail(`Verification debug port ${debugPort} is still in use`);
 }
 const results = [];
@@ -168,7 +181,8 @@ try {
   // value replaces the old fixed 400ms sleep (the flake shape on loaded
   // runners). The target list is still checked once, after the fact.
   assert.equal(await evaluate("window.open('https://popup-test.invalid', '_blank')"), null, 'window.open must be denied');
-  const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+  // Audit D5: same 5 s abort bound as the other debug-port fetches.
+  const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
   assert(!targets.some(t => t.url.includes('popup-test.invalid')));
   results.push('Popup denied: no new browser/webview target');
 

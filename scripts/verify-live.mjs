@@ -15,10 +15,14 @@ mkdirSync(verifyDataDir, { recursive: true });
 // killed manual run would answer on this port and get tested instead of the
 // one spawned below. Poll until connection-refused (bounded) before spawning.
 async function waitForDebuggerExit() {
-  for (let n = 0; n < 100; n++) {
-    try { await fetch(`http://127.0.0.1:${debugPort}/json/version`); } catch { return; }
+  // Audit D5: wall-clock deadline like test-desktop.mjs's `until` —
+  // iteration counting (100 × up-to-5 s fetch) could burn ~8 minutes.
+  const deadline = Date.now() + 10000;
+  do {
+    try { await fetch(`http://127.0.0.1:${debugPort}/json/version`, { signal: AbortSignal.timeout(5000) }); } catch { return; }
+    if (Date.now() >= deadline) break;
     await new Promise(r => setTimeout(r, 100));
-  }
+  } while (Date.now() < deadline);
   assert.fail(`Verification debug port ${debugPort} is still in use`);
 }
 await waitForDebuggerExit();
@@ -48,7 +52,7 @@ try {
     // Audit F17: mirror test-desktop.mjs — fail fast on a late spawn error
     // instead of burning the full poll budget on a misleading timeout.
     if (spawnError) throw Error(`Cannot launch verification app: ${spawnError.message}`);
-    try { target=(await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()).find(t=>t.type==='page'&&t.url.startsWith('https://everglow-1c6db.web.app/')); if(target)break; }catch{}
+    try { target=(await (await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(5000) })).json()).find(t=>t.type==='page'&&t.url.startsWith('https://everglow-1c6db.web.app/')); if(target)break; }catch{}
     await delay(200);
   }
   assert(target,'live Everglow must open');

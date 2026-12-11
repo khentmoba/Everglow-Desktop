@@ -680,6 +680,12 @@
     const openSettings = () => {
       closeMenu();
       send('state');
+      // Audit C4: `showModal()` throws InvalidStateError while another
+      // modal dialog is open. Close the update dialog first (raw close —
+      // no dismissal persisted, no cancel path) so native-menu "Desktop
+      // settings…" works while the update dialog is up, mirroring how
+      // openUpdateDialog closes settings first.
+      if (updateDialog.open) updateDialog.close();
       if (!settings.open) {
         try { settings.showModal(); } catch { /* already modal via another path */ }
       }
