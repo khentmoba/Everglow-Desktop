@@ -55,10 +55,11 @@ pub(crate) fn registered_domain_slice(host: &str) -> &str {
 }
 
 /// Extract the host from an `http://`/`https://` URI by scanning, for the
-/// UI-thread request pre-filter. Handles `userinfo@`, `:port`, `[ipv6]`, and
-/// trailing-dot hosts. Returns a slice into `uri` (no allocation) or `None`
-/// on anything malformed (the caller then falls back to a full parse,
-/// preserving fail-open behavior).
+/// UI-thread request pre-filter. Handles `:port`, `[ipv6]`, and trailing-dot
+/// hosts. Returns a slice into `uri` (no allocation) or `None` on anything
+/// malformed — including `userinfo@`/backslash authorities, which bail so
+/// the fast path can never disagree with WHATWG parsing (the caller then
+/// falls back to a full parse, preserving fail-open behavior).
 fn extract_host(uri: &str) -> Option<&str> {
     let rest = uri
         .split_once("://")
@@ -66,9 +67,13 @@ fn extract_host(uri: &str) -> Option<&str> {
         .filter(|rest| !rest.is_empty())?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    // A backslash ends the authority in WHATWG URL parsing but not here, and
+    // `userinfo@` makes the host start after the last `@`; bail to the full
+    // parse whenever either shows up so the fast path can never disagree
+    // with the real parser.
+    if authority.contains(['\\', '@']) {
+        return None;
+    }
     if authority.is_empty() {
         return None;
     }
@@ -133,6 +138,10 @@ pub struct Blocker {
     engine: RwLock<Engine>,
     snapshot_lock: Mutex<()>,
     snapshot_generation: AtomicU64,
+    // Serializes stats writes: the 60s saver thread races the exit/update
+    // saves, and concurrent writers would share write_bytes_atomic's fixed
+    // `.tmp` path and could tear stats.json.
+    stats_lock: Mutex<()>,
     stats_path: PathBuf,
     blocked_base: usize,
     popups_base: usize,
@@ -310,10 +319,15 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn cache_is_fresh(cache: &Path, now: SystemTime) -> bool {
-    std::fs::metadata(cache)
-        .and_then(|meta| meta.modified())
-        .and_then(|modified| now.duration_since(modified).map_err(std::io::Error::other))
-        .is_ok_and(|age| age < CACHE_TTL)
+    match std::fs::metadata(cache).and_then(|meta| meta.modified()) {
+        Ok(modified) => match now.duration_since(modified) {
+            // Clock stepped back behind the mtime: a future-dated cache is
+            // certainly not expired.
+            Err(_) => true,
+            Ok(age) => age < CACHE_TTL,
+        },
+        Err(_) => false,
+    }
 }
 
 fn touch_cache(cache: &Path) {
@@ -514,17 +528,19 @@ fn fetch_all_lists(
                 next_meta.insert(uri.to_owned(), meta);
                 PaneSource::Fresh(text)
             }
-            Ok(FetchOutcome::NotModified) => match fetch_list(agent, uri, None) {
-                Ok(FetchOutcome::Updated { text, meta }) => {
-                    any_fresh = true;
-                    next_meta.insert(uri.to_owned(), meta);
-                    PaneSource::Fresh(text)
-                }
-                // 304 without a conditional request, or a failed refetch:
-                // keep whatever rules we already have for this pane.
-                _ => match cached_panes.get(index) {
-                    Some(pane) => PaneSource::Cached((*pane).to_owned()),
-                    None => PaneSource::Failed,
+            // 304: reuse this pane's cached slice directly. Refetching it
+            // unconditionally doubled requests for unchanged lists on every
+            // partial-refresh round; only fall back to a refetch when there
+            // is no cached pane to reuse.
+            Ok(FetchOutcome::NotModified) => match cached_panes.get(index) {
+                Some(pane) => PaneSource::Cached((*pane).to_owned()),
+                None => match fetch_list(agent, uri, None) {
+                    Ok(FetchOutcome::Updated { text, meta }) => {
+                        any_fresh = true;
+                        next_meta.insert(uri.to_owned(), meta);
+                        PaneSource::Fresh(text)
+                    }
+                    _ => PaneSource::Failed,
                 },
             },
             Err(err) => {
@@ -611,6 +627,7 @@ impl Blocker {
         let blocker = Arc::new(Self {
             engine: RwLock::new(compiled),
             snapshot_lock: Mutex::new(()),
+            stats_lock: Mutex::new(()),
             snapshot_generation: AtomicU64::new(0),
             stats_path: stats_path(cache),
             blocked_base: lifetime.blocked,
@@ -668,9 +685,15 @@ impl Blocker {
     /// non-HTTP(S) URIs, first-party/essential hosts, or when protection is paused.
     /// Returns the parsed URL once so `blocks_inspected` never re-parses it.
     pub fn should_inspect(&self, uri: &str) -> Option<Url> {
-        if !self.enabled.load(Ordering::Relaxed)
-            || !(uri.starts_with("http://") || uri.starts_with("https://"))
-        {
+        // Case-insensitive scheme check: a non-lowercased scheme must not
+        // escape native inspection.
+        let has_http_scheme = uri
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            || uri
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+        if !self.enabled.load(Ordering::Relaxed) || !has_http_scheme {
             return None;
         }
         // Fast path: extract the host by scanning instead of a full parse, so
@@ -786,8 +809,29 @@ impl Blocker {
             .saturating_add(self.popups.load(Ordering::Relaxed))
     }
 
+    /// Spawn a background thread that persists lifetime totals every 60s, so
+    /// a kill/crash/power loss loses at most a minute of counts instead of the
+    /// whole session. Exits when the last `Arc` is dropped (app teardown).
+    pub fn spawn_stats_saver(self: &Arc<Self>) {
+        if self.verify {
+            return;
+        }
+        let saver = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            if Arc::strong_count(&saver) <= 1 {
+                break;
+            }
+            saver.save_stats();
+        });
+    }
+
     /// Persist lifetime totals. Called on app exit and before an update restart.
     pub fn save_stats(&self) {
+        let _guard = self
+            .stats_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if self.verify {
             return;
         }
@@ -932,6 +976,73 @@ mod tests {
         ));
         b.enabled.store(false, Ordering::Relaxed);
         assert!(!b.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
+    }
+
+    #[test]
+    fn cache_freshness_survives_a_backwards_clock_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "everglow-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("cache.txt");
+        std::fs::write(&cache, b"x").unwrap();
+        let now = SystemTime::now();
+        // Future mtime (clock stepped back): treated as fresh, not stale.
+        let future = now + Duration::from_secs(3600);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&cache)
+                .unwrap();
+            file.set_modified(future).unwrap();
+        }
+        assert!(cache_is_fresh(&cache, now));
+        // A genuinely old mtime is still stale.
+        let past = now - Duration::from_secs(25 * 60 * 60);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&cache)
+                .unwrap();
+            file.set_modified(past).unwrap();
+        }
+        assert!(!cache_is_fresh(&cache, now));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_host_bails_on_userinfo_and_backslash_authorities() {
+        // The fast path must not disagree with WHATWG parsing: authorities
+        // with `@` (userinfo) or `\` bail to the full parse.
+        assert_eq!(
+            extract_host("https://example.com/path"),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host("https://example.com:8443/path"),
+            Some("example.com")
+        );
+        assert_eq!(extract_host("https://[::1]:8080/path"), Some("::1"));
+        assert_eq!(extract_host("https://user@example.com/"), None);
+        assert_eq!(extract_host("https://evil.test\\@example.com/"), None);
+        assert_eq!(extract_host("https://example.com."), Some("example.com"));
+        assert_eq!(extract_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn should_inspect_accepts_an_uppercase_scheme() {
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        assert!(
+            b.should_inspect("HTTPS://ad.doubleclick.net/ad.js")
+                .is_some(),
+            "uppercase scheme must not escape native inspection"
+        );
+        assert!(b.should_inspect("data:text/plain,hello").is_none());
     }
 
     #[test]
@@ -1187,9 +1298,9 @@ mod tests {
 
     #[test]
     fn mixed_304_and_network_error_without_fresh_keeps_old_engine() {
-        // One list answers 304 (and its unconditional refetch also answers
-        // 304, so the pane stays Cached) while the other list is unreachable.
-        // Nothing fresh landed, so the round must FAIL: refresh keeps the old
+        // One list answers 304 (its pane is reused from cache directly, no
+        // unconditional refetch) while the other list is unreachable. Nothing
+        // fresh landed, so the round must FAIL: refresh keeps the old
         // engine/cache untouched and the delayed retry repolls, rather than
         // rewriting the cache with its own contents or losing rules.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1202,18 +1313,15 @@ mod tests {
                 .join("\n")
         );
         let server = std::thread::spawn(move || {
-            // Two requests expected: the conditional one (304) and the
-            // unconditional refetch after a 304 pane (also answered 304 here,
-            // which fetch_list treats as "keep cached").
-            for _ in 0..2 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n";
-                let _ = stream.write_all(resp.as_bytes());
-            }
+            // Exactly one request expected: the conditional fetch. A 304 pane
+            // reuses its cached slice instead of refetching unconditionally.
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
         });
         let conditional_url = format!("http://{addr}/list.txt");
         let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
@@ -1246,12 +1354,29 @@ mod tests {
     }
 
     #[test]
-    fn mixed_fresh_and_network_error_keeps_cached_pane() {
-        // One list refetches fresh (304-then-200 through the unconditional
-        // path) while the other fails: the fresh pane lands and the cached
-        // text covers the failed pane exactly once.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+    fn mixed_304_reuses_cached_pane_while_fresh_pane_lands() {
+        // One list answers 304: its cached pane is reused directly, with NO
+        // unconditional refetch (the 304 server must see exactly one
+        // request). The other list serves a fresh 200: that pane lands, the
+        // cached 304 pane appears exactly once, and the 304 pane keeps its
+        // previous validators in next_meta.
+        let listener304 = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let addr304 = listener304.local_addr().unwrap();
+        let listener200 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr200 = listener200.local_addr().unwrap();
+        let server_listener304 = Arc::clone(&listener304);
+        let server304 = std::thread::spawn(move || {
+            // Exactly one request expected (the conditional fetch): answer
+            // 304 and exit. Whether a refetch happened is probed on the main
+            // thread after fetch_all_lists returns, when any refetch
+            // connection is deterministically queued in the backlog.
+            let Ok((mut stream, _)) = server_listener304.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n");
+        });
         let fresh_body = format!(
             "[Adblock Plus 2.0]\n{}",
             (0..1005)
@@ -1267,29 +1392,21 @@ mod tests {
                 .join("\n")
         );
         let body_clone = fresh_body.clone();
-        let server = std::thread::spawn(move || {
-            // Request 1 (conditional): 304. Request 2 (unconditional refetch): 200.
-            for n in 0..2 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                if n == 0 {
-                    let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n";
-                    let _ = stream.write_all(resp.as_bytes());
-                } else {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\n\r\n{}",
-                        body_clone.len(),
-                        body_clone
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-            }
+        let server200 = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener200.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            let _ = stream.write_all(resp.as_bytes());
         });
-        let conditional_url = format!("http://{addr}/list.txt");
-        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let conditional_url = format!("http://{addr304}/list.txt");
+        let fresh_url = format!("http://{addr200}/list.txt");
         let mut meta = RefreshMeta::new();
         meta.insert(
             conditional_url.clone(),
@@ -1306,29 +1423,43 @@ mod tests {
             .into();
         let (text, next_meta) = fetch_all_lists(
             &agent,
-            &[conditional_url.as_str(), dead_url.as_str()],
+            &[conditional_url.as_str(), fresh_url.as_str()],
             Some(&meta),
             Some(&cached_text),
         )
-        .expect("fresh + error with a cache must succeed")
-        .expect("fresh pane returned");
+        .expect("304 + fresh with a cache must succeed")
+        .expect("combined text returned");
         assert!(text.contains("||fresh0.example.test^"), "fresh pane kept");
         assert!(
             text.contains("||cached0.example.test^"),
-            "cached pane covers the failed list"
+            "304 pane reused from cache"
         );
         assert_eq!(
             text.matches("||cached0.example.test^").count(),
             1,
-            "cached text included exactly once"
+            "cached pane included exactly once"
         );
         assert_eq!(
             next_meta
                 .get(&conditional_url)
                 .and_then(|m| m.etag.as_deref()),
+            Some("\"v1\""),
+            "304 pane keeps its previous validators"
+        );
+        assert_eq!(
+            next_meta.get(&fresh_url).and_then(|m| m.etag.as_deref()),
             Some("\"v2\"")
         );
-        server.join().unwrap();
+        server304.join().unwrap();
+        server200.join().unwrap();
+        // Any unconditional refetch connection would already be queued in
+        // the backlog by now (fetch_all_lists has returned); a pending
+        // connection proves the 304 pane was refetched instead of reused.
+        listener304.set_nonblocking(true).unwrap();
+        assert!(
+            listener304.accept().is_err(),
+            "304 pane must not be refetched unconditionally"
+        );
     }
 
     #[test]
@@ -1337,10 +1468,9 @@ mod tests {
             extract_host("https://example.com/path?q=1"),
             Some("example.com")
         );
-        assert_eq!(
-            extract_host("http://user:pass@example.com:8080/p"),
-            Some("example.com")
-        );
+        // Userinfo authorities bail to the full parse (S1): the fast path must
+        // never disagree with WHATWG parsing about where the host starts.
+        assert_eq!(extract_host("http://user:pass@example.com:8080/p"), None);
         assert_eq!(extract_host("https://EXAMPLE.com./"), Some("EXAMPLE.com"));
         assert_eq!(
             extract_host("http://[2001:db8::1]:8080/x"),

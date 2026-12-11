@@ -16,7 +16,7 @@ use windows::{
     Win32::{
         Foundation::HWND,
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-        UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH},
+        UI::Shell::{FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH},
     },
 };
 
@@ -182,6 +182,12 @@ fn prompt_save_path(owner: HWND, filename: &str) -> Option<PathBuf> {
         }
         if let Err(err) = dialog.SetTitle(&HSTRING::from("Save download")) {
             log_error!("Download save dialog title: {err}");
+            return None;
+        }
+        // Without FOS_OVERWRITEPROMPT the default dialog silently confirms
+        // overwriting an existing file the user picked.
+        if let Err(err) = dialog.SetOptions(FOS_OVERWRITEPROMPT) {
+            log_error!("Download save dialog options: {err}");
             return None;
         }
         match dialog.Show(Some(owner)) {

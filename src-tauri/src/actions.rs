@@ -75,9 +75,24 @@ pub fn run(
         Action::Adblock => {
             let enabled = !controls.blocker.enabled.load(Ordering::Relaxed);
             controls.blocker.enabled.store(enabled, Ordering::Relaxed);
-            controls.adblock.set_checked(enabled)?;
-            chrome::set_title(window, if enabled { PROTECTED } else { PAUSED })?;
-            extension::set_enabled(window.clone(), enabled)
+            // Apply all three layers (checkmark, title, extension), then roll
+            // every one back if any step fails, so the user never sees
+            // "paused" (or "protected") while another layer disagrees.
+            let applied = controls
+                .adblock
+                .set_checked(enabled)
+                .and_then(|()| chrome::set_title(window, if enabled { PROTECTED } else { PAUSED }))
+                .and_then(|()| extension::set_enabled(window.clone(), enabled));
+            if let Err(error) = applied {
+                controls.blocker.enabled.store(!enabled, Ordering::Relaxed);
+                let _ = controls.adblock.set_checked(!enabled);
+                let _ = chrome::set_title(window, if enabled { PAUSED } else { PROTECTED });
+                log_error!("Toggle adblock: {error}");
+                let _ = window.eval(
+                    "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update adblock. Please try again.'}))",
+                );
+            }
+            Ok(())
         }
         Action::Status => chrome::set_title(
             window,
