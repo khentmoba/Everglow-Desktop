@@ -132,9 +132,21 @@ jobs:
           gh release download $env:GITHUB_REF_NAME --pattern latest.json --dir $env:RUNNER_TEMP --clobber
           if ($LASTEXITCODE -ne 0) { throw 'Latest.json download failed' }
           $latestPath = Join-Path $env:RUNNER_TEMP 'latest.json'
-          $latest = Get-Content -LiteralPath $latestPath -Raw | ConvertFrom-Json
-          $latest.notes = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-notes.md') -Raw
-          $latest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM
+          # Audit F9: patch `notes` without re-serializing the whole feed
+          # through PowerShell's object model (which can mangle
+          # signature/URL fields the updater strictly validates). Node parses
+          # and rewrites with JSON.stringify, preserving every other value.
+          $latest = Get-Content -LiteralPath $latestPath -Raw
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $patchScript = @'
+          const fs = require('fs');
+          const [latestPath, notesPath] = process.argv.slice(2);
+          const feed = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
+          feed.notes = fs.readFileSync(notesPath, 'utf8');
+          fs.writeFileSync(latestPath, JSON.stringify(feed, null, 2) + '\n', 'utf8');
+          '@
+          $patchScript | node - $latestPath $notesPath
+          if ($LASTEXITCODE -ne 0) { throw 'latest.json notes patch failed' }
           gh release upload $env:GITHUB_REF_NAME $latestPath --clobber
           if ($LASTEXITCODE -ne 0) { throw 'Latest.json notes update failed' }
           gh release edit $env:GITHUB_REF_NAME --draft=false --latest --notes-file (Join-Path $env:RUNNER_TEMP 'release-notes.md')

@@ -83,6 +83,16 @@ fn log_eval_failure(context: &str, err: tauri::Error) {
     }
 }
 
+/// Audit F6/F16: pure policy for `run`'s error publication — only
+/// interactive flows (`check`, `download`, `install`) publish the error
+/// phase. A silent background check (`check-silent`) resyncs the stored
+/// status instead, so a transient network failure cannot clobber a
+/// known-available update with a generic error. Pure so the policy is
+/// unit-testable without the updater/COM stack.
+fn should_publish_error_phase(action: &str) -> bool {
+    action != "check-silent"
+}
+
 /// Re-send the stored status without changing it. Used wherever an action
 /// cannot proceed (busy, nothing available, nothing ready) after the page
 /// already transitioned optimistically on click, so the dialog resyncs to
@@ -145,7 +155,11 @@ pub fn check_for_updates<R: Runtime>(app: &AppHandle<R>, interactive: bool) {
             let _ = window.eval("window.dispatchEvent(new Event('everglow-open-update'))");
         }
     }
-    run(app, "check");
+    // Audit F6: a silent background check must not publish an error phase
+    // over a known-available update. Thread `interactive` through so a
+    // transient failure on an 8h loop re-syncs the stored status (still
+    // "available") instead of flipping the card to a generic error.
+    run(app, if interactive { "check" } else { "check-silent" });
 }
 
 pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
@@ -159,6 +173,13 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
         return;
     }
     let guard = BusyGuard(state.busy.clone());
+    // Audit D3: snapshot the stored status before a silent check. `check()`
+    // publishes "checking" (wiping version/notes) before the network call,
+    // so a failure resync alone would re-send the clobbered phase. Captured
+    // here, restored on the silent-failure path below; unused otherwise.
+    let previous_status = Arc::new(Mutex::new(
+        (!should_publish_error_phase(action)).then(|| state.status()),
+    ));
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
@@ -174,7 +195,29 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
         };
         if let Err(error) = result {
             log_error!("Desktop update: {error}");
-            publish(&app, "error", None, None, None, "Could not complete the update. Your current app is unchanged. Try again when you’re ready.".into());
+            if should_publish_error_phase(action) {
+                publish(&app, "error", None, None, None, "Could not complete the update. Your current app is unchanged. Try again when you’re ready.".into());
+            } else {
+                // Audit F6/D3: restore the pre-check status snapshot. `check()`
+                // publishes "checking" before the network call, clobbering the
+                // stored status — a bare resync would re-send that wiped
+                // "checking" phase. Restore the snapshot captured in `run`
+                // instead, so a known-available update survives a transient
+                // failure untouched.
+                let state = app.state::<UpdateState>();
+                if let Some(previous) = previous_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    // previous_status is Option<Status> already cloned at spawn; take() moves it out.
+                    *state
+                        .status
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = previous;
+                }
+                publish_resync(&app);
+            }
         }
     });
 }
@@ -443,6 +486,18 @@ mod tests {
         drop(guard);
         assert!(!state.busy.load(Ordering::Acquire));
         assert!(state.ready.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn silent_check_resyncs_instead_of_publishing_error() {
+        // Audit F6/F16: the error-phase policy is a pure predicate —
+        // silent background checks resync the stored status; interactive
+        // flows publish the error phase. Extracted here so the policy is
+        // unit-testable without a COM/network stack.
+        assert!(should_publish_error_phase("check-silent") == false);
+        assert!(should_publish_error_phase("check"));
+        assert!(should_publish_error_phase("download"));
+        assert!(should_publish_error_phase("install"));
     }
 
     #[test]

@@ -91,10 +91,18 @@ pub fn verification_port() -> u16 {
     env_port("EVERGLOW_VERIFY_PORT", 18765)
 }
 
+// Audit F3: verify mode (loopback remote debugging + loopback navigation
+// allowance) must never ship in a production binary. These helpers are
+// compiled only into debug builds; in release, `browser_args` never adds
+// the remote-debugging flags and `main` forces `verify` off (see there).
+// CI is unaffected: desktop-checks builds debug, and the E2E runner
+// defaults to the debug exe.
+#[cfg(debug_assertions)]
 pub fn verification_debug_port() -> u16 {
     env_port("EVERGLOW_VERIFY_DEBUG_PORT", 18766)
 }
 
+#[cfg(debug_assertions)]
 pub fn verify_browser_args() -> String {
     format!(
         "--remote-debugging-port={} --remote-debugging-address=127.0.0.1 --host-resolver-rules=\"MAP filemoon.test 127.0.0.1\"",
@@ -104,9 +112,12 @@ pub fn verify_browser_args() -> String {
 
 pub fn browser_args(verify: bool, hardware_acceleration: bool) -> Option<String> {
     let mut parts = Vec::new();
+    #[cfg(debug_assertions)]
     if verify {
         parts.push(verify_browser_args());
     }
+    #[cfg(not(debug_assertions))]
+    let _ = verify;
     if !hardware_acceleration {
         parts.push("--disable-gpu".to_owned());
     }
@@ -178,23 +189,24 @@ fn bundled_engine() -> Engine {
         Err(err) => {
             // The build-time snapshot only fails if the `adblock` pins in
             // Cargo.toml's [build-dependencies] and [dependencies] drift apart.
-            // Fall back to parsing the raw bundled lists instead of crashing.
-            log_error!("Bundled adblock snapshot unreadable ({err:?}); parsing bundled lists");
-            #[cfg(not(test))]
-            let text = include_str!("../lists/easylist.txt").to_owned()
-                + "\n"
-                + include_str!("../lists/easyprivacy.txt");
-            #[cfg(test)]
-            let text = format!("{EASYLIST}\n{EASYPRIVACY}");
-            engine_from_lines(text.lines())
+            // Audit F11: start from an empty engine instead of compiling the
+            // raw lists (~3.7 MB) into the binary as a text fallback — the
+            // release contract already pins the two versions equal, and the
+            // daily refresh (or a relaunch after a fixed install) restores
+            // real rules. An empty engine blocks nothing but must never crash.
+            log_error!("Bundled adblock snapshot unreadable ({err:?}); starting with no rules");
+            engine
         }
     }
 }
 
 fn valid_list_with_limit(text: &str, max_bytes: usize) -> bool {
     // Length first: counting lines over an oversized blob would scan the
-    // whole string before ever noticing it is invalid.
-    if text.len() >= max_bytes {
+    // whole string before ever noticing it is invalid. Audit F14: the cap
+    // is exclusive on both paths — fresh fetches and cache reads agree
+    // (a list exactly at the cap is valid; `read_cached_text` already
+    // refuses anything *over* it).
+    if text.len() > max_bytes {
         return false;
     }
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -606,6 +618,15 @@ fn fetch_all_lists(
 }
 
 impl Blocker {
+    /// Audit F8 (documented, not deferred): the ~6.5 MB bundled snapshot
+    /// deserialization runs synchronously on the setup (UI) thread. The
+    /// startup window is created first (`main.rs` setup), so the cost is a
+    /// brief loading-screen delay, not an invisible hang; deferring it to
+    /// the existing background thread would need the engine `RwLock` swap
+    /// dance plus a verify-mode exemption, and navigation does not start
+    /// until the extension handshake completes anyway. Measure
+    /// `Blocker::new` duration in a debug log before restructuring — if it
+    /// exceeds ~50 ms on target hardware, defer then.
     pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
         // `deferred_cache_parse` holds the on-disk cache text when no snapshot
         // exists yet (the one-time 0.6.x -> 0.7.0 upgrade path). Parsing the
@@ -751,7 +772,13 @@ impl Blocker {
         // by the caller using the same rule (source domain != request domain,
         // with "no known source" treated as third-party).
         let hostname = url.host_str().unwrap_or_default();
-        let request = Request::preparsed(uri, hostname, source_host, kind, third_party);
+        // Audit F1: pass the normalized serialization, not the raw URI.
+        // `Request::preparsed` slices the scheme verbatim and compares it
+        // case-sensitively (`== "http"`/`"https"`), so an uppercase-scheme
+        // URI (`HTTPS://…`) was silently marked unsupported and escaped
+        // blocking entirely. `url.as_str()` is already normalized (lowercase
+        // scheme/host, default port dropped), matching `Request::new`.
+        let request = Request::preparsed(url.as_str(), hostname, source_host, kind, third_party);
         let blocked = self
             .engine
             .read()
@@ -1091,6 +1118,33 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_scheme_is_actually_blocked_not_just_inspected() {
+        // Audit F1: `should_inspect` passing is not enough — the preparsed
+        // request handed to the engine compared the scheme case-sensitively,
+        // so `HTTPS://…` came back unsupported and unblocked.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        assert!(b.blocks("HTTPS://ad.doubleclick.net/ad.js", HOME, "script"));
+        assert!(b.blocks("HtTpS://ad.doubleclick.net/ad.js", HOME, "script"));
+        assert!(b.blocks("HTTP://ad.doubleclick.net/ad.js", HOME, "script"));
+    }
+
+    #[test]
+    fn size_cap_is_exclusive_on_both_paths() {
+        // Audit F14: exactly-at-cap is valid; one byte over is not. The
+        // fixture needs >1000 lines to pass validity at all, so pad with
+        // comment lines (cheap, and they keep the byte math exact).
+        let header = "[Adblock Plus 2.0]\n";
+        let filler = "! filler\n".repeat(1_500);
+        let body = format!("{header}{filler}");
+        let cap = body.len();
+        assert!(valid_list_with_limit(&body, cap), "at cap must pass");
+        assert!(
+            !valid_list_with_limit(&format!("{body}x"), cap),
+            "over cap must fail"
+        );
+    }
+
+    #[test]
     fn verify_mode_blocks_probe_only_when_enabled() {
         let b = Blocker::new(&PathBuf::from("missing-test-cache"), true);
         assert!(b.blocks(
@@ -1129,6 +1183,9 @@ mod tests {
     #[test]
     fn rejects_error_pages_as_rule_updates() {
         assert!(!valid_list("<html>blocked</html>"));
+        // Audit L-16/F1 follow-up: the bundled lists are pinned to the
+        // snapshot by the release contract; keep a direct validity check
+        // here so a corrupt vendored list fails the unit suite too.
         assert!(valid_list(EASYLIST));
         assert!(valid_list(EASYPRIVACY));
         // A BOM-prefixed body (some mirrors/CDNs add one) is still a real list.

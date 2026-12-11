@@ -1,8 +1,21 @@
+//! Threat model (audit F10): the trusted-origin check is the only
+//! credential this IPC carries. WebView2 messages carry no user-gesture
+//! proof, and any script running on the Everglow origin could read any
+//! injected token, so a token scheme cannot authenticate intent. What the
+//! native side *can* do is bound the blast radius of a compromised or
+//! XSS'd first-party script: destructive actions (`update:install`,
+//! `close`) are rate-limited exactly like external-link handoffs, so a
+//! runaway script cannot spam installs, restarts, or browser launches.
+//! The origin gate itself is exact-match (see `origins`) and is the real
+//! boundary; everything else here is damage control.
 use crate::{
     actions::{self, Action, Controls},
     popups,
 };
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tauri::{Manager, WebviewWindow};
 use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
 use windows::{
@@ -116,6 +129,40 @@ pub(crate) fn trusted(source: &str, verify: bool) -> bool {
                 == format!("http://127.0.0.1:{}", crate::blocker::verification_port()))
 }
 
+/// Audit F10: destructive window-control messages (`update:install`,
+/// `close`) are rate-limited at the native side, matching the external-link
+/// cooldown in `popups`. The origin gate is the only credential on this IPC,
+/// so a compromised first-party script could otherwise spam update installs
+/// and restarts with one fixed string; a human-paced click is unaffected.
+const DESTRUCTIVE_COOLDOWN: Duration = Duration::from_millis(750);
+static LAST_DESTRUCTIVE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn claim_destructive_slot() -> bool {
+    claim_destructive_slot_at(
+        LAST_DESTRUCTIVE.get_or_init(|| Mutex::new(None)),
+        Instant::now(),
+    )
+}
+
+fn claim_destructive_slot_at(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < DESTRUCTIVE_COOLDOWN) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Whether a window-control message is destructive (audit F10): only
+/// `update:install` and the two close spellings. Pure so the classification
+/// is unit-testable without the COM handler.
+fn is_destructive(msg: &str) -> bool {
+    matches!(
+        msg,
+        "everglow-window:update:install" | "everglow-window:close" | "everglow-window:menu:close"
+    )
+}
+
 const ZOOM_STEPS: [f64; 13] = [
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 5.0,
 ];
@@ -194,6 +241,14 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
     ))
 }
 
+/// Audit F13 (documented, not removed): the top-edge watcher polls the
+/// cursor position for the process lifetime (80 ms near / 500 ms far, with
+/// the stationary-cursor stretch and a parked 2 s poll). Replacing this with
+/// a `WM_MOUSEMOVE` hook/subclass is the cleaner long-term design, but it
+/// touches the fullscreen subclass path and needs on-device validation of
+/// the reveal timing; the poll's cost is bounded (one `GetCursorPos` +
+/// Tauri-state lookup per poll) and mitigated. Leave the mechanism, revisit
+/// when the watcher is next touched.
 pub fn watch_top_edge(window: &WebviewWindow) {
     let Ok(handle) = window.hwnd() else { return };
     let raw = handle.0 as isize;
@@ -298,6 +353,12 @@ pub fn install(
                     return Ok(());
                 }
                 let msg = take_pwstr(message);
+                // Audit F10: bound destructive actions from a compromised
+                // first-party script (see module docs). Dropped silently —
+                // a human-paced click is never inside the 750 ms window.
+                if is_destructive(&msg) && !claim_destructive_slot() {
+                    return Ok(());
+                }
                 let result = match msg.as_str() {
                     "everglow-window:drag" => window.start_dragging(),
                     "everglow-window:state" => sync_window(&window),
@@ -313,49 +374,84 @@ pub fn install(
                             }
                             _ => crate::desktop::Setting::HardwareAcceleration,
                         };
-                        match window
-                            .state::<Arc<crate::desktop::DesktopState>>()
-                            .toggle(setting)
-                        {
-                            Ok(prefs) => {
-                                if matches!(setting, crate::desktop::Setting::AlwaysOnTop) {
-                                    if let Err(error) =
-                                        window.set_always_on_top(prefs.always_on_top)
-                                    {
-                                        log_error!("Set always on top: {error}");
-                                        if let Err(rollback_error) = window
-                                            .state::<Arc<crate::desktop::DesktopState>>()
-                                            .toggle(setting)
+                        // Audit F7: `toggle` writes settings with
+                        // `sync_all` (write_bytes_atomic) — an fsync on the
+                        // UI-thread message handler stalls every settings
+                        // click on slow disks / aggressive AV. Run the write
+                        // on the blocking pool; the fail-atomic ordering
+                        // (write, then assign memory) is preserved inside
+                        // `toggle`, and readers never queue behind it. The
+                        // follow-ups (set_always_on_top, rollback toggle,
+                        // status evals) run on the same task; only the
+                        // immediate `sync_window` below stays synchronous so
+                        // the handler's Result contract is unchanged.
+                        let desktop_state: Arc<crate::desktop::DesktopState> =
+                            window.state::<Arc<crate::desktop::DesktopState>>().inner().clone();
+                        let toggle_window = window.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let toggle_window_inner = toggle_window.clone();
+                            // Audit F7: `toggle` returns `Box<dyn Error>`
+                            // (not Send) — flatten to String here so the
+                            // blocking pool boundary stays Send.
+                            let result = tauri::async_runtime::spawn_blocking(move || {
+                                desktop_state
+                                    .toggle(setting)
+                                    .map_err(|err| err.to_string())
+                            })
+                            .await;
+                            match result {
+                                Ok(Ok(prefs)) => {
+                                    if matches!(setting, crate::desktop::Setting::AlwaysOnTop) {
+                                        if let Err(error) =
+                                            toggle_window_inner.set_always_on_top(prefs.always_on_top)
                                         {
-                                            // Prefs now lie about the window
-                                            // state (toggle is fail-atomic, so
-                                            // the write itself failed); the
-                                            // error event below still fires,
-                                            // and the log makes the desync
-                                            // diagnosable, so record it here.
-                                            log_error!("Always-on-top rollback: {rollback_error}");
+                                            log_error!("Set always on top: {error}");
+                                            // Rollback toggle also fsyncs; this
+                                            // task is already off the UI thread.
+                                            let rollback_state: Arc<crate::desktop::DesktopState> =
+                                                toggle_window_inner
+                                                    .state::<Arc<crate::desktop::DesktopState>>()
+                                                    .inner()
+                                                    .clone();
+                                            if let Err(rollback_error) =
+                                                rollback_state.toggle(setting)
+                                            {
+                                                // Prefs now lie about the window
+                                                // state (toggle is fail-atomic, so
+                                                // the write itself failed); the
+                                                // error event below still fires,
+                                                // and the log makes the desync
+                                                // diagnosable, so record it here.
+                                                log_error!("Always-on-top rollback: {rollback_error}");
+                                            }
+                                            let _ = toggle_window_inner.eval(
+                                                "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update Always on top. Please try again.'}))",
+                                            );
                                         }
-                                        let _ = window.eval(
-                                            "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update Always on top. Please try again.'}))",
+                                    } else if matches!(
+                                        setting,
+                                        crate::desktop::Setting::HardwareAcceleration
+                                    ) {
+                                        let _ = toggle_window_inner.eval(
+                                            "window.dispatchEvent(new CustomEvent('everglow-settings-status', {detail:'Restart Everglow to apply hardware acceleration changes.'}))",
                                         );
                                     }
-                                } else if matches!(
-                                    setting,
-                                    crate::desktop::Setting::HardwareAcceleration
-                                ) {
-                                    let _ = window.eval(
-                                        "window.dispatchEvent(new CustomEvent('everglow-settings-status', {detail:'Restart Everglow to apply hardware acceleration changes.'}))",
+                                }
+                                Ok(Err(error)) => {
+                                    log_error!("Save desktop settings: {error}");
+                                    let _ = toggle_window_inner.eval(
+                                        "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not save settings. Please try again.'}))",
                                     );
                                 }
+                                Err(error) => {
+                                    log_error!("Settings toggle task failed: {error}");
+                                }
                             }
-                            Err(error) => {
-                                log_error!("Save desktop settings: {error}");
-                                let _ = window.eval(
-                                    "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not save settings. Please try again.'}))",
-                                );
+                            if let Err(error) = sync_window(&toggle_window_inner) {
+                                log_error!("Sync window after settings toggle: {error}");
                             }
-                        }
-                        sync_window(&window)
+                        });
+                        Ok(())
                     }
                     "everglow-window:settings:clear-cache" => crate::desktop::clear_cache(&window),
                     "everglow-window:settings:open-logs" => {
@@ -404,7 +500,11 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::{next_zoom, trusted};
+    use super::{claim_destructive_slot_at, is_destructive, next_zoom, trusted};
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn window_controls_require_the_exact_app_origin() {
@@ -429,5 +529,33 @@ mod tests {
         assert_eq!(next_zoom(1.05, true), 1.1);
         assert_eq!(next_zoom(5.0, true), 5.0);
         assert_eq!(next_zoom(0.5, false), 0.5);
+    }
+
+    #[test]
+    fn destructive_messages_are_rate_limited_like_external_handoffs() {
+        // Audit F10/D4: cooldown-boundary behaviour via the `_at` seam —
+        // first claim wins, a second inside 750 ms is dropped, one at the
+        // boundary is allowed again.
+        let last = Mutex::new(None);
+        let now = Instant::now();
+        assert!(claim_destructive_slot_at(&last, now));
+        assert!(!claim_destructive_slot_at(&last, now));
+        assert!(!claim_destructive_slot_at(
+            &last,
+            now + Duration::from_millis(700)
+        ));
+        assert!(claim_destructive_slot_at(
+            &last,
+            now + Duration::from_millis(800)
+        ));
+        // Classification: only install + the two close spellings.
+        assert!(is_destructive("everglow-window:update:install"));
+        assert!(is_destructive("everglow-window:close"));
+        assert!(is_destructive("everglow-window:menu:close"));
+        assert!(!is_destructive("everglow-window:update:download"));
+        assert!(!is_destructive("everglow-window:minimize"));
+        assert!(!is_destructive(
+            "everglow-window:external:https://example.test/"
+        ));
     }
 }

@@ -5,7 +5,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 use tauri::WebviewWindow;
 use webview2_com::{
@@ -409,6 +409,16 @@ pub fn install(
                 let completed_window = window.clone();
                 let completed_filename = filename.clone();
                 let completed_destination = destination.clone();
+                // Audit F15: the StateChanged token used to be discarded, so
+                // each download's handler (capturing window + destination
+                // clones) lived until WebView2 GC'd the operation object.
+                // Keep the token in a shared cell; on a terminal state
+                // remove the handler, mirroring the extension ready-handler
+                // pattern. The closure must not deadlock on its own cell:
+                // it takes the lock only briefly and registration assigns
+                // the token after `add_StateChanged` returns.
+                let state_token_cell: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
+                let handler_token = Arc::clone(&state_token_cell);
                 let mut state_token = 0;
                 let result = operation.add_StateChanged(
                     &StateChangedEventHandler::create(Box::new(move |sender, _| {
@@ -419,6 +429,17 @@ pub fn install(
                         if let Err(err) = operation.State(&mut state) {
                             log_download_failure("StateChanged State", &err);
                             return Ok(());
+                        }
+                        let terminal = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                            || state.0 != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS.0;
+                        if terminal {
+                            if let Ok(slot) = handler_token.lock() {
+                                if let Some(token_value) = *slot {
+                                    if let Err(err) = operation.remove_StateChanged(token_value) {
+                                        log_download_failure("remove_StateChanged", &err);
+                                    }
+                                }
+                            }
                         }
                         if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                             if verify {
@@ -436,6 +457,11 @@ pub fn install(
                     })),
                     &mut state_token,
                 );
+                if result.is_ok() {
+                    if let Ok(mut slot) = state_token_cell.lock() {
+                        *slot = Some(state_token);
+                    }
+                }
                 if let Err(err) = result {
                     // SetHandled already succeeded; the download proceeds but
                     // completion/interruption will never be reported. Log it

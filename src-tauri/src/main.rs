@@ -302,20 +302,34 @@ fn install_blocking(
         let document_source: Arc<std::sync::Mutex<Option<(String, String)>>> =
             Arc::new(std::sync::Mutex::new(None));
         let document_source_nav = Arc::clone(&document_source);
-        core.add_NavigationStarting(
-            &webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        // Audit F12: track the document source at NavigationCompleted
+        // success, not NavigationStarting. Storing at Starting (even gated
+        // on allow_navigation) let a canceled/failed navigation leave the
+        // still-displayed page's subresources classified against the dead
+        // host until the next navigation. The tradeoff: subresources fired
+        // before completion classify against the previous document — the
+        // same stale-source window `startup.rs` accepts. Only navigations
+        // the policy actually allows may replace the classification source.
+        // The completed URL comes from `Source` on the core (mirroring
+        // `startup.rs`'s NavigationCompleted handler); the event args
+        // expose only success/status, no Uri.
+        let source_core = core.clone();
+        core.add_NavigationCompleted(
+            &webview2_com::NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
                     return Ok(());
                 };
+                let mut success = BOOL::default();
+                if args.IsSuccess(&mut success).is_err() || !success.as_bool() {
+                    return Ok(());
+                }
                 let mut uri = PWSTR::null();
-                args.Uri(&mut uri)?;
+                if let Err(err) = source_core.Source(&mut uri) {
+                    log_error!("NavigationCompleted source URI: {err}");
+                    return Ok(());
+                }
                 let uri = take_pwstr(uri);
                 if let Ok(url) = url::Url::parse(&uri) {
-                    // Only navigations the policy actually allows may replace
-                    // the classification source: storing at NavigationStarting
-                    // unconditionally let a canceled/redirected hop's host
-                    // misclassify the still-current page's subresources until
-                    // the next navigation. `startup.rs` gates the same way.
                     if matches!(url.scheme(), "http" | "https") && allow_navigation(&url, verify) {
                         let host = url.host_str().unwrap_or_default().to_owned();
                         let domain = blocker::registered_domain(&host);
@@ -621,9 +635,24 @@ fn everglow_menu(
 }
 
 fn main() {
+    // Audit F2: record panics to the diagnostic log before anything else.
+    // In release there is no console, so without this a panic (especially
+    // across a COM FFI boundary or in a detached thread) vanishes silently.
+    diagnostics::install_panic_hook();
     // Verification uses fake local pages and a separate profile; normal runs expose no debug port.
+    // Audit F3: verify mode opens a loopback remote-debugging port plus a
+    // loopback navigation allowance. Gate it out of release binaries
+    // entirely — CI builds debug for the E2E suite, so nothing there
+    // changes, while a shipped exe can no longer be launched into debug
+    // mode by argv alone.
+    #[cfg(debug_assertions)]
     let verify_live = std::env::args().any(|arg| arg == "--verify-live");
+    #[cfg(not(debug_assertions))]
+    let verify_live = false;
+    #[cfg(debug_assertions)]
     let verify = verify_live || std::env::args().any(|arg| arg == "--verify");
+    #[cfg(not(debug_assertions))]
+    let verify = false;
     let mut context = tauri::generate_context!();
     if verify {
         use std::hash::{Hash, Hasher};
