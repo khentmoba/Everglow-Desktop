@@ -277,12 +277,22 @@ const MAX_JSON_STATE_BYTES: u64 = 1024 * 1024;
 /// them (same pattern as `read_cached_text`). `None` on missing/error/
 /// oversized; callers fall back to their existing defaults.
 pub(crate) fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    let len = std::fs::metadata(path).ok()?.len();
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
     if len > cap {
         log_error!("State file too large ({len} bytes, cap {cap}): {path:?}; ignoring it");
         return None;
     }
-    std::fs::read(path).ok()
+    // Bounded read (audit S7): the metadata length is racy — a file growing
+    // between the check and the read must not exceed the cap.
+    let mut bytes = Vec::new();
+    file.by_ref().take(cap + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > cap {
+        log_error!("State file grew past cap ({cap} bytes): {path:?}; ignoring it");
+        return None;
+    }
+    Some(bytes)
 }
 
 fn load_snapshot(cache: &Path) -> Option<Engine> {
@@ -334,13 +344,26 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     // Flush before the rename so a power loss cannot leave a zero-length or
     // stale cache/snapshot behind. Writes here are infrequent (settings,
     // stats, the daily list cache), so the sync cost is negligible.
-    {
+    let result = (|| {
         use std::io::Write;
         let mut file = std::fs::File::create(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        // Best-effort cleanup so failed writes do not litter `.tmp` files.
+        let _ = std::fs::remove_file(&temporary);
     }
-    std::fs::rename(&temporary, path)
+    result?;
+    // Best-effort directory sync so the rename itself survives a crash
+    // (audit C6). Harmless on Windows where directory sync is a no-op.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn cache_is_fresh(cache: &Path, now: SystemTime) -> bool {
@@ -746,6 +769,19 @@ impl Blocker {
                     }
                     let engine = engine_from_lines(cached.lines());
                     let bytes = engine.serialize();
+                    // Hold snapshot_lock across the swap AND the write
+                    // (audit C1 companion): re-checking generation only
+                    // under the engine write lock left a window where a
+                    // concurrent refresh() could persist a fresh snapshot
+                    // while this thread then overwrote it with the stale
+                    // parsed cache.
+                    let _guard = writer
+                        .snapshot_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
                     {
                         let mut slot = writer
                             .engine
@@ -758,10 +794,6 @@ impl Blocker {
                         drop(slot);
                         drop(old);
                     }
-                    let _guard = writer
-                        .snapshot_lock
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
                     if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
                         return;
                     }
@@ -1007,37 +1039,7 @@ impl Blocker {
                         return Ok(());
                     };
                     let updated = engine_from_lines(text.lines());
-                    let snapshot_bytes = updated.serialize();
-                    // Build outside the lock so list downloads/parsing never stall the player.
-                    // Drop the old engine after releasing the write lock so
-                    // UI-thread request callbacks are not stalled by the drop
-                    // of ~136k rules.
-                    {
-                        let mut slot = blocker
-                            .engine
-                            .write()
-                            .unwrap_or_else(|error| error.into_inner());
-                        // Bump inside the engine write lock, before the swap:
-                        // the deferred upgrade thread re-checks the generation
-                        // under this same lock, so bumping after release left a
-                        // window where it could overwrite this fresh engine
-                        // with the stale cached parse (files stayed correct,
-                        // in-memory rules stayed stale until restart).
-                        blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
-                        let old = std::mem::replace(&mut *slot, updated);
-                        drop(slot);
-                        drop(old);
-                    }
-                    let _guard = blocker
-                        .snapshot_lock
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    write_cache(&cache, &text)?;
-                    if let Err(err) = write_bytes_atomic(&snapshot_path(&cache), &snapshot_bytes) {
-                        log_error!("Adblock snapshot write: {err}");
-                    }
-                    save_meta(&cache, &next_meta);
-                    prune_stale_snapshots(&cache);
+                    apply_refresh(&blocker, &cache, &text, updated, &next_meta)?;
                     Ok(())
                 })();
                 let succeeded = result.is_ok();
@@ -1057,6 +1059,47 @@ impl Blocker {
 /// that would silently disable the freshly downloaded rules on the next launch.
 fn write_cache(cache: &Path, text: &str) -> std::io::Result<()> {
     write_bytes_atomic(cache, text.as_bytes())
+}
+
+/// Persist a refreshed rule set and swap it into the live engine.
+/// Persisting BEFORE the swap (audit C1) keeps memory, disk, and the
+/// freshness stamp on the old coherent set when the cache write fails;
+/// holding `snapshot_lock` across persist + swap keeps the deferred
+/// upgrade thread from overwriting the fresh set with the stale cached
+/// parse. Build/serialize happen caller-side, outside the lock, so list
+/// downloads/parsing never stall the player; the old engine is dropped
+/// after releasing the write lock so UI-thread request callbacks never
+/// stall on the drop of ~136k rules.
+fn apply_refresh(
+    blocker: &Blocker,
+    cache: &Path,
+    text: &str,
+    updated: Engine,
+    next_meta: &RefreshMeta,
+) -> std::io::Result<()> {
+    let snapshot_bytes = updated.serialize();
+    let _guard = blocker
+        .snapshot_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    write_cache(cache, text)?;
+    if let Err(err) = write_bytes_atomic(&snapshot_path(cache), &snapshot_bytes) {
+        log_error!("Adblock snapshot write: {err}");
+    }
+    save_meta(cache, next_meta);
+    prune_stale_snapshots(cache);
+    {
+        let mut slot = blocker
+            .engine
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        // Bump inside the engine write lock, before the swap.
+        blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
+        let old = std::mem::replace(&mut *slot, updated);
+        drop(slot);
+        drop(old);
+    }
+    Ok(())
 }
 
 pub fn allow_navigation(url: &Url, verify: bool) -> bool {
@@ -2095,6 +2138,78 @@ mod tests {
             "second concurrent refresh must see the guard set"
         );
         blocker.refreshing.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn failed_cache_write_leaves_engine_untouched_and_cache_stale() {
+        // Audit C1: refresh persisted BEFORE swapping the engine, so a
+        // failed cache write must leave the in-memory engine, the
+        // generation, and the on-disk cache mtime (freshness) untouched —
+        // otherwise the retry round's 304 stamps the stale cache fresh
+        // for 24 h while the session runs rules that were never saved.
+        // The file-as-parent trick makes every write under `dir` fail.
+        let dir = std::env::temp_dir().join(format!("everglow-c1-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("adblock-lists.txt");
+        // Audit D7: the 2-line fixture fails the production validity gate
+        // (header + >1000 lines), so Blocker::new fell back to the bundled
+        // engine and the old.example assert could never pass. Seed a valid
+        // snapshot instead: Blocker::new loads it synchronously (no
+        // deferred-parse thread), and the snapshot mtime stays >= the
+        // cache mtime through the backdate below.
+        let old_rules = format!(
+            "[Adblock Plus 2.0]\n||old.example^\n{}",
+            "! filler\n".repeat(1_100)
+        );
+        write_cache(&cache, &old_rules).unwrap();
+        write_bytes_atomic(
+            &snapshot_path(&cache),
+            &engine_from_lines(old_rules.lines()).serialize(),
+        )
+        .unwrap();
+        let blocker = Blocker::new(&cache, false);
+        assert!(
+            blocker.blocks("https://cdn.old.example/ad.js", HOME, "script"),
+            "seeded snapshot must load the old rules before apply_refresh runs"
+        );
+        let generation_before = blocker.snapshot_generation.load(Ordering::Acquire);
+        // Backdate the cache past the TTL so freshness is observable.
+        // (Audit D1: the assert must run AFTER the backdate — the
+        // just-written cache is fresh.)
+        let stale = SystemTime::now() - CACHE_TTL - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(!cache_is_fresh(&cache, SystemTime::now()));
+        // A file where the cache directory should be: writes fail.
+        let blocker_file = dir.join("blocker-file");
+        std::fs::write(&blocker_file, b"x").unwrap();
+        let bad_cache = blocker_file.join("adblock-lists.txt");
+        let updated = engine_from_lines("[Adblock Plus 2.0]\n||new.example^\n".lines());
+        let result = apply_refresh(
+            &blocker,
+            &bad_cache,
+            "rules",
+            updated,
+            &RefreshMeta::default(),
+        );
+        assert!(result.is_err(), "write to a file-as-parent path must fail");
+        assert_eq!(
+            blocker.snapshot_generation.load(Ordering::Acquire),
+            generation_before,
+            "failed persist must not bump the generation (engine untouched)"
+        );
+        assert!(!cache_is_fresh(&cache, SystemTime::now()));
+        // The live engine must still enforce the OLD rules, not the
+        // never-persisted new ones (audit D1: the freshness check above
+        // targets the untouched good cache; this proves the swap was
+        // actually rolled back).
+        assert!(blocker.blocks("https://cdn.old.example/ad.js", HOME, "script"));
+        assert!(!blocker.blocks("https://cdn.new.example/ad.js", HOME, "script"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

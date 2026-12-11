@@ -321,6 +321,21 @@ fn log_download_failure(context: &str, err: &windows::core::Error) {
     }
 }
 
+/// Audit C2: cancel+handled is the fail-visibly contract for a broken
+/// download handler. If either COM call fails, the download proceeds via
+/// the browser default while the page was told it was interrupted —
+/// contradictory UI. Log throttled (existing `log_download_failure`)
+/// instead of discarding the results. `unsafe` like the handler body
+/// that calls it (the COM setters are unsafe fns in this crate).
+unsafe fn cancel_download(args: &ICoreWebView2DownloadStartingEventArgs) {
+    if let Err(err) = args.SetCancel(true) {
+        log_download_failure("SetCancel (deny)", &err);
+    }
+    if let Err(err) = args.SetHandled(true) {
+        log_download_failure("SetHandled (deny)", &err);
+    }
+}
+
 pub fn install(
     view: &tauri::webview::PlatformWebview,
     window: WebviewWindow,
@@ -352,8 +367,7 @@ pub fn install(
                     Ok(operation) => operation,
                     Err(err) => {
                         log_download_failure("DownloadOperation", &err);
-                        let _ = args.SetCancel(true);
-                        let _ = args.SetHandled(true);
+                        cancel_download(&args);
                         notify(&window, "interrupted", "download");
                         return Ok(());
                     }
@@ -361,8 +375,7 @@ pub fn install(
                 let mut suggested = PWSTR::null();
                 if let Err(err) = args.ResultFilePath(&mut suggested) {
                     log_download_failure("ResultFilePath", &err);
-                    let _ = args.SetCancel(true);
-                    let _ = args.SetHandled(true);
+                    cancel_download(&args);
                     notify(&window, "interrupted", "download");
                     return Ok(());
                 }
@@ -370,8 +383,7 @@ pub fn install(
                 let mut uri = PWSTR::null();
                 if let Err(err) = operation.Uri(&mut uri) {
                     log_download_failure("Uri", &err);
-                    let _ = args.SetCancel(true);
-                    let _ = args.SetHandled(true);
+                    cancel_download(&args);
                     notify(&window, "interrupted", "download");
                     return Ok(());
                 }
@@ -397,38 +409,36 @@ pub fn install(
                     let Some(owner) = window.hwnd().ok() else {
                         log_error!("Download save dialog: window handle unavailable");
                         notify(&window, "interrupted", &filename);
-                        let _ = args.SetCancel(true);
-                        let _ = args.SetHandled(true);
+                        cancel_download(&args);
                         return Ok(());
                     };
                     match prompt_save_path(owner, &filename) {
                         SavePath::Path(path) => path,
                         SavePath::Cancelled => {
                             // Deliberate user cancel: best-effort, no notify.
-                            let _ = args.SetCancel(true);
-                            let _ = args.SetHandled(true);
+                            cancel_download(&args);
                             return Ok(());
                         }
                         SavePath::Failed => {
                             // The dialog itself broke: cancel the download but
                             // tell the user, or the click just vanishes.
                             notify(&window, "interrupted", &filename);
-                            let _ = args.SetCancel(true);
-                            let _ = args.SetHandled(true);
+                            cancel_download(&args);
                             return Ok(());
                         }
                     }
                 };
                 if let Err(err) = args.SetResultFilePath(&HSTRING::from(destination.as_path())) {
                     log_download_failure("SetResultFilePath", &err);
-                    let _ = args.SetCancel(true);
-                    let _ = args.SetHandled(true);
+                    cancel_download(&args);
                     notify(&window, "interrupted", &filename);
                     return Ok(());
                 }
                 if let Err(err) = args.SetHandled(true) {
                     log_download_failure("SetHandled", &err);
-                    let _ = args.SetCancel(true);
+                    if let Err(cancel_err) = args.SetCancel(true) {
+                        log_download_failure("SetCancel after SetHandled failure", &cancel_err);
+                    }
                     notify(&window, "interrupted", &filename);
                     return Ok(());
                 }

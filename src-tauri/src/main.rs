@@ -417,8 +417,10 @@ fn install_blocking(
                 // the title bar still says "protected" is worse than a warning.
                 // Surface the first failure per session through the settings
                 // status line; keep failing open afterwards.
-                let app = request_app.clone();
-                let request_failed = move |err: windows::core::Error| {
+                // Audit C7b/D2: borrow `request_app` (only read on failure
+                // paths, synchronously) instead of cloning the handle per
+                // request on the UI thread — no Arc bump on the hot path.
+                let request_failed = |err: windows::core::Error| {
                     let counter = REQUEST_FAILURES
                         .get_or_init(|| std::sync::atomic::AtomicU64::new(0));
                     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -433,7 +435,7 @@ fn install_blocking(
                         // and re-asserts the warning, even if this direct
                         // eval lands before the page listener exists.
                         INSPECTION_FAILED.store(true, Ordering::Release);
-                        if let Some(window) = app.get_webview_window("main") {
+                        if let Some(window) = request_app.get_webview_window("main") {
                             if let Err(err) = window.eval(
                                 "window.dispatchEvent(new CustomEvent('everglow-inspection-error', {detail:'Request inspection failed; ads may slip through. Please restart Everglow.'}))",
                             ) {
@@ -604,19 +606,30 @@ fn install_blocking(
 pub(crate) fn fatal_startup(detail: &str) -> ! {
     eprintln!("Everglow Desktop could not start: {detail}");
     diagnostics::record(&format!("Fatal startup: {detail}"));
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let text = HSTRING::from(format!(
-            "Everglow Desktop could not start.\n\n{detail}\n\nPlease reinstall Everglow Desktop."
-        ));
-        unsafe {
-            let _ = MessageBoxW(
-                None,
-                &text,
-                &HSTRING::from("Everglow Desktop"),
-                MB_OK | MB_ICONERROR,
-            );
-        }
+    // Audit S2: MessageBoxW pumps its own modal message loop. Callers
+    // include WebView2 COM callbacks (browser-process death), where a
+    // modal pump re-enters dispatch while the handler frame is live.
+    // Show the dialog on a dedicated thread and only exit once it is
+    // dismissed; spawn failure falls back to exiting immediately.
+    let text = format!(
+        "Everglow Desktop could not start.\n\n{detail}\n\nPlease reinstall Everglow Desktop."
+    );
+    let spawned = std::thread::Builder::new()
+        .name("everglow-fatal-dialog".into())
+        .spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let text = HSTRING::from(text);
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    &text,
+                    &HSTRING::from("Everglow Desktop"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        });
+    if let Ok(handle) = spawned {
+        let _ = handle.join();
     }
     std::process::exit(1);
 }
@@ -982,15 +995,20 @@ fn main() {
                 move_wake.notify_one();
             }
             if matches!(event, tauri::WindowEvent::Resized(_)) {
-                if let Ok(maximized) = resized_window.is_maximized() {
-                    if maximized_seen.swap(maximized, Ordering::Relaxed) != maximized {
-                        // Audit L-3: a failed eval here left the
-                        // maximize/restore icon stale until some unrelated
-                        // sync; log through the throttled path (no nudge —
-                        // the next resize/move re-fires this handler).
-                        if let Err(error) = chrome::sync_window(&resized_window) {
-                            crate::diagnostics::log_eval_failure("maximize sync", &error);
+                // Audit D6: a failed is_maximized() must not be silently
+                // discarded like the sync failure below (audit C7a/L-3) —
+                // route both through the throttled logger (no nudge — the
+                // next resize/move re-fires this handler).
+                match resized_window.is_maximized() {
+                    Ok(maximized) => {
+                        if maximized_seen.swap(maximized, Ordering::Relaxed) != maximized {
+                            if let Err(error) = chrome::sync_window(&resized_window) {
+                                crate::diagnostics::log_eval_failure("maximize sync", &error);
+                            }
                         }
+                    }
+                    Err(error) => {
+                        crate::diagnostics::log_eval_failure("maximized-flag read", &error);
                     }
                 }
             }

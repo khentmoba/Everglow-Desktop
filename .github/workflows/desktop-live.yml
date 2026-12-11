@@ -31,13 +31,15 @@ jobs:
       - name: Run live Everglow startup check
         run: node scripts/verify-live.mjs
         env:
-          EVERGLOW_EVIDENCE_DIR: ${{ github.workspace }}/evidence
+          # Audit C5: evidence must live outside the checkout — `evidence/`
+          # is tracked in the repo, so uploading from the workspace would
+          # present committed screenshots as this run's artifact on early
+          # failure. Mirror desktop-checks.yml's runner.temp pattern.
+          EVERGLOW_EVIDENCE_DIR: ${{ runner.temp }}/everglow-evidence
       - name: Upload live evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: live-smoke-evidence
-          path: |
-            evidence/live-login.png
-            evidence/live-startup.json
+          path: ${{ runner.temp }}/everglow-evidence
           if-no-files-found: ignore

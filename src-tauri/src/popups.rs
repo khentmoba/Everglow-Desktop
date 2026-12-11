@@ -58,16 +58,28 @@ fn claim_external_slot_at(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
 /// hung worker fails safe (dropped handoffs) rather than stalling the app.
 static EXTERNAL_WORKER: OnceLock<SyncSender<String>> = OnceLock::new();
 
-fn external_worker() -> SyncSender<String> {
-    EXTERNAL_WORKER
-        .get_or_init(|| {
-            let (tx, rx) = sync_channel::<String>(1);
-            let _ = std::thread::Builder::new()
-                .name("everglow-external-handoff".into())
-                .spawn(move || external_worker_loop(rx));
-            tx
-        })
-        .clone()
+fn external_worker() -> Option<SyncSender<String>> {
+    // Audit S4: only cache the sender when the worker thread actually
+    // spawned. Caching a dead channel made every later handoff fail
+    // `try_send` forever, silently killing external links for the
+    // session; an uncached failure retries on the next call instead.
+    if let Some(sender) = EXTERNAL_WORKER.get() {
+        return Some(sender.clone());
+    }
+    let (tx, rx) = sync_channel::<String>(1);
+    match std::thread::Builder::new()
+        .name("everglow-external-handoff".into())
+        .spawn(move || external_worker_loop(rx))
+    {
+        Ok(_) => {
+            let _ = EXTERNAL_WORKER.set(tx.clone());
+            Some(tx)
+        }
+        Err(err) => {
+            log_error!("Open external link: handoff worker spawn failed: {err}");
+            None
+        }
+    }
 }
 
 fn external_worker_loop(rx: Receiver<String>) {
@@ -101,7 +113,7 @@ fn external_worker_loop(rx: Receiver<String>) {
 /// Queue one handoff without block: `try_send` drops the URL when the
 /// worker is busy instead of spawning a thread per blocked prompt.
 fn queue_external(uri: String) -> bool {
-    external_worker().try_send(uri).is_ok()
+    external_worker().is_some_and(|tx| tx.try_send(uri).is_ok())
 }
 
 pub fn install(
@@ -114,8 +126,27 @@ pub fn install(
         core.add_NewWindowRequested(
             &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
-                    let _ = args.SetHandled(true);
-                    blocker.popups.fetch_add(1, Ordering::Relaxed);
+                    // Audit C2: denial is the only barrier keeping popups
+                    // out of an unmanaged WebView2 window. A failed
+                    // SetHandled lets the popup open while the counter
+                    // claims it was stopped — log throttled instead of
+                    // discarding the COM result, and only count denials
+                    // that actually landed.
+                    if let Err(err) = args.SetHandled(true) {
+                        static DENIAL_FAILURES: OnceLock<std::sync::atomic::AtomicU64> =
+                            OnceLock::new();
+                        let count = DENIAL_FAILURES
+                            .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        if count == 1 || count.is_multiple_of(100) {
+                            log_error!(
+                                "Popup denial SetHandled failed (#{count}); popup may open unmanaged: {err}"
+                            );
+                        }
+                    } else {
+                        blocker.popups.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Ok(())
             })),

@@ -130,9 +130,17 @@ fn show_failure(app: &AppHandle) {
         );
     }
     sync(app);
+    // Audit C3/D3: a discarded show() failure means the error screen
+    // never appears — and hiding main afterwards would strand a
+    // windowless process, the exact outcome the missing-window guard
+    // above prevents. Escalate a failed recovery show() to the fatal
+    // dialog instead of logging and hiding main anyway.
     if let Some(window) = app.get_webview_window("startup") {
         if let Err(error) = window.show() {
             log_error!("Recovery window show failed: {error}");
+            crate::fatal_startup(
+                "Could not show the recovery screen. Update Microsoft Edge WebView2 Runtime, then retry.",
+            );
         }
     }
     if let Some(window) = app.get_webview_window("main") {
@@ -473,6 +481,10 @@ pub fn install(
         let source_core = core.clone();
         let mut token = 0;
         core.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            // Audit S2: `fail()` can reach `fatal_startup`'s modal
+            // MessageBoxW on this callback thread. The dialog shows on a
+            // dedicated thread (see `fatal_startup`) so no modal message
+            // pump re-enters dispatch while this COM frame is live.
             let Some(args) = args else { return Ok(()); };
             {
                 // The source decides readiness even for a tracked nav id: the
@@ -536,8 +548,8 @@ pub fn install(
                     }
                 }
             }
-            // Audit L-2: a failed main-window show after the startup window
-            // closes would leave a windowless process holding the
+            // Audit C3/L-2: a failed main-window show after the startup
+            // window closes would leave a windowless process holding the
             // single-instance lock — exactly the hang fatal_startup exists
             // to prevent. Log the show/hide/close failures; escalate a
             // failed main show() before touching the startup window.
