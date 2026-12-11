@@ -471,8 +471,8 @@ enum PaneSource {
 /// `[Adblock Plus` header at a line start, so each line-start header begins a
 /// new pane; a leading BOM is stripped (the list validator tolerates it, so
 /// panes re-join cleanly). Panes are returned best-effort: callers match by
-/// index and fall back to the whole text only when the split cannot cover a
-/// pane.
+/// index and treat an uncovered pane as a failed round (never the whole
+/// text, which would misalign the panes by index on the next round).
 fn split_cached_panes(cached: &str) -> Vec<&str> {
     let body = cached.strip_prefix('\u{feff}').unwrap_or(cached);
     if body.is_empty() {
@@ -536,7 +536,6 @@ fn fetch_all_lists(
     // round until the cache blew the validity cap and protection froze on
     // the bundled lists.
     let cached_panes: Vec<&str> = cached_style.map(split_cached_panes).unwrap_or_default();
-    let mut whole_cache_used = false;
     for (index, (&uri, outcome)) in urls.iter().zip(raw).enumerate() {
         let source = match outcome {
             Ok(FetchOutcome::Updated { text, meta }) => {
@@ -577,26 +576,17 @@ fn fetch_all_lists(
                     combined.push(pane);
                 }
             }
-            PaneSource::Failed => match cached_style {
-                None => {
-                    // No cache to fall back on: this pane would be missing
-                    // entirely. Returning the fresh panes would write a
-                    // partial list as "fresh" and suppress the missing one
-                    // for the whole TTL, so treat the round as a failure.
-                    any_gap = true;
-                }
-                Some(cached) => {
-                    // The split could not cover this pane (e.g. a single-list
-                    // cache): fall back to the whole cached text, at most
-                    // once across all panes.
-                    if !whole_cache_used {
-                        whole_cache_used = true;
-                        if !combined.iter().any(|existing| existing.as_str() == cached) {
-                            combined.push(cached.to_owned());
-                        }
-                    }
-                }
-            },
+            PaneSource::Failed => {
+                // No per-pane cached slice covers this list (no cache, or a
+                // split that cannot cover it — e.g. a single-list legacy
+                // cache). Writing the fresh panes as "fresh" would cache a
+                // partial list for the whole TTL and suppress the missing
+                // one; falling back to the whole cached text misaligns the
+                // panes by index on the next round. Treat the round as a
+                // failure instead: nothing is written, and the delayed
+                // retry repolls.
+                any_gap = true;
+            }
         }
     }
     if !any_fresh {
@@ -1618,6 +1608,72 @@ mod tests {
     }
 
     #[test]
+    fn single_pane_cache_round_fails_instead_of_poisoning_the_cache() {
+        // A legacy single-list cache cannot cover pane 2 by index. The
+        // whole-cache fallback used to push the entire cached text as pane
+        // 2's slice and write it back with a fresh TTL: the poisoned cache
+        // then misaligned every later round (pane 2 reused pane 1's stale
+        // text) and silently suppressed the missing list until a fetch
+        // succeeded once. The round must fail instead, so nothing is
+        // written and the retry repolls.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_body = "[Adblock Plus 2.0]\n||fresh.example.test^\n".to_owned();
+        let legacy_cache = "[Adblock Plus 2.0]\n||legacy.example.test^\n".to_owned();
+        let body_clone = fresh_body.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body_clone.len(),
+                    body_clone
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let good_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        // Round 1 against the legacy cache: pane 1 fresh, pane 2 dead and
+        // uncovered -> the round fails (Err), so refresh() writes nothing.
+        let round1 = fetch_all_lists(
+            &agent,
+            &[good_url.as_str(), dead_url.as_str()],
+            None,
+            Some(&legacy_cache),
+        );
+        assert!(
+            round1.is_err(),
+            "uncovered pane must fail the round, not fall back to the whole cache: {round1:?}"
+        );
+        // Round 2 re-runs the identical input: it proves the failure is
+        // deterministic (no partial state creeps in on retry), not a
+        // cache-file assertion — `fetch_all_lists` touches no file. The
+        // no-write guarantee itself is refresh()'s unchanged `?`.
+        let round2 = fetch_all_lists(
+            &agent,
+            &[good_url.as_str(), dead_url.as_str()],
+            None,
+            Some(&legacy_cache),
+        );
+        assert!(
+            round2.is_err(),
+            "round 2 must fail the same way: {round2:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn partial_failure_rounds_do_not_duplicate_cached_rules() {
         // Two consecutive refresh rounds where pane 2 is always dead and
         // pane 1 keeps returning fresh text: round 1's output fed back as
@@ -1631,8 +1687,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+        // Two-pane cache (one pane per list, as written by a successful
+        // round): pane 2's slice covers the dead list by index.
         let cached_pane = format!(
-            "[Adblock Plus 2.0]\n{}",
+            "[Adblock Plus 2.0]\n{}\n[Adblock Plus 2.0]\n{}",
+            // Pane 1's stale slice (replaced by fresh text this round).
+            (0..1005)
+                .map(|i| format!("||stale{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
             (0..1005)
                 .map(|i| format!("||cached{i}.example.test^"))
                 .collect::<Vec<_>>()

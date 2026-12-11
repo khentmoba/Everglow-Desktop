@@ -121,7 +121,10 @@ try {
   child = await launch();
   const startupTarget = await waitForTarget(t => t.url.startsWith('http://tauri.localhost/') && t.url.includes(`verifyPid=${child.pid}`));
   await connectTarget(startupTarget);
-  for (let n = 0; n < 50 && !await evaluate('!!document.getElementById("heading")'); n++) await delay(100);
+  // Poll with the same thrown-error tolerance as `until`: an execution-
+  // context-destroyed during page load must count as "not yet", not fail
+  // the whole run.
+  assert(await until(() => evaluate('!!document.getElementById("heading")'), 5000), 'Startup heading never appeared');
   assert.equal(await evaluate('document.getElementById("heading").textContent'), 'Opening Everglow…');
     writeFileSync(evidence('startup-loading.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
   results.push('Bundled startup screen renders while protection initializes');

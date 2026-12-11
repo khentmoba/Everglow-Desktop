@@ -597,7 +597,7 @@
     let atEdge = false;
     let hideTimer;
     let previousFocus;
-    const send = action => window.chrome.webview.postMessage(`everglow-window:${action}`);
+    const send = action => window.chrome?.webview?.postMessage(`everglow-window:${action}`);
     const open = () => {
       clearTimeout(hideTimer);
       if (!host.hasAttribute('fullscreen')) {
