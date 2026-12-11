@@ -214,6 +214,25 @@ pub fn install(
     path: std::path::PathBuf,
     window: WebviewWindow,
 ) -> windows::core::Result<()> {
+    // Audit F5: log the vendored extension version at install so
+    // cosmetic/scriptlet staleness against the daily-refreshed native lists
+    // is diagnosable from desktop.log. `Version` is not exposed on
+    // `ICoreWebView2BrowserExtension` by webview2-com, so read it from the
+    // bundled manifest — the version a release ships is the one on disk.
+    // Audit N2: informational channel only — never `last_error`, so this
+    // never becomes the startup-failure detail.
+    {
+        let manifest_path = path.join("manifest.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(version) = manifest.get("version").and_then(|v| v.as_str()) {
+                    crate::diagnostics::record_info(&format!(
+                        "Bundled uBOL extension version: {version}"
+                    ));
+                }
+            }
+        }
+    }
     unsafe {
         let core = view.controller().CoreWebView2()?;
         let profile = core

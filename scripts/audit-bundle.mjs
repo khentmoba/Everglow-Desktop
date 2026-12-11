@@ -2,14 +2,31 @@
 // Informational in CI; run locally before vendoring a new uBOL build.
 // `--check` gates on a size/file-count budget so bundle growth fails CI
 // instead of shipping unnoticed (audit L-2).
+//
+// Vendoring cadence (audit F5): the bundled uBOL extension is frozen at
+// vendoring time — its cosmetic/scriptlet layer only updates when this tree
+// is re-vendored, while the native list layer refreshes daily. Re-vendor at
+// least with every minor release; `extension.rs` logs the bundled version at
+// startup so staleness is diagnosable. Pruning below keeps only the six
+// enabled rulesets (Complete mode is the default and there is no UI to
+// enable regional lists), `_locales/en|en_GB`, and the filter-lists flag
+// assets; never-bundle `_metadata/` (runtime-generated, gitignored).
+// Audit D2/D7: this script counts disk files, not shipped resources —
+// tauri.conf.json's `resources` allowlist decides what reaches the
+// installer, so a `--check` pass cannot prove the shipped tree is complete
+// (the allowlist must keep the 8 root HTML pages). The retained
+// `rulesets/regex/` + `rulesets/scripting/scriptlet/` trees are inert for
+// disabled ids (scripting-manager fetches only enabled ids) and are kept
+// intentionally rather than enumerated per-file.
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
-// Budget measured on the pruned bundle (defaults + regional lists only):
-// 867 files / ~30.4 MB. Found via the informational report; bump only
-// alongside a deliberate vendoring change.
-const MAX_FILES = 880;
-const MAX_BYTES = 32 * 1024 * 1024;
+// Budget measured on the pruned bundle (defaults only — audit F4):
+// 334 files / 15.99 MB after pruning disabled regional rulesets, non-en
+// locales, and flag images (was 867 files / 30.41 MB). Bump only alongside
+// a deliberate vendoring change.
+const MAX_FILES = 348;
+const MAX_BYTES = 17 * 1024 * 1024;
 
 const root = 'vendor/ubol';
 if (!existsSync(root)) {

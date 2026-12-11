@@ -40,6 +40,9 @@ async function evaluate(expression) {
 try {
   let target;
   for(let n=0;n<100;n++) {
+    // Audit F17: mirror test-desktop.mjs — fail fast on a late spawn error
+    // instead of burning the full poll budget on a misleading timeout.
+    if (spawnError) throw Error(`Cannot launch verification app: ${spawnError.message}`);
     try { target=(await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()).find(t=>t.type==='page'&&t.url.startsWith('https://everglow-1c6db.web.app/')); if(target)break; }catch{}
     await delay(200);
   }

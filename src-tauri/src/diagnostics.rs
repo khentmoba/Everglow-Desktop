@@ -27,6 +27,11 @@ struct Log {
     /// rename is retried every [`ROTATION_RETRY_RECORDS`] records while over
     /// the cap instead of giving up for the session (which grew unbounded).
     rotation_failed_records: u32,
+    /// Audit F18: lines whose write failed (disk full, AV lock, …). The
+    /// counter is surfaced in `last_error` details and the handle is
+    /// dropped after a failure so the next record retries the open —
+    /// a dead handle must not swallow lines silently for the session.
+    write_failures: u64,
 }
 
 static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
@@ -45,7 +50,57 @@ pub fn init(path: PathBuf) {
         file: None,
         bytes_written,
         rotation_failed_records: 0,
+        write_failures: 0,
     }));
+}
+
+/// Audit F2: install a panic hook that records the panic payload and
+/// location to the diagnostic log. Release builds run without a console
+/// (`windows_subsystem = "windows"`), so a panic otherwise vanishes: in a
+/// COM callback it risks being an unwind across an `extern "system"` FFI
+/// boundary, and in a detached thread (stats saver, list refresh, top-edge
+/// watcher) it silently kills that thread with no trace in `desktop.log`.
+/// The hook uses `try_lock` on the log mutex: `record` itself takes the
+/// same mutex, so a panic while holding it would otherwise deadlock the
+/// hook. A lost record is still echoed to stderr (debug builds). Audit D6:
+/// a poisoned mutex (panic inside `record`) returns `Err(Poisoned)` from
+/// `try_lock` — recover via `into_inner()` like `record()` does, so the
+/// panic-during-logging case is exactly the one that still records.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown location>".to_owned());
+        let payload = panic_payload_string(info.payload());
+        let message = format!("panic at {location}: {payload}");
+        eprintln!("{message}");
+        if let Some(log) = LOG.get() {
+            // Never block (or deadlock) from inside a panic: try once,
+            // non-blocking. Poisoned is recoverable (into_inner); only a
+            // live holder (WouldBlock) drops the record.
+            match log.try_lock() {
+                Ok(mut guard) => record_into(&mut guard, &message),
+                Err(error) => {
+                    if let std::sync::TryLockError::Poisoned(poisoned) = error {
+                        record_into(&mut poisoned.into_inner(), &message);
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// Render a panic payload. Split over `&dyn Any` (audit D4) so the hook's
+/// branches are unit-testable without constructing a `PanicHookInfo`.
+fn panic_payload_string(payload: &dyn std::any::Any) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "<non-string panic payload>".to_owned()
+    }
 }
 
 pub fn record(message: &str) {
@@ -57,9 +112,30 @@ pub fn record(message: &str) {
     record_into(&mut log, message);
 }
 
+/// Informational log line (audit N2): appended to `desktop.log` but never
+/// stored as `last_error`, so a startup diagnostic line (e.g. the bundled
+/// uBOL version) cannot masquerade as the failure detail shown on the
+/// recovery screen. Use only for non-error notices.
+pub fn record_info(message: &str) {
+    eprintln!("{message}");
+    let Some(log) = LOG.get() else { return };
+    let mut log = log.lock().unwrap_or_else(|error| error.into_inner());
+    record_into_info(&mut log, message);
+}
+
 /// Write one message into `log`, rotating to `.log.1` once the file exceeds
 /// [`MAX_LOG_BYTES`]. Split out so tests can drive it against a temp path.
 fn record_into(log: &mut Log, message: &str) {
+    record_into_inner(log, message, true);
+}
+
+/// Informational variant (audit N2): same write path, but `last` (the
+/// `last_error` detail) is left untouched.
+fn record_into_info(log: &mut Log, message: &str) {
+    record_into_inner(log, message, false);
+}
+
+fn record_into_inner(log: &mut Log, message: &str, is_error: bool) {
     // Local-time conversion needs a tz database; UTC ISO-8601 stays readable and dependency-free.
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -78,7 +154,9 @@ fn record_into(log: &mut Log, message: &str) {
     } else {
         std::borrow::Cow::Borrowed(message)
     };
-    log.last = Some(single_line.chars().take(MAX_DETAIL_CHARS).collect());
+    if is_error {
+        log.last = Some(single_line.chars().take(MAX_DETAIL_CHARS).collect());
+    }
 
     // Rotation is decided by the in-memory byte counter (M-3), and a failed
     // rename is retried every ROTATION_RETRY_RECORDS records while over the
@@ -122,11 +200,33 @@ fn record_into(log: &mut Log, message: &str) {
             .open(&log.path)
             .ok();
     }
+    // Audit F18: a failed write used to be invisible — `bytes_written`
+    // never advanced, so rotation never triggered, and `last` still showed
+    // the line, masking the loss in the recovery UI. Count the failure,
+    // drop the handle so the next record retries a fresh open, and fold
+    // the count into `last_error` below.
     if let Some(file) = log.file.as_mut() {
         if writeln!(file, "{stamp} {single_line}").is_ok() {
             log.bytes_written = log
                 .bytes_written
                 .saturating_add((stamp.len() + 1 + single_line.len() + 1) as u64);
+            // Audit N2: a successful write clears the failure streak, so the
+            // "[N log write(s) failed]" suffix never pins to later details.
+            log.write_failures = 0;
+        } else {
+            log.write_failures = log.write_failures.saturating_add(1);
+            log.file = None;
+        }
+    } else {
+        log.write_failures = log.write_failures.saturating_add(1);
+    }
+    if is_error && log.write_failures > 0 {
+        if let Some(last) = log.last.as_mut() {
+            *last = format!(
+                "{} [{} log write(s) failed]",
+                last.chars().take(MAX_DETAIL_CHARS).collect::<String>(),
+                log.write_failures
+            );
         }
     }
 }
@@ -180,6 +280,17 @@ mod tests {
     use super::{format_timestamp, record_into, Log, MAX_LOG_BYTES, ROTATION_RETRY_RECORDS};
     use std::path::PathBuf;
 
+    fn test_log(path: PathBuf, bytes_written: u64) -> Log {
+        Log {
+            path,
+            last: None,
+            file: None,
+            bytes_written,
+            rotation_failed_records: 0,
+            write_failures: 0,
+        }
+    }
+
     #[test]
     fn timestamps_are_utc_iso8601_including_leap_day() {
         assert_eq!(format_timestamp(0), "1970-01-01T00:00:00Z");
@@ -200,13 +311,7 @@ mod tests {
         // Pre-fill just past the cap, then record one line: the oversized file
         // must land at .log.1 and the new line starts a fresh desktop.log.
         std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
-        let mut log = Log {
-            path: path.clone(),
-            last: None,
-            file: None,
-            bytes_written: MAX_LOG_BYTES + 1,
-            rotation_failed_records: 0,
-        };
+        let mut log = test_log(path.clone(), MAX_LOG_BYTES + 1);
         record_into(&mut log, "after rotation");
         assert!(rotated.exists(), "oversized log rotated to .log.1");
         assert_eq!(
@@ -228,13 +333,7 @@ mod tests {
         let path: PathBuf =
             std::env::temp_dir().join(format!("everglow-log-poison-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mutex = Mutex::new(Log {
-            path: path.clone(),
-            last: None,
-            file: None,
-            bytes_written: 0,
-            rotation_failed_records: 0,
-        });
+        let mutex = Mutex::new(test_log(path.clone(), 0));
         // Poison the mutex: panic while holding it.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = mutex.lock().unwrap();
@@ -270,13 +369,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&rotated);
         std::fs::write(&path, vec![b'x'; (MAX_LOG_BYTES + 1) as usize]).unwrap();
         std::fs::create_dir_all(&rotated).unwrap();
-        let mut log = Log {
-            path: path.clone(),
-            last: None,
-            file: None,
-            bytes_written: MAX_LOG_BYTES + 1,
-            rotation_failed_records: 0,
-        };
+        let mut log = test_log(path.clone(), MAX_LOG_BYTES + 1);
         record_into(&mut log, "while locked");
         assert!(
             log.rotation_failed_records >= 1,
@@ -291,5 +384,77 @@ mod tests {
         assert_eq!(log.rotation_failed_records, 0);
         drop(log);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_failures_are_counted_and_surfaced() {
+        // Audit F18: a log path that cannot be opened (parent blocked by a
+        // regular file) must count failures and surface the count in
+        // `last`, instead of silently swallowing lines.
+        let dir = std::env::temp_dir().join(format!("everglow-log-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker_file = dir.join("blocking-file");
+        std::fs::write(&blocker_file, b"x").unwrap();
+        let path = blocker_file.join("desktop.log");
+        let mut log = test_log(path, 0);
+        record_into(&mut log, "first lost line");
+        assert_eq!(log.write_failures, 1);
+        assert!(
+            log.last
+                .as_deref()
+                .is_some_and(|last| last.contains("1 log write(s) failed")),
+            "failure count must surface in last: {:?}",
+            log.last
+        );
+        record_into(&mut log, "second lost line");
+        assert_eq!(log.write_failures, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn info_lines_never_become_last_error_and_failures_reset() {
+        // Audit N2: informational lines (bundled-version notice) must not
+        // pollute `last_error`, and a successful write clears the failure
+        // streak so the suffix never pins to later details.
+        use super::record_into_info;
+        let dir = std::env::temp_dir().join(format!("everglow-log-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop.log");
+        let _ = std::fs::remove_file(&path);
+        let mut log = test_log(path.clone(), 0);
+        record_into(&mut log, "real error detail");
+        assert_eq!(log.last.as_deref(), Some("real error detail"));
+        record_into_info(&mut log, "Bundled uBOL extension version: 1.2.3");
+        assert_eq!(
+            log.last.as_deref(),
+            Some("real error detail"),
+            "info line must not replace last_error"
+        );
+        // Failure streak resets on success.
+        log.write_failures = 3;
+        record_into(&mut log, "recovered line");
+        assert_eq!(log.write_failures, 0);
+        assert_eq!(log.last.as_deref(), Some("recovered line"));
+        drop(log);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("Bundled uBOL extension version: 1.2.3"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn panic_payloads_are_rendered_for_the_hook() {
+        // Audit F2/D4: drive the hook's own renderer over `&dyn Any` —
+        // &str and String payloads round-trip; anything else must not
+        // panic the hook itself.
+        use super::panic_payload_string;
+        assert_eq!(
+            panic_payload_string(&"hook payload test"),
+            "hook payload test"
+        );
+        assert_eq!(
+            panic_payload_string(&"formatted 42".to_owned()),
+            "formatted 42"
+        );
+        assert_eq!(panic_payload_string(&42u32), "<non-string panic payload>");
     }
 }
