@@ -115,11 +115,14 @@ fn percent_decode(segment: &str) -> Option<String> {
 }
 
 /// First free path for `filename` in `dir`, suffixing ` (1)`, ` (2)`, … on collisions.
+/// `create` reserves the chosen path by creating it empty, so concurrent
+/// same-name downloads cannot both pick it (the exists-check alone is a
+/// TOCTOU race between the check and WebView2 creating the file). An
+/// interrupted verify-mode download leaves the 0-byte placeholder behind
+/// (test-dir litter only; production uses the save dialog). Non-collision
+/// errors (e.g. unwritable dir) fall back to the first candidate so the
+/// download still proceeds.
 fn unique_path(dir: &Path, filename: &str) -> PathBuf {
-    let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
-    }
     let stem = Path::new(filename)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -128,15 +131,27 @@ fn unique_path(dir: &Path, filename: &str) -> PathBuf {
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    for n in 1.. {
-        let name = if extension.is_empty() {
+    for n in 0.. {
+        let name = if n == 0 {
+            filename.to_owned()
+        } else if extension.is_empty() {
             format!("{stem} ({n})")
         } else {
             format!("{stem} ({n}).{extension}")
         };
         let candidate = dir.join(name);
-        if !candidate.exists() {
-            return candidate;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return candidate,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Unwritable dir or other failure: fall back to the first
+                // nonexistent candidate so the download still proceeds.
+                return candidate;
+            }
         }
     }
     unreachable!("counter overflows only after 2^64 collisions")

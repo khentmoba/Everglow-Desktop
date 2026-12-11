@@ -722,8 +722,10 @@
             openUpdateDialog(currentUpdate);
             send('menu:check_updates');
           } else {
+            // Open only: the dialog's primary button sends the action, so
+            // clicking the menu item to look never installs/restarts (or
+            // starts a download) before the user confirms.
             openUpdateDialog();
-            send(`update:${updateAction}`);
           }
           return;
         }
@@ -795,10 +797,12 @@
 
       if (updateDialog.open) {
         renderUpdatePrompt(update);
-      } else if (!host.hasAttribute('fullscreen') && !menuOpen) {
-        // Dismissal is per version, not per phase: "Keep watching in background" during a
-        // download must not re-pop the dialog when that download becomes ready.
-        if (['available', 'ready'].includes(update.phase) && update.version && dismissedUpdateKey !== update.version) {
+      } else if (update.phase === 'ready' && !host.hasAttribute('fullscreen') && !menuOpen) {
+        // Only a completed, user-initiated download announces itself by
+        // opening the dialog; a background `available` check just sets the
+        // dot/label so a modal never steals focus over playback on first
+        // sight of a new release. Dismissal is per version, not per phase.
+        if (update.version && dismissedUpdateKey !== update.version) {
           openUpdateDialog();
         }
       }

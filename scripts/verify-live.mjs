@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 const debugPort = Number(process.env.EVERGLOW_VERIFY_DEBUG_PORT || 18766);
@@ -53,19 +54,26 @@ try {
   }
   assert(await evaluate(rootRendered),'React app must render');
   await delay(500);
-  mkdirSync('evidence',{recursive:true});
-  const shot=await cdp('Page.captureScreenshot',{format:'png'});
-  writeFileSync('evidence/live-login.png',Buffer.from(shot.data,'base64'));
-  const proof=await evaluate("({url:location.href,rootRendered:!!document.getElementById('root') && !document.querySelector('.eg-boot'),text:document.body.innerText.slice(0,2500)})");
+  // Evidence goes to a temp dir (like test-desktop.mjs), never the repo:
+  // tracked evidence/ screenshots must not churn on every local run.
+  const evidenceDir = process.env.EVERGLOW_EVIDENCE_DIR || resolve(tmpdir(), 'everglow-live-evidence');
+  mkdirSync(evidenceDir, { recursive: true });
+  const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(resolve(evidenceDir, 'live-login.png'), Buffer.from(shot.data, 'base64'));
+  const proof = await evaluate("({url:location.href,rootRendered:!!document.getElementById('root') && !document.querySelector('.eg-boot'),text:document.body.innerText.slice(0,2500)})");
   assert(proof.url.startsWith('https://everglow-1c6db.web.app/'));
   assert(proof.text.trim().length > 0, 'live startup must render visible text');
-  writeFileSync('evidence/live-startup.json',JSON.stringify({...proof,errors,checkedAt:new Date().toISOString()},null,2));
+  writeFileSync(resolve(evidenceDir, 'live-startup.json'), JSON.stringify({ ...proof, errors, checkedAt: new Date().toISOString() }, null, 2));
   console.log(JSON.stringify(proof));
-}finally{
+} finally {
   ws?.close();
-  if (spawnError) throw spawnError;
-  child.kill();
-  // Escalate if the app ignores termination so a hung child never holds CI.
-  const killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 5000);
-  killTimer.unref?.();
+  // Kill first so a spawn error never skips cleanup, then await a short
+  // grace period so the SIGKILL escalation cannot be skipped by an empty
+  // event loop. A spawn error is reported on stderr afterwards but never
+  // rethrown here: throwing inside `finally` would replace (mask) any
+  // in-flight assertion failure from the try block.
+  try { child.kill(); } catch {}
+  await delay(500);
+  try { if (child.exitCode === null) child.kill('SIGKILL'); } catch {}
+  if (spawnError) console.error(`verify-live: spawn failed: ${spawnError.message}`);
 }

@@ -149,20 +149,38 @@ fn install_blocking(
         let environment = view.environment();
         // Include child frames, service workers and shared workers, not only the top page.
         // Only http/https requests need inspection; skip data:, blob:, and extension URIs in WebView2.
-        let core_22 = core.cast::<ICoreWebView2_22>()?;
-        for pattern in [w!("http://*"), w!("https://*")] {
-            core_22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                pattern,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            )?;
+        // Older runtimes predate `_22` (source-kind filters): degrade to the
+        // base filter (document/subresources only) instead of failing startup.
+        match core.cast::<ICoreWebView2_22>() {
+            Ok(core_22) => {
+                for pattern in [w!("http://*"), w!("https://*")] {
+                    core_22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                        pattern,
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                    )?;
+                }
+            }
+            Err(err) => {
+                log_error!(
+                    "ICoreWebView2_22 unavailable ({err}); falling back to base request filter"
+                );
+                for pattern in [w!("http://*"), w!("https://*")] {
+                    core.AddWebResourceRequestedFilter(
+                        pattern,
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )?;
+                }
+            }
         }
         let mut token = 0;
-        // Last navigated main-frame document (owned string + parsed host), so
-        // subresources without a Referer (no-referrer policies, stripped
-        // cross-origin referers) are classified against the page that loaded
-        // them instead of the Everglow origin, which wrongly marked embedded
-        // players' requests first-party.
+        // Last navigated main-frame document (host + its registrable domain
+        // precomputed once here), so subresources without a Referer
+        // (no-referrer policies, stripped cross-origin referers) are
+        // classified against the page that loaded them instead of the
+        // Everglow origin, which wrongly marked embedded players' requests
+        // first-party. The full URI is never stored: only the classification
+        // inputs are needed on the per-request path.
         let document_source: Arc<std::sync::Mutex<Option<(String, String)>>> =
             Arc::new(std::sync::Mutex::new(None));
         let document_source_nav = Arc::clone(&document_source);
@@ -177,9 +195,11 @@ fn install_blocking(
                 if let Ok(url) = url::Url::parse(&uri) {
                     if matches!(url.scheme(), "http" | "https") {
                         let host = url.host_str().unwrap_or_default().to_owned();
-                        if let Ok(mut slot) = document_source_nav.lock() {
-                            *slot = Some((uri, host));
-                        }
+                        let domain = blocker::registered_domain(&host);
+                        let mut slot = document_source_nav
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        *slot = Some((host, domain));
                     }
                 }
                 Ok(())
@@ -244,19 +264,27 @@ fn install_blocking(
                 {
                     Some(source_url) => {
                         let source_host = source_url.host_str().unwrap_or_default().to_owned();
-                        let third_party = blocker::registered_domain(&source_host)
-                            != blocker::registered_domain(url.host_str().unwrap_or_default());
-                        (source_host, third_party)
+                        let third_party = blocker::registered_domain_slice(&source_host).eq(
+                            blocker::registered_domain_slice(url.host_str().unwrap_or_default()),
+                        );
+                        (source_host, !third_party)
                     }
-                    None => match document_source.lock().ok().and_then(|slot| slot.clone()) {
-                        Some((page_uri, page_host)) => {
-                            let _ = page_uri;
-                            let third_party = blocker::registered_domain(&page_host)
-                                != blocker::registered_domain(url.host_str().unwrap_or_default());
-                            (page_host, third_party)
+                    None => {
+                        let document = document_source
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clone();
+                        match document {
+                            Some((page_host, page_domain)) => {
+                                let third_party = page_domain.as_str()
+                                    != blocker::registered_domain_slice(
+                                        url.host_str().unwrap_or_default(),
+                                    );
+                                (page_host, third_party)
+                            }
+                            None => (String::new(), true),
                         }
-                        None => (String::new(), true),
-                    },
+                    }
                 };
                 let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                 if let Err(err) = args.ResourceContext(&mut context) {
@@ -491,7 +519,10 @@ fn main() {
             .menu(menu).decorations(false).visible(false).browser_extensions_enabled(true)
             .initialization_script(website_bridge::script())
             .initialization_script(chrome::script(verify))
-            .on_page_load(|window, _| { let _ = chrome::sync_window(&window); })
+            // No `on_page_load` sync for the main window: the initialization
+            // script always mounts and requests state (`everglow-window:state`),
+            // so a page-load eval usually fires before any listener exists and
+            // the mount request repeats it anyway.
             .data_directory(profile)
             .on_navigation(move |url| allow_navigation(url, verify));
         if let Some(args) =

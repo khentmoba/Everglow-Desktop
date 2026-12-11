@@ -7,19 +7,22 @@ static EXTENSION_ID: OnceLock<String> = OnceLock::new();
 
 /// Whether `url` belongs to our bundled uBOL extension. The ID is recorded
 /// once when the extension finishes loading (before `Enable` and before the
-/// ready-page navigation), so once set, navigation is restricted to exactly
-/// this extension instead of every installed `chrome-extension://` origin.
+/// ready-page navigation), so navigation is restricted to exactly this
+/// extension. Unknown ID means NOT ours: the only legitimate extension
+/// navigation (our ready page) strictly follows the ID being set, so any
+/// `chrome-extension://` origin seen before that is foreign.
 pub fn is_own_extension(url: &url::Url) -> bool {
     extension_matches(url, EXTENSION_ID.get().map(String::as_str))
 }
 
 /// Pure core of [`is_own_extension`] so the gate is unit-testable without
 /// seeding the process-wide ID. Both the scheme and the host must match once
-/// the ID is known (`https://<extension-id>/` must not pass).
+/// the ID is known (`https://<extension-id>/` must not pass); an unknown ID
+/// matches nothing.
 fn extension_matches(url: &url::Url, known_id: Option<&str>) -> bool {
     match known_id {
         Some(id) => url.scheme() == "chrome-extension" && url.host_str() == Some(id),
-        None => url.scheme() == "chrome-extension",
+        None => false,
     }
 }
 static TOGGLE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -362,9 +365,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_extension_id_falls_back_to_scheme_only() {
+    fn unknown_extension_id_matches_nothing() {
+        // The ready-page navigation only happens after the ID is set, so an
+        // unknown ID must not open the gate to any extension origin.
         let any = Url::parse("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/").unwrap();
-        assert!(extension_matches(&any, None));
+        assert!(!extension_matches(&any, None));
         let web = Url::parse("https://example.com/").unwrap();
         assert!(!extension_matches(&web, None));
     }

@@ -28,6 +28,8 @@ jobs:
         run: cargo build --manifest-path src-tauri/Cargo.toml
       - name: Run live Everglow startup check
         run: node scripts/verify-live.mjs
+        env:
+          EVERGLOW_EVIDENCE_DIR: ${{ github.workspace }}/evidence
       - name: Upload live evidence
         if: always()
         uses: actions/upload-artifact@v4

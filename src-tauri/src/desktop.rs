@@ -24,7 +24,7 @@ use windows::{
     },
 };
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
     pub always_show_titlebar: bool,
@@ -66,6 +66,11 @@ pub struct Layout {
 pub struct DesktopState {
     path: PathBuf,
     preferences: Mutex<Preferences>,
+    // Serializes settings file writes against each other (never held with
+    // `preferences`): writers take it, snapshot under `preferences`, unlock
+    // `preferences`, write, then re-lock and assign. Without it two writers
+    // could interleave unlocked writes and leave disk/memory diverged.
+    write_lock: Mutex<()>,
     edge_wake: (Mutex<()>, Condvar),
     pub cache_busy: std::sync::atomic::AtomicBool,
     pub fullscreen_transition: std::sync::atomic::AtomicBool,
@@ -75,14 +80,21 @@ pub struct DesktopState {
 
 impl DesktopState {
     pub fn load(path: PathBuf) -> Self {
-        let preferences: Preferences = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let preferences: Preferences = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(preferences) => preferences,
+                Err(err) => {
+                    log_error!("Desktop settings unreadable; using defaults: {err}");
+                    Preferences::default()
+                }
+            },
+            Err(_) => Preferences::default(),
+        };
         let always_show_titlebar = preferences.always_show_titlebar;
         Self {
             path,
             preferences: Mutex::new(preferences),
+            write_lock: Mutex::new(()),
             edge_wake: (Mutex::new(()), Condvar::new()),
             cache_busy: false.into(),
             fullscreen_transition: false.into(),
@@ -131,11 +143,18 @@ impl DesktopState {
     }
 
     pub fn toggle(&self, setting: Setting) -> Result<Preferences, Box<dyn std::error::Error>> {
-        let mut preferences = self
-            .preferences
+        // Serialize file writes: snapshot under `preferences`, drop it, write
+        // under `write_lock`, then atomically assign. Readers never queue
+        // behind fsync, writers never overwrite each other, and a failed
+        // write leaves memory untouched (fail-atomic). While a writer holds
+        // `write_lock`, another writer waits here — but only writers ever
+        // touch `write_lock`, while UI-path readers only take `preferences`,
+        // which is never held across the write.
+        let _write_guard = self
+            .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut next = preferences.clone();
+        let mut next = self.preferences();
         match setting {
             Setting::Titlebar => next.always_show_titlebar = !next.always_show_titlebar,
             Setting::Layout => next.remember_layout = !next.remember_layout,
@@ -145,14 +164,19 @@ impl DesktopState {
             }
         }
         self.write(&next)?;
+        {
+            let mut current = self
+                .preferences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *current = next.clone();
+        }
         if matches!(setting, Setting::Titlebar) {
             self.always_show_titlebar.store(
                 next.always_show_titlebar,
                 std::sync::atomic::Ordering::Release,
             );
         }
-        *preferences = next.clone();
-        drop(preferences);
         if matches!(setting, Setting::Titlebar) {
             self.notify_edge_watcher();
         }
@@ -247,16 +271,35 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
             return;
         }
     };
-    let mut preferences = state
-        .preferences
+    // Serialize file writes (see DesktopState::write_lock): snapshot under
+    // `preferences`, write unlocked, then assign under the same write lock
+    // so disk and memory never diverge. Readers still never queue behind fsync.
+    let _write_guard = state
+        .write_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !preferences.remember_layout || preferences.layout.as_ref() == Some(&next_layout) {
+    let next_preferences = {
+        let preferences = state
+            .preferences
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !preferences.remember_layout || preferences.layout.as_ref() == Some(&next_layout) {
+            return;
+        }
+        let mut next = preferences.clone();
+        next.layout = Some(next_layout);
+        next
+    };
+    if let Err(error) = state.write(&next_preferences) {
+        log_error!("Save window layout: {error}");
         return;
     }
-    preferences.layout = Some(next_layout);
-    if let Err(error) = state.write(&preferences) {
-        log_error!("Save window layout: {error}");
+    {
+        let mut preferences = state
+            .preferences
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *preferences = next_preferences;
     }
 }
 
@@ -500,6 +543,33 @@ mod tests {
         assert!(!reloaded.remember_layout);
         assert!(reloaded.always_on_top);
         assert!(!reloaded.hardware_acceleration);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn toggle_failure_leaves_preferences_unchanged() {
+        // Point the settings path into a nonexistent directory: the write
+        // fails, and the in-memory preferences must stay put (fail-atomic).
+        let dir = std::env::temp_dir().join(format!(
+            "everglow-prefs-fail-test-{}-missing",
+            std::process::id()
+        ));
+        let path = dir.join("desktop-settings.json");
+        let state = DesktopState::load(path);
+        let before = state.preferences();
+        assert!(state.toggle(Setting::Titlebar).is_err());
+        assert_eq!(state.preferences(), before);
+    }
+
+    #[test]
+    fn corrupt_settings_fall_back_to_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("everglow-prefs-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop-settings.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let state = DesktopState::load(path);
+        assert_eq!(state.preferences(), Preferences::default());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
