@@ -577,21 +577,10 @@ FunctionEnd
 
 
 Section EarlyChecks
-  ; Abort silent installer if downgrades is disabled
-  !if "${ALLOWDOWNGRADES}" == "false"
-  ${If} ${Silent}
-    ; If downgrading
-    ${If} $R0 = -1
-      System::Call 'kernel32::AttachConsole(i -1)i.r0'
-      ${If} $0 <> 0
-        System::Call 'kernel32::GetStdHandle(i -11)i.r0'
-        System::call 'kernel32::SetConsoleTextAttribute(i r0, i 0x0004)' ; set red color
-        FileWrite $0 "$(silentDowngrades)"
-      ${EndIf}
-      Abort
-    ${EndIf}
-  ${EndIf}
-  !endif
+  ; Downgrade protection lives in .onInit above (SemverCompare + Quit), which
+  ; runs before any section — including silent/updater invocations. The
+  ; upstream guard that lived here read $R0 after .onInit had already consumed
+  ; it, so it never fired; kept as a no-op anchor for template compatibility.
 
 SectionEnd
 

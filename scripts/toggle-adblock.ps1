@@ -17,6 +17,7 @@ public class DesktopMenu {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
 }
 '@
 [DesktopMenu]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) | Out-Null
@@ -69,10 +70,15 @@ if ($menu -ne [IntPtr]::Zero) {
 $origin = New-Object DesktopMenu+Point
 [DesktopMenu]::ClientToScreen($window, [ref]$origin) | Out-Null
 Write-ToggleDebug "fallback click menu=$menu"
-$clickX = $origin.X + 88
+# Scale fixed layout offsets by the window's DPI so the fallback row lands on
+# the in-page adblock item at resolutions above 100%.
+$dpi = [DesktopMenu]::GetDpiForWindow($window)
+if ($dpi -eq 0) { $dpi = 96 }
+$scale = [double]$dpi / 96.0
+$clickX = $origin.X + [int](88 * $scale)
 # In-page dropdown adblock row: below Home/Reload/Fullscreen, Zoom In/Out/Actual
 # Size, and the separator (165 was the pre-zoom position).
-$clickY = $origin.Y + 261
+$clickY = $origin.Y + [int](261 * $scale)
 [DesktopMenu]::SetCursorPos($clickX, $clickY) | Out-Null
 [DesktopMenu]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
 [DesktopMenu]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)

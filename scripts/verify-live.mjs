@@ -27,7 +27,11 @@ try {
   }
   assert(target,'live Everglow must open');
   ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((r,j)=>{ws.addEventListener('open',r,{once:true});ws.addEventListener('error',j,{once:true});});
+  await new Promise((r,j)=>{
+    const timer=setTimeout(()=>j(Error('WebSocket connect timed out')),10000);
+    ws.addEventListener('open',()=>{clearTimeout(timer);r();},{once:true});
+    ws.addEventListener('error',e=>{clearTimeout(timer);j(e.error||Error('WebSocket error'));},{once:true});
+  });
   ws.addEventListener('message', e=>{
     const m=JSON.parse(e.data), w=waiting.get(m.id);
     if(m.method==='Runtime.exceptionThrown')errors.push(m.params.exceptionDetails.text);

@@ -69,9 +69,16 @@ pub fn install(
 /// Sent by the page script for each trusted link click. Any script on the trusted page can send this
 /// message, as it can send the window-control messages; the click check lives in the page script, and
 /// the native side enforces only the URL scheme and adblock rules. `source` is the trusted page.
+///
+/// adblock 0.12 has no popup request type ("popup" maps to Other), so
+/// `$popup`-scoped rules are checked with the types the crate does know:
+/// Document (the navigation itself) first, then the generic Other bucket the
+/// old "popup" check landed in. Either match suppresses the handoff.
 pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
     let Some(url) = web_url(uri) else { return };
-    if blocker.blocks(url.as_str(), source, "popup") {
+    if blocker.blocks(url.as_str(), source, "document")
+        || blocker.blocks(url.as_str(), source, "other")
+    {
         return;
     }
     if !claim_external_slot(Instant::now()) {

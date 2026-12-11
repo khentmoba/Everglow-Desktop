@@ -437,9 +437,10 @@
     const updateIconWrapper = root.querySelector('.update-icon-wrapper');
     let currentUpdate = null;
     let lastRenderedPhase = null;
-    const DISMISSED_KEY = 'everglow-dismissed-update';
-    const getDismissed = () => { try { return sessionStorage.getItem(DISMISSED_KEY); } catch { return null; } };
-    const setDismissed = key => { try { if (key) sessionStorage.setItem(DISMISSED_KEY, key); } catch {} };
+    const DISMISSED_KEY = 'everglow-dismissed-update-version';
+    // localStorage survives relaunches so a dismissed version stays dismissed until a newer one ships.
+    const getDismissed = () => { try { return localStorage.getItem(DISMISSED_KEY); } catch { return null; } };
+    const setDismissed = version => { try { if (version) localStorage.setItem(DISMISSED_KEY, version); } catch {} };
     let dismissedUpdateKey = getDismissed();
 
     const setUpdateIcon = (phase, svg) => {
@@ -544,8 +545,8 @@
       if (updateDialog.open) {
         updateDialog.close();
       }
-      if (userDismissed && currentUpdate) {
-        dismissedUpdateKey = `${currentUpdate.phase}:${currentUpdate.version || ''}`;
+      if (userDismissed && currentUpdate?.version) {
+        dismissedUpdateKey = currentUpdate.version;
         setDismissed(dismissedUpdateKey);
       }
     };
@@ -566,7 +567,10 @@
         currentUpdate = { ...currentUpdate, phase: 'checking' };
         renderUpdatePrompt(currentUpdate);
       } else if (phase === 'error' && (currentUpdate.action === 'download' || currentUpdate.action === 'install')) {
-        send(`update:${currentUpdate.action}`);
+        const action = currentUpdate.action;
+        send(`update:${action}`);
+        currentUpdate = { ...currentUpdate, phase: action === 'download' ? 'downloading' : 'installing', progress: action === 'download' ? 0 : undefined };
+        renderUpdatePrompt(currentUpdate);
       } else {
         closeUpdateDialog();
       }
@@ -792,8 +796,9 @@
       if (updateDialog.open) {
         renderUpdatePrompt(update);
       } else if (!host.hasAttribute('fullscreen') && !menuOpen) {
-        const key = `${update.phase}:${update.version || ''}`;
-        if (['available', 'ready'].includes(update.phase) && dismissedUpdateKey !== key) {
+        // Dismissal is per version, not per phase: "Keep watching in background" during a
+        // download must not re-pop the dialog when that download becomes ready.
+        if (['available', 'ready'].includes(update.phase) && update.version && dismissedUpdateKey !== update.version) {
           openUpdateDialog();
         }
       }
