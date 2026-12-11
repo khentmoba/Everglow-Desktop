@@ -26,9 +26,12 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      # Pinned: cargo-audit 0.21.x cannot parse CVSS 4.0 advisories in the
+      # RustSec DB and fails the whole job; 0.22.0 (cvss 2.2) handles them.
       - uses: taiki-e/install-action@7fe7b8c79a3c5569643cf27dfc32456883a4cd4d # v2.62.16
         with:
           tool: cargo-audit
+          version: '0.22.0'
       - run: cargo audit --file src-tauri/Cargo.lock
       - run: node scripts/audit-bundle.mjs
       - run: node --check ui/chrome.js
