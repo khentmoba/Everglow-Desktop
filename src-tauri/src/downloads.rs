@@ -382,6 +382,15 @@ pub fn install(
                     let _ = std::fs::create_dir_all(&dir);
                     unique_path(&dir, &filename)
                 } else {
+                    // Audit L-5 (accepted tradeoff, documented): the COM
+                    // save dialog runs synchronously on the WebView2 UI
+                    // thread and blocks request inspection/UI events for
+                    // its lifetime. It needs the STA/UI thread (the owner
+                    // HWND lives there), so it cannot trivially move. A
+                    // user who leaves the dialog open freezes the rest of
+                    // the app — standard modal behavior, and the same
+                    // contract every Win32 app makes.
+                    //
                     // No HWND, no dialog: an unowned modal can hide behind
                     // the main window and hang DownloadStarting invisibly.
                     // Fail visibly like a dialog-layer failure instead.

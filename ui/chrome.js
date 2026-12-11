@@ -928,13 +928,22 @@
         return;
       }
       if ((event.ctrlKey || event.metaKey) && (event.code === 'Equal' || event.code === 'NumpadAdd')) {
+        // Audit L-6/D3: same repeat guard as Ctrl+Shift+B/M below — holding
+        // a zoom key auto-repeats keydown, and each repeat is a COM
+        // round-trip (and must stay default-prevented or the webview's own
+        // zoom fires). Discrete steps match the native menu items.
         event.preventDefault();
+        if (event.repeat) return;
         send('menu:zoom_in');
       } else if ((event.ctrlKey || event.metaKey) && (event.code === 'Minus' || event.code === 'NumpadSubtract')) {
         event.preventDefault();
+        // Audit D3: repeats must still be default-prevented above or the
+        // webview's native zoom fires on auto-repeat keydowns.
+        if (event.repeat) return;
         send('menu:zoom_out');
       } else if ((event.ctrlKey || event.metaKey) && (event.code === 'Digit0' || event.code === 'Numpad0')) {
         event.preventDefault();
+        if (event.repeat) return;
         send('menu:zoom_reset');
       } else if ((event.ctrlKey || event.metaKey) && event.code === 'KeyF') {
         event.preventDefault();

@@ -169,6 +169,7 @@ struct ListMeta {
 
 type RefreshMeta = HashMap<String, ListMeta>;
 
+#[derive(Debug)]
 enum FetchOutcome {
     NotModified,
     Updated { text: String, meta: ListMeta },
@@ -416,26 +417,84 @@ fn save_meta(cache: &Path, meta: &RefreshMeta) {
     }
 }
 
+/// Maximum redirect hops followed for a single list fetch (audit M-1).
+const MAX_LIST_REDIRECTS: usize = 3;
+
+/// Whether `to` is an acceptable redirect target for a list fetch starting
+/// at `from`: same scheme (so https can never be downgraded to plaintext)
+/// and same registrable domain (so an upstream CDN move within
+/// easylist.to keeps working, but a bounce to a lookalike or third-party
+/// host does not). The agent itself stays at `max_redirects(0)`; redirects
+/// are followed manually under this policy. Pure so the rule is
+/// unit-testable without the network stack.
+fn allowed_list_redirect(from: &Url, to: &Url) -> bool {
+    to.scheme() == from.scheme()
+        && match (from.host_str(), to.host_str()) {
+            (Some(a), Some(b)) => {
+                !a.is_empty() && registered_domain_slice(a) == registered_domain_slice(b)
+            }
+            _ => false,
+        }
+}
+
 fn fetch_list(
     agent: &ureq::Agent,
     uri: &str,
     conditional: Option<&ListMeta>,
 ) -> Result<FetchOutcome, String> {
-    let mut request = agent.get(uri);
-    if let Some(meta) = conditional {
-        if let Some(etag) = meta.etag.as_deref() {
-            request = request.header("If-None-Match", etag);
+    let mut url = Url::parse(uri).map_err(|err| err.to_string())?;
+    let mut redirects_left = MAX_LIST_REDIRECTS;
+    let mut response = loop {
+        let mut request = agent.get(url.as_str());
+        // Conditional validators belong to the original resource; send them
+        // only on the first hop. A redirect target answers 200 with its own
+        // validators, which the caller stores from the final response.
+        if redirects_left == MAX_LIST_REDIRECTS {
+            if let Some(meta) = conditional {
+                if let Some(etag) = meta.etag.as_deref() {
+                    request = request.header("If-None-Match", etag);
+                }
+                if let Some(last_modified) = meta.last_modified.as_deref() {
+                    request = request.header("If-Modified-Since", last_modified);
+                }
+            }
         }
-        if let Some(last_modified) = meta.last_modified.as_deref() {
-            request = request.header("If-Modified-Since", last_modified);
+        let response = request.call().map_err(|err| err.to_string())?;
+        let status = response.status().as_u16();
+        // Audit M-1: follow a bounded chain of same-domain, same-scheme
+        // redirects instead of failing every refresh forever if the
+        // upstream ever moves behind a CDN redirect. 304 is terminal
+        // (it is the conditional success case below), not a redirect.
+        if !(300..400).contains(&status) || status == 304 {
+            break response;
         }
-    }
-    let mut response = request.call().map_err(|err| err.to_string())?;
+        if redirects_left == 0 {
+            return Err("adblock list fetch exceeded redirect limit".into());
+        }
+        let Some(location) = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+        else {
+            return Err(format!(
+                "adblock list fetch returned HTTP {}",
+                response.status()
+            ));
+        };
+        let next = url.join(&location).map_err(|err| err.to_string())?;
+        if !allowed_list_redirect(&url, &next) {
+            return Err(format!("adblock list redirect refused: {url} -> {next}"));
+        }
+        url = next;
+        redirects_left -= 1;
+    };
     if response.status() == 304 {
         return Ok(FetchOutcome::NotModified);
     }
-    // Redirects are disabled on the agent (max_redirects(0)) so a list URL can
-    // never be silently downgraded to plaintext or a lookalike host.
+    // The agent stays at max_redirects(0) and the loop above applies
+    // allowed_list_redirect, so a list URL can never be silently downgraded
+    // to plaintext or a lookalike host; anything non-2xx/non-304 is refused.
     if !(200..300).contains(&response.status().as_u16()) {
         return Err(format!(
             "adblock list fetch returned HTTP {}",
@@ -1305,6 +1364,105 @@ mod tests {
         let second = fetch_all_lists(&agent, &[url.as_str()], Some(&first.1), None).unwrap();
         assert!(second.is_none(), "matching ETag should return 304");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn list_fetch_follows_same_domain_redirect() {
+        // Audit M-1: an upstream move behind a redirect (301/307) must not
+        // fail every refresh forever. The agent stays at max_redirects(0);
+        // fetch_list follows the hop itself under allowed_list_redirect.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||ad{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let body_clone = valid_body.clone();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if i == 0 {
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved.txt\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let url = format!("http://{addr}/list.txt");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        match fetch_list(&agent, &url, None).expect("same-domain redirect must be followed") {
+            FetchOutcome::Updated { text, .. } => assert_eq!(text, valid_body),
+            FetchOutcome::NotModified => panic!("redirect round must not read as 304"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn list_fetch_refuses_cross_domain_redirect() {
+        // Audit M-1: the bounded redirect policy must not become a
+        // downgrade/lookalike vector — a hop to a different registrable
+        // domain is refused even though the body would be valid.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.2:1/evil.txt\r\nContent-Length: 0\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let url = format!("http://{addr}/list.txt");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let err =
+            fetch_list(&agent, &url, None).expect_err("cross-domain redirect must be refused");
+        assert!(err.contains("refused"), "unexpected error: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn list_redirect_policy_allows_same_domain_rejects_downgrade_and_lookalike() {
+        let from = Url::parse("https://easylist.to/easylist/easylist.txt").unwrap();
+        for ok in [
+            "https://easylist.to/easylist/easylist.txt", // same host, same path
+            "https://easylist.to/easylist2/easylist.txt", // same host, new path
+            "https://cdn.easylist.to/easylist.txt",      // subdomain, same domain
+        ] {
+            assert!(
+                allowed_list_redirect(&from, &Url::parse(ok).unwrap()),
+                "must allow {ok}"
+            );
+        }
+        for refused in [
+            "http://easylist.to/easylist/easylist.txt", // downgrade to plaintext
+            "https://easylist-to.evil.test/easylist.txt", // lookalike host
+            "https://fakelist.example/easylist.txt",    // third-party host
+        ] {
+            assert!(
+                !allowed_list_redirect(&from, &Url::parse(refused).unwrap()),
+                "must refuse {refused}"
+            );
+        }
     }
 
     #[test]

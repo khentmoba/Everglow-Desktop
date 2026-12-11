@@ -188,7 +188,10 @@ fn next_zoom(current: f64, zoom_in: bool) -> f64 {
 /// Controller zoom scales the whole webview, which also scales the title bar;
 /// that matches browser zoom expectations closely enough for a video site.
 pub fn adjust_zoom<R: tauri::Runtime>(window: &WebviewWindow<R>, step: Option<bool>) {
-    let _ = window.with_webview(move |view| unsafe {
+    // Audit L-1: this was the last unlogged with_webview site. A gone
+    // webview mid-gesture silently no-ops; route it through the throttled
+    // logger like every sibling site.
+    if let Err(error) = window.with_webview(move |view| unsafe {
         if let Err(error) = (|| -> windows::core::Result<()> {
             let controller = view.controller();
             let target = match step {
@@ -203,7 +206,9 @@ pub fn adjust_zoom<R: tauri::Runtime>(window: &WebviewWindow<R>, step: Option<bo
         })() {
             log_error!("Zoom: {error}");
         }
-    });
+    }) {
+        crate::diagnostics::log_eval_failure("zoom with_webview", &error);
+    }
 }
 
 pub fn set_title<R: tauri::Runtime>(window: &WebviewWindow<R>, title: &str) -> tauri::Result<()> {
@@ -250,8 +255,14 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
 /// Tauri-state lookup per poll) and mitigated. Leave the mechanism, revisit
 /// when the watcher is next touched.
 pub fn watch_top_edge(window: &WebviewWindow) {
-    let Ok(handle) = window.hwnd() else { return };
-    let raw = handle.0 as isize;
+    // Audit L-8: resolve the HWND fresh each poll instead of pinning the
+    // startup handle for the process lifetime. If the window is destroyed
+    // and the handle recycled, a pinned HWND would keep polling a foreign
+    // window; re-resolving from the WebviewWindow we already hold makes a
+    // recycled handle at worst read as the same (gone) window.
+    if window.hwnd().is_err() {
+        return;
+    }
     let window = window.clone();
     std::thread::spawn(move || {
         let mut was_at_edge = false;
@@ -262,7 +273,10 @@ pub fn watch_top_edge(window: &WebviewWindow) {
             let desktop = window.state::<Arc<crate::desktop::DesktopState>>();
             let suppressed = desktop.fullscreen.load(Ordering::Acquire)
                 || desktop.always_show_titlebar.load(Ordering::Acquire);
-            let Some(reading) = read_pointer(HWND(raw as *mut _), was_at_edge, suppressed) else {
+            let Ok(handle) = window.hwnd() else {
+                break;
+            };
+            let Some(reading) = read_pointer(handle, was_at_edge, suppressed) else {
                 break;
             };
             if reading.at_edge != was_at_edge {

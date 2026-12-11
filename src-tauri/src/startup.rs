@@ -131,10 +131,14 @@ fn show_failure(app: &AppHandle) {
     }
     sync(app);
     if let Some(window) = app.get_webview_window("startup") {
-        let _ = window.show();
+        if let Err(error) = window.show() {
+            log_error!("Recovery window show failed: {error}");
+        }
     }
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
+        if let Err(error) = window.hide() {
+            log_error!("Main window hide failed: {error}");
+        }
     }
 }
 
@@ -532,13 +536,27 @@ pub fn install(
                     }
                 }
             }
-            let _ = window.show();
+            // Audit L-2: a failed main-window show after the startup window
+            // closes would leave a windowless process holding the
+            // single-instance lock — exactly the hang fatal_startup exists
+            // to prevent. Log the show/hide/close failures; escalate a
+            // failed main show() before touching the startup window.
+            if let Err(error) = window.show() {
+                log_error!("Main window show failed: {error}");
+                crate::fatal_startup(
+                    "Could not show the main window. Update Microsoft Edge WebView2 Runtime, then retry.",
+                );
+            }
             if let Some(startup) = window.app_handle().get_webview_window("startup") {
                 if verify {
-                    let _ = startup.hide();
+                    if let Err(error) = startup.hide() {
+                        log_error!("Startup window hide failed: {error}");
+                    }
                 } else {
                     state.closing_startup.store(true, Ordering::Release);
-                    let _ = startup.close();
+                    if let Err(error) = startup.close() {
+                        log_error!("Startup window close failed: {error}");
+                    }
                 }
             }
             Ok(())

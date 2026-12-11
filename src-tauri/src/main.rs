@@ -29,14 +29,15 @@ fn should_log_request_failure(count: u64) -> bool {
 pub(crate) static INSPECTION_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-// Single-entry cache for the per-request Referer classification (audit
-// M-2). The Referer is the page URL — identical for the dozens-to-hundreds
-// of subresources on one page — but was re-parsed and re-resolved against
-// the public-suffix list on every request, on the UI thread. The handler
-// is UI-thread-only, so a `thread_local!` needs no synchronization.
+// 4-entry MRU cache for the per-request Referer classification (audit
+// M-2, widened in L-4). The Referer is the page URL — identical for the
+// dozens-to-hundreds of subresources on one page — but was re-parsed and
+// re-resolved against the public-suffix list on every request, on the UI
+// thread. The handler is UI-thread-only, so a `thread_local!` needs no
+// synchronization.
 thread_local! {
-    static REFERER_CACHE: std::cell::RefCell<Option<(String, String, String)>> =
-        const { std::cell::RefCell::new(None) };
+    static REFERER_CACHE: std::cell::RefCell<Vec<(String, String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run `f(source_host, source_domain)` for `referer`, parsing and doing the
@@ -45,11 +46,16 @@ thread_local! {
 /// a cache hit allocates nothing instead of cloning both strings per request.
 fn with_referer_classification<R>(referer: &str, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
     REFERER_CACHE.with(|cache| {
-        let mut slot = cache.borrow_mut();
-        if let Some((key, host, domain)) = slot.as_ref() {
-            if key == referer {
-                return Some(f(host, domain));
-            }
+        let mut entries = cache.borrow_mut();
+        // Audit L-4: a 4-entry MRU instead of a single entry, so pages with
+        // alternating referers (top frame vs. embedded player) stop
+        // thrashing the PSL lookup; hits still borrow, still allocate
+        // nothing, and are still UI-thread-only.
+        if let Some(pos) = entries.iter().position(|(key, _, _)| key == referer) {
+            let entry = entries.remove(pos);
+            let result = f(&entry.1, &entry.2);
+            entries.push(entry);
+            return Some(result);
         }
         // Cache miss: take the host via the allocation-free scan used for
         // request URIs (Referers are always absolute URLs); only the
@@ -65,20 +71,24 @@ fn with_referer_classification<R>(referer: &str, f: impl FnOnce(&str, &str) -> R
                 .to_owned(),
         };
         let domain = blocker::registered_domain_slice(&host).to_owned();
-        *slot = Some((referer.to_owned(), host.clone(), domain.clone()));
+        entries.push((referer.to_owned(), host.clone(), domain.clone()));
+        if entries.len() > 4 {
+            entries.remove(0);
+        }
         Some(f(&host, &domain))
     })
 }
 
-// Single-entry cache for the request-host side of the same per-request
-// classification (finding F2): `should_inspect` already parsed the URL, but
-// the PSL binary search for the request host still ran on every inspected
-// request, while a page typically hits a handful of distinct hosts. The
-// handler is UI-thread-only, so a `thread_local!` needs no synchronization;
-// a miss replaces the entry (no growth, no retained state across pages).
+// 4-entry MRU cache for the request-host side of the same per-request
+// classification (finding F2, widened in L-4): `should_inspect` already
+// parsed the URL, but the PSL binary search for the request host still ran
+// on every inspected request, while a page typically hits a handful of
+// distinct hosts. The handler is UI-thread-only, so a `thread_local!`
+// needs no synchronization; the MRU is capped at 4 entries, so there is
+// no growth and no retained state across pages beyond the last few hosts.
 thread_local! {
-    static REQUEST_HOST_CACHE: std::cell::RefCell<Option<(String, String)>> =
-        const { std::cell::RefCell::new(None) };
+    static REQUEST_HOST_CACHE: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run `f(request_domain)` for `url`'s host, resolving the registrable
@@ -87,14 +97,20 @@ thread_local! {
 pub(crate) fn with_request_domain<R>(url: &url::Url, f: impl FnOnce(&str) -> R) -> R {
     let host = url.host_str().unwrap_or_default();
     REQUEST_HOST_CACHE.with(|cache| {
-        let mut slot = cache.borrow_mut();
-        if let Some((key, domain)) = slot.as_ref() {
-            if key == host {
-                return f(domain);
-            }
+        let mut entries = cache.borrow_mut();
+        // Audit L-4: 4-entry MRU (see above) — iframe-heavy pages cycle a
+        // handful of hosts, and the single entry thrashed on every one.
+        if let Some(pos) = entries.iter().position(|(key, _)| key == host) {
+            let entry = entries.remove(pos);
+            let result = f(&entry.1);
+            entries.push(entry);
+            return result;
         }
         let domain = blocker::registered_domain_slice(host).to_owned();
-        *slot = Some((host.to_owned(), domain.clone()));
+        entries.push((host.to_owned(), domain.clone()));
+        if entries.len() > 4 {
+            entries.remove(0);
+        }
         f(&domain)
     })
 }
@@ -163,6 +179,12 @@ unsafe extern "system" fn fullscreen_subclass(
     }
     let state: &desktop::DesktopState = state;
     if msg == WM_WINDOWPOSCHANGING && state.fullscreen_transition.load(Ordering::Acquire) {
+        // Win32 guarantees a valid WINDOWPOS* for this message today; the
+        // null guard costs one branch and removes a UB footgun if the
+        // message set ever changes (audit L-10).
+        if lparam.0 == 0 {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
         let pos = &mut *(lparam.0 as *mut WINDOWPOS);
         let frame_only = (pos.flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE);
         if frame_only && (state.fullscreen.load(Ordering::Acquire) || !IsZoomed(hwnd).as_bool()) {
@@ -962,7 +984,13 @@ fn main() {
             if matches!(event, tauri::WindowEvent::Resized(_)) {
                 if let Ok(maximized) = resized_window.is_maximized() {
                     if maximized_seen.swap(maximized, Ordering::Relaxed) != maximized {
-                        let _ = chrome::sync_window(&resized_window);
+                        // Audit L-3: a failed eval here left the
+                        // maximize/restore icon stale until some unrelated
+                        // sync; log through the throttled path (no nudge —
+                        // the next resize/move re-fires this handler).
+                        if let Err(error) = chrome::sync_window(&resized_window) {
+                            crate::diagnostics::log_eval_failure("maximize sync", &error);
+                        }
                     }
                 }
             }
