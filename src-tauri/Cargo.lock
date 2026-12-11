@@ -1023,6 +1023,7 @@ name = "everglow-desktop"
 version = "0.7.0"
 dependencies = [
  "adblock",
+ "psl",
  "serde",
  "serde_json",
  "tauri",

@@ -80,6 +80,10 @@ fn wait_for_protection(
                         if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
                             log_error!("Remove protection-ready handler: {err}");
                         }
+                        // A pause during the handshake disables the extension and
+                        // reloads; a ready message that still arrives is treated
+                        // the same either way: connect (the native layer already
+                        // honors the pause).
                         if let Err(err) = crate::startup::connect(&window) {
                             log_error!("Open Everglow: {err}");
                             crate::startup::fail(
@@ -95,6 +99,19 @@ fn wait_for_protection(
                         }
                         if let Err(err) = ready_core.remove_WebMessageReceived(remove_token.get()) {
                             log_error!("Remove protection-ready handler: {err}");
+                        }
+                        if !DESIRED_ENABLED.load(Ordering::Acquire) {
+                            // Paused mid-handshake: the ready page errors because
+                            // the reload disabled the extension. Open Everglow
+                            // paused instead of showing a bogus failure.
+                            if let Err(err) = crate::startup::connect(&window) {
+                                log_error!("Open Everglow (extension paused): {err}");
+                                crate::startup::fail(
+                                    window.app_handle(),
+                                    "Could not connect to Everglow. Please retry.",
+                                );
+                            }
+                            return Ok(());
                         }
                         log_error!("Protection ready script failed: {detail}");
                         crate::startup::fail(
@@ -134,6 +151,20 @@ fn wait_for_protection(
                         }
                     }
                 });
+                // Pausing during the handshake disables the extension and reloads,
+                // so the ready page will never answer; open Everglow paused
+                // rather than failing. `timeout_window` is a WebviewWindow clone
+                // moved into this task for exactly this connect.
+                if !DESIRED_ENABLED.load(Ordering::Acquire) {
+                    if let Err(err) = crate::startup::connect(&timeout_window) {
+                        log_error!("Open Everglow (extension paused): {err}");
+                        crate::startup::fail(
+                            &timeout_app,
+                            "Could not connect to Everglow. Please retry.",
+                        );
+                    }
+                    return;
+                }
                 log_error!("Protection did not signal readiness within 15 seconds");
                 crate::startup::fail(&timeout_app, "Protection did not start. Please retry.");
             }
@@ -227,10 +258,23 @@ pub fn install(
                                         enable_window.clone(),
                                     ) {
                                         log_error!("Wait for protection: {error}");
-                                        crate::startup::fail(
-                                            enable_window.app_handle(),
-                                            "Could not start protection. Please retry.",
-                                        );
+                                        // A pause landing during the handshake can
+                                        // surface as this error; like every sibling
+                                        // branch, connect paused instead of failing.
+                                        if DESIRED_ENABLED.load(Ordering::Acquire) {
+                                            crate::startup::fail(
+                                                enable_window.app_handle(),
+                                                "Could not start protection. Please retry.",
+                                            );
+                                        } else if let Err(err) =
+                                            crate::startup::connect(&enable_window)
+                                        {
+                                            log_error!("Open Everglow (extension paused, wait failed): {err}");
+                                            crate::startup::fail(
+                                                enable_window.app_handle(),
+                                                "Could not connect to Everglow. Please retry.",
+                                            );
+                                        }
                                     }
                                     Ok(())
                                 },

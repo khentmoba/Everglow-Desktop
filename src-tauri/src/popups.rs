@@ -6,7 +6,11 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::Ordering,
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use url::Url;
@@ -43,6 +47,61 @@ fn claim_external_slot_at(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
     }
     *last = Some(now);
     true
+}
+
+/// `ShellExecuteW` can block on a browser/DDE prompt. The handoff runs on
+/// one long-lived worker thread fed by a bounded channel (capacity 1):
+/// while the worker is busy on a hung prompt, further handoffs are dropped
+/// instead of accumulating unbounded detached threads (the 750 ms cooldown
+/// caps the rate, not the count). The sender is kept in a static so the
+/// worker lives for the process; it has no way back to the UI thread, so a
+/// hung worker fails safe (dropped handoffs) rather than stalling the app.
+static EXTERNAL_WORKER: OnceLock<SyncSender<String>> = OnceLock::new();
+
+fn external_worker() -> SyncSender<String> {
+    EXTERNAL_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = sync_channel::<String>(1);
+            let _ = std::thread::Builder::new()
+                .name("everglow-external-handoff".into())
+                .spawn(move || external_worker_loop(rx));
+            tx
+        })
+        .clone()
+}
+
+fn external_worker_loop(rx: Receiver<String>) {
+    while let Ok(uri) = rx.recv() {
+        let file = HSTRING::from(uri.as_str());
+        let launched = unsafe {
+            let com_initialized =
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            let result = ShellExecuteW(
+                None,
+                w!("open"),
+                &file,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if com_initialized {
+                CoUninitialize();
+            }
+            result
+        };
+        if launched.0 as isize <= 32 {
+            log_error!(
+                "Open external link: ShellExecute returned {}",
+                launched.0 as isize
+            );
+        }
+    }
+}
+
+/// Queue one handoff without block: `try_send` drops the URL when the
+/// worker is busy instead of spawning a thread per blocked prompt.
+fn queue_external(uri: String) -> bool {
+    external_worker().try_send(uri).is_ok()
 }
 
 pub fn install(
@@ -96,32 +155,11 @@ pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
         return;
     }
     let uri = url.to_string();
-    // ShellExecute can wait on a browser prompt, so the UI thread does not run it.
-    std::thread::spawn(move || {
-        let file = HSTRING::from(uri.as_str());
-        let launched = unsafe {
-            let com_initialized =
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-            let result = ShellExecuteW(
-                None,
-                w!("open"),
-                &file,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-            if com_initialized {
-                CoUninitialize();
-            }
-            result
-        };
-        if launched.0 as isize <= 32 {
-            log_error!(
-                "Open external link: ShellExecute returned {}",
-                launched.0 as isize
-            );
-        }
-    });
+    // ShellExecute can wait on a browser prompt, so the UI thread does not
+    // run it; the single background worker absorbs the wait (see above).
+    if !queue_external(uri) {
+        log_error!("Open external link: handoff worker busy, dropped");
+    }
 }
 
 #[cfg(test)]

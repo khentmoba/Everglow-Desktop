@@ -3,10 +3,7 @@ use crate::{
     popups,
 };
 use std::sync::{atomic::Ordering, Arc};
-use tauri::{
-    menu::{ContextMenu, Submenu},
-    Manager, WebviewWindow,
-};
+use tauri::{Manager, WebviewWindow};
 use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
 use windows::{
     core::PWSTR,
@@ -26,11 +23,19 @@ use windows::{
 const NEAR_POLL: std::time::Duration = std::time::Duration::from_millis(80);
 const FAR_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 const PARKED_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the cursor must be stationary over the window before NEAR_POLL
+/// stretches toward FAR_POLL/PARKED_POLL. The watcher only needs fast polls
+/// while the cursor is actually moving; a maximized app with a parked
+/// cursor is the normal state (video playback), and 12.5 wakeups/sec for
+/// the whole session prevents deep CPU idle and drains laptop battery.
+const STATIONARY_STRETCH: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct Reading {
     at_edge: bool,
     over_window: bool,
     parked: bool,
+    /// Screen-space cursor position, for the stationary-cursor stretch.
+    cursor: Option<(i32, i32)>,
 }
 
 /// Plain Win32 calls: Tauri's window getters each round-trip to the UI thread.
@@ -40,6 +45,7 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
         at_edge: false,
         over_window: false,
         parked: false,
+        cursor: None,
     };
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -50,6 +56,7 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
                 at_edge: false,
                 over_window: false,
                 parked: true,
+                cursor: None,
             });
         }
         // The window stays fully responsive while unfocused (a visible,
@@ -70,6 +77,7 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
                 at_edge: false,
                 over_window: true,
                 parked: false,
+                cursor: Some((cursor.x, cursor.y)),
             });
         }
         let scale = f64::from(GetDpiForWindow(hwnd).max(96)) / 96.0;
@@ -81,6 +89,7 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
             at_edge: x >= 0.0 && x < width && y >= 0.0 && y < height,
             over_window: true,
             parked: false,
+            cursor: Some((cursor.x, cursor.y)),
         })
     }
 }
@@ -190,6 +199,8 @@ pub fn watch_top_edge(window: &WebviewWindow) {
     std::thread::spawn(move || {
         let mut was_at_edge = false;
         let mut consecutive_failures: u32 = 0;
+        let mut last_cursor: Option<(i32, i32)> = None;
+        let mut stationary_since = std::time::Instant::now();
         loop {
             let desktop = window.state::<Arc<crate::desktop::DesktopState>>();
             let suppressed = desktop.fullscreen.load(Ordering::Acquire)
@@ -227,12 +238,29 @@ pub fn watch_top_edge(window: &WebviewWindow) {
                 .checked_shl(consecutive_failures.min(10))
                 .unwrap_or(1024)
                 .min(1024);
+            // Stationary-cursor stretch: fast polls only matter while the
+            // cursor moves. Once it has been still for a few seconds (the
+            // parked-cursor-over-a-maximized-window normal state), slow the
+            // cadence down; movement is picked up at the next poll.
+            let now = std::time::Instant::now();
+            match reading.cursor {
+                Some(pos) if Some(pos) == last_cursor => {}
+                Some(pos) => {
+                    last_cursor = Some(pos);
+                    stationary_since = now;
+                }
+                None => {
+                    last_cursor = None;
+                    stationary_since = now;
+                }
+            }
+            let stationary = now.duration_since(stationary_since) >= STATIONARY_STRETCH;
             let wait = if reading.parked {
                 PARKED_POLL
-            } else if reading.over_window {
-                NEAR_POLL
-            } else {
+            } else if stationary || !reading.over_window {
                 FAR_POLL
+            } else {
+                NEAR_POLL
             } * backoff as u32;
             desktop.wait_edge_watcher(wait);
         }
@@ -242,7 +270,6 @@ pub fn watch_top_edge(window: &WebviewWindow) {
 pub fn install(
     view: &tauri::webview::PlatformWebview,
     window: WebviewWindow,
-    menu: Submenu<tauri::Wry>,
     controls: Controls,
     verify: bool,
 ) -> windows::core::Result<()> {
@@ -334,12 +361,6 @@ pub fn install(
                         }
                         Ok(())
                     },
-                    "everglow-window:menu" => {
-                        let result = menu.popup(window.as_ref().window());
-                        let _ =
-                            window.eval("window.dispatchEvent(new Event('everglow-menu-closed'))");
-                        result
-                    }
                     other if other.starts_with("everglow-window:external:") => {
                         popups::open_external(
                             &other["everglow-window:external:".len()..],

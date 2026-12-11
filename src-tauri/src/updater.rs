@@ -304,7 +304,9 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     let Some((update, bytes)) = ready else {
         return Ok(());
     };
-    // Guard owns the taken slot: any panic before commit restores it.
+    // Guard owns the taken slot: any panic before commit restores it. The
+    // slot bytes are `Arc<Vec<u8>>`, so sharing them with the guard is a
+    // refcount bump, not a copy of tens of MB (the clone this replaced).
     let mut guard = ReadySlotGuard {
         state: &state,
         slot: Some((update.clone(), bytes.clone())),
@@ -323,7 +325,16 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
     if let Some(blocker) = app.try_state::<Arc<crate::blocker::Blocker>>() {
         blocker.save_stats();
     }
-    if let Err(error) = update.install(&*bytes) {
+    // Install from the guard's handle: the shared bytes stay owned by the
+    // guard, so a panic anywhere in install restores the slot intact.
+    let installed = {
+        let (_, guard_bytes) = guard
+            .slot
+            .as_ref()
+            .expect("install slot present until commit");
+        update.install(&**guard_bytes)
+    };
+    if let Err(error) = installed {
         return Err(error.into());
     }
     // Committed: clear the slot, then drop the guard without restoring
