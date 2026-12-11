@@ -766,14 +766,15 @@ impl Blocker {
             return false;
         };
         let parsed_source = Url::parse(source).ok();
+        // Classified inline (not via classify_source) so F2's request-side
+        // cache applies here too; semantics stay identical to classify_source.
         let (source_host, third_party) = match &parsed_source {
             Some(src) => {
                 let source_host_str = src.host_str().unwrap_or_default();
-                let (host, third_party) = self.classify_source(
-                    &url,
-                    Some((source_host_str, registered_domain_slice(source_host_str))),
-                    None,
-                );
+                let host = source_host_str.to_owned();
+                let third_party = crate::with_request_domain(&url, |request_domain| {
+                    registered_domain_slice(source_host_str) != request_domain
+                });
                 (host, third_party)
             }
             None => (String::new(), true),
@@ -781,31 +782,6 @@ impl Blocker {
         // Unparseable source (empty string from WebView2 when no Referer):
         // keep Request::new's semantics — third-party with no source host.
         self.blocks_inspected(uri, &url, &source_host, third_party, kind)
-    }
-
-    /// Per-request source classification used by `blocks` (tests and the
-    /// unparsed-source path). The WebView2 handler in `main.rs` inlines the same
-    /// comparison with precomputed domains; keep the semantics identical:
-    /// a Referer source wins, else the tracked document, else "unknown source,
-    /// treat as third-party".
-    pub(crate) fn classify_source(
-        &self,
-        url: &Url,
-        referer: Option<(&str, &str)>,
-        document: Option<(&str, &str)>,
-    ) -> (String, bool) {
-        let request_domain = registered_domain_slice(url.host_str().unwrap_or_default());
-        match referer {
-            Some((source_host, source_domain)) => {
-                (source_host.to_owned(), source_domain != request_domain)
-            }
-            None => match document {
-                Some((page_host, page_domain)) => {
-                    (page_host.to_owned(), page_domain != request_domain)
-                }
-                None => (String::new(), true),
-            },
-        }
     }
 
     /// Session count plus the persisted total from previous launches.
