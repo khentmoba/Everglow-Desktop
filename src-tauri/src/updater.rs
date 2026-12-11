@@ -73,8 +73,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 /// then every 100th) — the page mount resyncs most of these, but a lost
 /// progress/final phase has no retry.
 fn log_eval_failure(context: &str, err: tauri::Error) {
-    static FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
-        std::sync::OnceLock::new();
+    static FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
     let count = FAILURES
         .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
         .fetch_add(1, Ordering::Relaxed)
