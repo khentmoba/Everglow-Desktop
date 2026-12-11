@@ -78,19 +78,48 @@ pub fn run(
             // Apply all three layers (checkmark, title, extension), then roll
             // every one back if any step fails, so the user never sees
             // "paused" (or "protected") while another layer disagrees.
+            // Rollback target for the synchronous path. The async extension
+            // path rolls back to the blocker state it reads at callback
+            // time (see below), which under rapid toggles is the extension's
+            // confirmed state rather than this toggle's intermediate intent.
+            let rollback = |window: &WebviewWindow, controls: &Controls, previous: bool| {
+                controls.blocker.enabled.store(previous, Ordering::Relaxed);
+                let _ = controls.adblock.set_checked(previous);
+                let _ = chrome::set_title(window, if previous { PROTECTED } else { PAUSED });
+                let _ = window.eval(
+                    "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update adblock. Please try again.'}))",
+                );
+            };
             let applied = controls
                 .adblock
                 .set_checked(enabled)
                 .and_then(|()| chrome::set_title(window, if enabled { PROTECTED } else { PAUSED }))
-                .and_then(|()| extension::set_enabled(window.clone(), enabled));
+                .and_then(|()| {
+                    let window = window.clone();
+                    let controls = controls.clone();
+                    // The extension layer toggles asynchronously: its failure
+                    // (COM/GetBrowserExtensions/Enable) arrives after this
+                    // synchronous chain succeeds, so roll back from its
+                    // on_error callback on the UI thread. extension::set_enabled
+                    // itself restores the process-wide DESIRED_ENABLED intent.
+                    extension::set_enabled(window.clone(), enabled, move || {
+                        log_error!(
+                            "Toggle adblock: extension layer failed (reverting adblock state)"
+                        );
+                        // extension::set_enabled already restored
+                        // DESIRED_ENABLED to the extension's last confirmed
+                        // state (EXTENSION_ENABLED); read it back so the UI
+                        // mirrors the confirmed layer instead of this
+                        // toggle's intermediate intent. Two rapid failed
+                        // toggles then converge on the extension's real
+                        // state instead of claiming paused while it runs.
+                        let previous = crate::extension::desired_enabled_confirmed();
+                        rollback(&window, &controls, previous);
+                    })
+                });
             if let Err(error) = applied {
-                controls.blocker.enabled.store(!enabled, Ordering::Relaxed);
-                let _ = controls.adblock.set_checked(!enabled);
-                let _ = chrome::set_title(window, if enabled { PAUSED } else { PROTECTED });
                 log_error!("Toggle adblock: {error}");
-                let _ = window.eval(
-                    "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update adblock. Please try again.'}))",
-                );
+                rollback(window, controls, !enabled);
             }
             Ok(())
         }

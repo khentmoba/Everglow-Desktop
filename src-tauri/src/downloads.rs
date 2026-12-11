@@ -239,9 +239,17 @@ pub fn install(
 ) -> windows::core::Result<()> {
     unsafe {
         let core = view.controller().CoreWebView2()?;
-        // DownloadStarting arrived in ICoreWebView2_4; older runtimes fail the cast and
-        // the caller reports that startup::fail with a WebView2 update hint.
-        let core = core.cast::<ICoreWebView2_4>()?;
+        // DownloadStarting arrived in ICoreWebView2_4. On an older runtime
+        // the cast fails: log and skip the handler instead of bricking
+        // startup (unlike protection, downloads don't warrant a hard fail).
+        // The runtime auto-updates, so this only bites transiently.
+        let core = match core.cast::<ICoreWebView2_4>() {
+            Ok(core) => core,
+            Err(err) => {
+                log_error!("Download handler unavailable on this WebView2 runtime ({err}); downloads use the browser default");
+                return Ok(());
+            }
+        };
         let mut token = 0;
         core.add_DownloadStarting(
             &DownloadStartingEventHandler::create(Box::new(move |_, args| {

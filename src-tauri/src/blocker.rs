@@ -127,6 +127,9 @@ pub struct Blocker {
     engine: RwLock<Engine>,
     snapshot_lock: Mutex<()>,
     snapshot_generation: AtomicU64,
+    // Single-flight guard for refresh(): concurrent callers (startup +
+    // the 6h loop) must not double-download and double-parse ~136k rules.
+    refreshing: AtomicBool,
     // Serializes stats writes: the 60s saver thread races the exit/update
     // saves, and concurrent writers would share write_bytes_atomic's fixed
     // `.tmp` path and could tear stats.json.
@@ -171,8 +174,7 @@ fn bundled_engine() -> Engine {
             // The build-time snapshot only fails if the `adblock` pins in
             // Cargo.toml's [build-dependencies] and [dependencies] drift apart.
             // Fall back to parsing the raw bundled lists instead of crashing.
-            let _ = &err;
-            log_error!("Bundled adblock snapshot unreadable; parsing bundled lists");
+            log_error!("Bundled adblock snapshot unreadable ({err:?}); parsing bundled lists");
             #[cfg(not(test))]
             let text = include_str!("../lists/easylist.txt").to_owned()
                 + "\n"
@@ -224,15 +226,15 @@ fn stats_path(cache: &Path) -> PathBuf {
 }
 
 fn load_stats(cache: &Path) -> LifetimeStats {
-    match std::fs::read(stats_path(cache)) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
+    match read_capped(&stats_path(cache), MAX_JSON_STATE_BYTES) {
+        Some(bytes) => match serde_json::from_slice(&bytes) {
             Ok(stats) => stats,
             Err(err) => {
                 log_error!("Lifetime stats unreadable; starting from zero: {err}");
                 LifetimeStats::default()
             }
         },
-        Err(_) => LifetimeStats::default(),
+        None => LifetimeStats::default(),
     }
 }
 
@@ -246,15 +248,31 @@ fn snapshot_is_current(cache: &Path, snapshot: &Path) -> bool {
     }
 }
 
+/// Startup file cap: a corrupt or stray huge file in the app-data dir must
+/// degrade to defaults, not OOM/hang the launch while being read whole.
+/// Legit snapshots are a few MB of serialized rules; JSON state is KB-scale.
+/// Generous multiples of the real sizes, still far below a harmful blob.
+const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_JSON_STATE_BYTES: u64 = 1024 * 1024;
+
+/// Metadata-length-first read: refuse oversized files before allocating for
+/// them (same pattern as `read_cached_text`). `None` on missing/error/
+/// oversized; callers fall back to their existing defaults.
+pub(crate) fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len > cap {
+        log_error!("State file too large ({len} bytes, cap {cap}): {path:?}; ignoring it");
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 fn load_snapshot(cache: &Path) -> Option<Engine> {
     let snapshot = snapshot_path(cache);
     if !snapshot_is_current(cache, &snapshot) {
         return None;
     }
-    let bytes = match std::fs::read(&snapshot) {
-        Ok(bytes) => bytes,
-        Err(_) => return None,
-    };
+    let bytes = read_capped(&snapshot, MAX_SNAPSHOT_BYTES)?;
     let mut engine = Engine::default();
     match engine.deserialize(&bytes) {
         Ok(()) => Some(engine),
@@ -340,15 +358,15 @@ fn touch_cache(cache: &Path) {
 }
 
 fn load_meta(cache: &Path) -> RefreshMeta {
-    match std::fs::read(meta_path(cache)) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
+    match read_capped(&meta_path(cache), MAX_JSON_STATE_BYTES) {
+        Some(bytes) => match serde_json::from_slice(&bytes) {
             Ok(meta) => meta,
             Err(err) => {
                 log_error!("Adblock list validators unreadable; re-downloading lists: {err}");
                 RefreshMeta::default()
             }
         },
-        Err(_) => RefreshMeta::default(),
+        None => RefreshMeta::default(),
     }
 }
 
@@ -616,8 +634,9 @@ impl Blocker {
         let blocker = Arc::new(Self {
             engine: RwLock::new(compiled),
             snapshot_lock: Mutex::new(()),
-            stats_lock: Mutex::new(()),
             snapshot_generation: AtomicU64::new(0),
+            refreshing: AtomicBool::new(false),
+            stats_lock: Mutex::new(()),
             stats_path: stats_path(cache),
             blocked_base: lifetime.blocked,
             popups_base: lifetime.popups,
@@ -839,8 +858,23 @@ impl Blocker {
         if cache_is_fresh(&cache, SystemTime::now()) {
             return;
         }
+        // Single-flight: two callers past the TTL gate must not spawn two
+        // threads that both fetch (up to 16 MB) and parse ~136k rules.
+        // snapshot_lock serializes file writes only; this guard covers the
+        // fetch/parse/swap work and the retry loop inside the thread.
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        struct RefreshGuard(Arc<Blocker>);
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                self.0.refreshing.store(false, Ordering::Release);
+            }
+        }
         let blocker = Arc::clone(self);
+        let guard_blocker = Arc::clone(self);
         std::thread::spawn(move || {
+            let _guard = RefreshGuard(guard_blocker);
             // One delayed retry: a startup-time network hiccup should not leave
             // stale rules until the next relaunch. The cache TTL still gates
             // every attempt, so this never turns into a polling loop.
@@ -881,11 +915,17 @@ impl Blocker {
                             .engine
                             .write()
                             .unwrap_or_else(|error| error.into_inner());
+                        // Bump inside the engine write lock, before the swap:
+                        // the deferred upgrade thread re-checks the generation
+                        // under this same lock, so bumping after release left a
+                        // window where it could overwrite this fresh engine
+                        // with the stale cached parse (files stayed correct,
+                        // in-memory rules stayed stale until restart).
+                        blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
                         let old = std::mem::replace(&mut *slot, updated);
                         drop(slot);
                         drop(old);
                     }
-                    blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
                     let _guard = blocker
                         .snapshot_lock
                         .lock()
@@ -1693,6 +1733,64 @@ mod tests {
             "divergent stale snapshot must not be touched current by a 304 round"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_snapshot_is_ignored_without_oom() {
+        // A stray/corrupt multi-hundred-MB snapshot must degrade to the
+        // bundled/cache engine instead of being read whole at startup.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-bigsnap-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot = snapshot_path(&cache);
+        // One byte past the snapshot cap.
+        std::fs::write(&snapshot, vec![b'x'; MAX_SNAPSHOT_BYTES as usize + 1]).unwrap();
+        assert!(load_snapshot(&cache).is_none());
+        let blocker = Blocker::new(&cache, false);
+        assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_json_state_falls_back_to_defaults() {
+        // (kept adjacent to the snapshot test: same capped-read policy)
+        // Stats/meta/settings JSON use the same capped read: an oversized
+        // blob is treated as missing rather than parsed.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-bigjson-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            stats_path(&cache),
+            vec![b'x'; MAX_JSON_STATE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert_eq!(load_stats(&cache), LifetimeStats::default());
+        std::fs::write(
+            meta_path(&cache),
+            vec![b'x'; MAX_JSON_STATE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(load_meta(&cache).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_single_flight_guard_rejects_concurrent_calls() {
+        // PERF-2 single-flight: while a refresh is in flight the guard is
+        // set and a second refresh() must be a no-op (no double download /
+        // double parse). Exercised directly on the guard — the real
+        // refresh() fetches live LIST_URLS and holds the guard through a
+        // 60s retry sleep on failure, which would make this test
+        // network-dependent and flaky offline.
+        let blocker = Blocker::new(&PathBuf::from("missing-refresh-test-cache"), false);
+        assert!(!blocker.refreshing.swap(true, Ordering::AcqRel));
+        assert!(
+            blocker.refreshing.swap(true, Ordering::AcqRel),
+            "second concurrent refresh must see the guard set"
+        );
+        blocker.refreshing.store(false, Ordering::Release);
     }
 
     #[test]

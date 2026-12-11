@@ -545,7 +545,13 @@
       if (updateDialog.open) {
         updateDialog.close();
       }
-      if (userDismissed && currentUpdate?.version) {
+      // "Keep watching in background" during a download is not a dismissal
+      // of the update itself: persisting it here would suppress the
+      // ready-to-install prompt when the download finishes (applyUpdate
+      // refuses to auto-open for a dismissed version), leaving the action
+      // reachable only via the menu dot. Only a deliberate Later/close
+      // outside an in-flight download counts as dismissed.
+      if (userDismissed && currentUpdate?.version && currentUpdate.phase !== 'downloading') {
         dismissedUpdateKey = currentUpdate.version;
         setDismissed(dismissedUpdateKey);
       }
@@ -867,6 +873,13 @@
       } else if ((event.ctrlKey || event.metaKey) && event.code === 'KeyF') {
         event.preventDefault();
         setFindOpen(true);
+      } else if (event.ctrlKey && event.shiftKey && event.code === 'KeyB') {
+        // The menu advertises Ctrl+Shift+B and the page owns it (the native
+        // item carries no accelerator now — two handlers for one chord
+        // would double-toggle). Sending menu:adblock routes through the
+        // same Action::Adblock path as the menu item.
+        event.preventDefault();
+        send('menu:adblock');
       } else if (event.ctrlKey && event.shiftKey && event.code === 'KeyM') {
         event.preventDefault();
         previousFocus = document.activeElement;

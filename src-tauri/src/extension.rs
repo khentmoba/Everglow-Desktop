@@ -1,7 +1,12 @@
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
 };
+
+/// Once-only toggle failure sink shared by every failure branch of
+/// `set_enabled` (Enable/GetBrowserExtensions completion, sync COM):
+/// `.take()` under the lock makes the callback exactly-once.
+type ToggleErrorSink = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 use tauri::{Manager, WebviewWindow};
 static EXTENSION_ID: OnceLock<String> = OnceLock::new();
 
@@ -27,6 +32,19 @@ fn extension_matches(url: &url::Url, known_id: Option<&str>) -> bool {
 }
 static TOGGLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DESIRED_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Last confirmed extension enable state: set by the install-time `Enable`
+/// success and by every successful toggle `Enable`. Failed toggles roll
+/// back to this — never to `!target`, which desyncs after two rapid
+/// toggles whose extension calls both fail (the older failure stays
+/// generation-suppressed, the newer one would wrongly restore the
+/// intermediate intent while the extension never changed state).
+static EXTENSION_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// The extension's last confirmed enable state — what failed-toggle
+/// rollbacks restore DESIRED_ENABLED (and, via the callback, the UI) to.
+pub fn desired_enabled_confirmed() -> bool {
+    EXTENSION_ENABLED.load(Ordering::Acquire)
+}
 use webview2_com::{
     take_pwstr, BrowserExtensionEnableCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
@@ -169,7 +187,20 @@ fn wait_for_protection(
                 crate::startup::fail(&timeout_app, "Protection did not start. Please retry.");
             }
         });
-        core.Navigate(&HSTRING::from(ready_url))?;
+        if let Err(err) = core.Navigate(&HSTRING::from(ready_url)) {
+            // Settle before propagating: the caller already failed (or
+            // connected paused) by the time this returns, and an unsettled
+            // timeout would fire a second connect/fail ~15s later — in the
+            // paused case a spurious re-navigation to HOME mid-playback.
+            // Disarm first (swap wins exactly once), then remove the handler
+            // so a late ready message cannot connect twice either.
+            if !settled.swap(true, Ordering::AcqRel) {
+                if let Err(remove_err) = core.remove_WebMessageReceived(token) {
+                    log_error!("Remove protection-ready handler on navigate failure: {remove_err}");
+                }
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -216,8 +247,9 @@ pub fn install(
                         // Apply any pause the user made before we finished loading; the native
                         // layer already honored it, so enabling unconditionally would desync
                         // the two layers for the whole session.
+                        let applied_enabled = DESIRED_ENABLED.load(Ordering::Acquire);
                         extension.Enable(
-                            DESIRED_ENABLED.load(Ordering::Acquire),
+                            applied_enabled,
                             &BrowserExtensionEnableCompletedHandler::create(Box::new(
                                 move |result| {
                                     if let Err(error) = result {
@@ -238,6 +270,12 @@ pub fn install(
                                         }
                                         return Ok(());
                                     }
+                                    // Confirmed install-time state: the exact
+                                    // bool this Enable applied (captured at
+                                    // the call, not re-read — a toggle landing
+                                    // during the flight must not rewrite what
+                                    // the extension actually received).
+                                    EXTENSION_ENABLED.store(applied_enabled, Ordering::Release);
                                     // A disabled extension never runs its service
                                     // worker, so the ready handshake would time out.
                                     // Pausing during load only needs the native
@@ -304,10 +342,56 @@ pub fn install(
     Ok(())
 }
 
-pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
+/// Toggles the extension layer. When the newest toggle cannot reach the
+/// extension (COM failure, `GetBrowserExtensions` error, `Enable` error),
+/// restores DESIRED_ENABLED to the extension's last known state
+/// ([`EXTENSION_ENABLED`]) and invokes `on_error` exactly once on the UI
+/// thread so the caller can roll back its own layers (see `actions::run`).
+/// A newer toggle supersedes an in-flight failure: the generation check
+/// turns the stale callback into a no-op. "Extension not loaded yet" is
+/// deliberately NOT an error: the install completion path re-reads
+/// DESIRED_ENABLED, so the intent still lands.
+pub fn set_enabled<F>(window: WebviewWindow, enabled: bool, on_error: F) -> tauri::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
     DESIRED_ENABLED.store(enabled, Ordering::Release);
     let generation = TOGGLE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let reload_window = window.clone();
+    // Invoked at most once across every failure branch (Enable completion,
+    // GetBrowserExtensions completion, synchronous COM failure). Arc<Mutex>
+    // because with_webview requires Send; `.take()` under the lock makes the
+    // callback exactly-once even if two failure branches race.
+    let on_error = Arc::new(std::sync::Mutex::new(Some(
+        Box::new(on_error) as Box<dyn FnOnce() + Send>
+    )));
+    // Clone kept outside the with_webview closure for its synchronous
+    // failure path (the closure moves the original Arc by value).
+    let sync_error_cell = Arc::clone(&on_error);
+    // Synchronous-completion failure sink: runs when the casts or the
+    // GetBrowserExtensions call itself fails, before any async completion
+    // exists. Owns its copies so it can join the 'static with_webview
+    // closure; generation check keeps a superseded toggle from reverting.
+    // (Inline helper rather than a closure capturing the cell: the
+    // with_webview closure owns the Arc by move, so borrowing it after the
+    // closure would be a use-after-move.)
+    fn report_sync_failure(generation: u64, _enabled: bool, cell: &ToggleErrorSink) {
+        if TOGGLE_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        // Roll back to the extension's last confirmed state, not !target:
+        // a superseded earlier toggle may have failed silently, and
+        // restoring the intermediate intent would desync DESIRED_ENABLED
+        // from the layer that never actually changed.
+        DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+        let callback = cell
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
     window.with_webview(move |view| unsafe {
         let result = (|| -> windows::core::Result<()> {
             let core = view.controller().CoreWebView2()?;
@@ -335,14 +419,44 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
                                     continue;
                                 }
                                 let window = reload_window.clone();
+                                let enable_error_cell = Arc::clone(&on_error);
+                                let enable_generation = generation;
                                 extension.Enable(
                                     target_enabled,
                                     &BrowserExtensionEnableCompletedHandler::create(Box::new(
                                         move |result| {
                                             if let Err(err) = result {
-                                                log_error!("Toggle extension blocker: {err}");
+                                                log_error!(
+                                                    "Toggle extension blocker: Enable failed: {err} (reverting adblock state)"
+                                                );
+                                                if TOGGLE_GENERATION.load(Ordering::Acquire)
+                                                    == enable_generation
+                                                {
+                                                    DESIRED_ENABLED.store(
+                                                        EXTENSION_ENABLED
+                                                            .load(Ordering::Acquire),
+                                                        Ordering::Release,
+                                                    );
+                                                    let callback = enable_error_cell
+                                                        .lock()
+                                                        .unwrap_or_else(|error| error.into_inner())
+                                                        .take();
+                                                    if let Some(callback) = callback {
+                                                        callback();
+                                                    }
+                                                }
                                                 return Ok(());
                                             }
+                                            // The physical extension state just
+                                            // changed to target_enabled whether
+                                            // or not this toggle is still the
+                                            // newest — record it unconditionally
+                                            // so a later failed toggle reconciles
+                                            // to reality. Only the reload stays
+                                            // generation-gated (a stale success
+                                            // must not reload over a newer toggle).
+                                            EXTENSION_ENABLED
+                                                .store(target_enabled, Ordering::Release);
                                             if TOGGLE_GENERATION.load(Ordering::Acquire)
                                                 != generation
                                             {
@@ -367,7 +481,20 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
                         Ok(())
                     })();
                     if let Err(err) = step {
-                        log_error!("Toggle extension blocker: {err}");
+                        log_error!("Toggle extension blocker: {err} (reverting adblock state)");
+                        if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+                            DESIRED_ENABLED.store(
+                                EXTENSION_ENABLED.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
+                            let callback = on_error
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take();
+                            if let Some(callback) = callback {
+                                callback();
+                            }
+                        }
                     }
                     Ok(())
                 }),
@@ -375,7 +502,13 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
             Ok(())
         })();
         if let Err(err) = result {
-            log_error!("Toggle extension blocker: {err}");
+            log_error!("Toggle extension blocker: {err} (reverting adblock state)");
+            // Synchronous COM failure (cast/GetBrowserExtensions call): the
+            // async completion never runs, so revert here as well. Guarded
+            // by the same once-only cell. `on_error` was moved into the
+            // inner closure above, so report through the outer clone kept
+            // for this path.
+            report_sync_failure(generation, enabled, &sync_error_cell);
         }
     })
 }
@@ -406,6 +539,20 @@ mod tests {
             !extension_matches(&other, Some(id)),
             "foreign extension rejected"
         );
+    }
+
+    #[test]
+    fn extension_matches_only_own_origin() {
+        // Regression guard for the toggle-handshake gate: the ready page
+        // must be the exact bundled extension origin, never a lookalike.
+        let id = "cccccccccccccccccccccccccccccccc";
+        let ready = Url::parse(&format!("chrome-extension://{id}/desktop-ready.html")).unwrap();
+        assert!(super::extension_matches(&ready, Some(id)));
+        let lookalike = Url::parse(&format!(
+            "chrome-extension://{id}.evil.test/desktop-ready.html"
+        ))
+        .unwrap();
+        assert!(!super::extension_matches(&lookalike, Some(id)));
     }
 
     #[test]
