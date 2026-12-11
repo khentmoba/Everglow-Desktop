@@ -1077,8 +1077,16 @@ fn main() {
     app.run(move |app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
             run_layout_generation.fetch_add(1, Ordering::AcqRel);
-            if let Some(window) = app.get_webview_window("main") {
-                desktop::save_layout(&window);
+            // Only persist the layout once startup reached ready (B2): closing
+            // during the hidden default-placement window must not overwrite the
+            // remembered layout with defaults. Stats are unconditional.
+            let ready = app
+                .try_state::<startup::StartupState>()
+                .is_some_and(|state| state.is_ready());
+            if ready {
+                if let Some(window) = app.get_webview_window("main") {
+                    desktop::save_layout(&window);
+                }
             }
             if let Some(blocker) = app.try_state::<Arc<blocker::Blocker>>() {
                 blocker.save_stats();
