@@ -1,6 +1,13 @@
 (() => {
   const allowedOrigins = JSON.parse('__EVERGLOW_ORIGINS__');
-  if (window !== window.top || !allowedOrigins.includes(location.origin)) return;
+  // Match the Rust origin gate (origins::allows_origin): compare protocol +
+  // dot-stripped hostname + port instead of the raw origin string, which
+  // keeps a trailing FQDN dot the Rust gate accepts.
+  const allowedUrls = allowedOrigins.map(origin => new URL(origin));
+  const urlAllowed = url => allowedUrls.some(trusted => url.protocol === trusted.protocol
+    && url.hostname.replace(/\.+$/, '') === trusted.hostname.replace(/\.+$/, '')
+    && url.port === trusted.port);
+  if (window !== window.top || !urlAllowed(location)) return;
   const mount = () => {
     const host = document.createElement('everglow-titlebar');
     const root = host.attachShadow({ mode: 'open' });
@@ -954,7 +961,7 @@
     const externalClick = event => {
       if (!event.isTrusted || (event.button !== 0 && event.button !== 1) || event.defaultPrevented) return;
       const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
-      if (!link || !/^https?:$/.test(link.protocol) || allowedOrigins.includes(link.origin)) return;
+      if (!link || !/^https?:$/.test(link.protocol) || urlAllowed(link)) return;
       event.preventDefault();
       send(`external:${link.href}`);
     };

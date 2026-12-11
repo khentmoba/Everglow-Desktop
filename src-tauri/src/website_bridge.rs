@@ -4,7 +4,15 @@ use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
 use windows::core::PWSTR;
 
 const SCRIPT: &str = r#"
-if (window === window.top && __EVERGLOW_ORIGINS__.includes(location.origin)) {
+// Match the Rust origin gate (origins::allows_origin): protocol + dot-stripped
+// hostname + port, so a trailing FQDN dot the Rust gate accepts also mounts here.
+const __everglowOriginAllowed = __EVERGLOW_ORIGINS__.some(origin => {
+  const trusted = new URL(origin);
+  return location.protocol === trusted.protocol
+    && location.hostname.replace(/\.+$/, '') === trusted.hostname.replace(/\.+$/, '')
+    && location.port === trusted.port;
+});
+if (window === window.top && __everglowOriginAllowed) {
   Object.defineProperty(window, '__everglowDesktopVersion', { value: '__VERSION__' });
   Object.defineProperty(window, '__everglowCheckForUpdates', {
     value: () => window.chrome.webview.postMessage('everglow-desktop-check-updates')
@@ -92,5 +100,20 @@ mod tests {
             "https://everglow-1c6db.web.app/",
             "https://evil.test/setup.exe"
         ));
+        // The in-page script gate must apply the same normalization, or the
+        // dotted spelling Rust trusts never mounts the bridge.
+        assert!(accepts(
+            "https://everglow-1c6db.web.app./",
+            "everglow-desktop-check-updates"
+        ));
+        assert!(!accepts(
+            "https://everglow-1c6db.web.app.evil.test/.",
+            "everglow-desktop-check-updates"
+        ));
+        let script = super::script();
+        assert!(
+            script.contains("replace(/\\.+$/, '')"),
+            "script must strip trailing FQDN dots like the Rust gate"
+        );
     }
 }
