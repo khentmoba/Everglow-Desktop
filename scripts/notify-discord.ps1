@@ -145,11 +145,17 @@ $jsonString = $payloadObj | ConvertTo-Json -Depth 6 -Compress
 
 $separator = if ($env:DISCORD_WEBHOOK_URL.Contains('?')) { '&' } else { '?' }
 
+$client = $null
+$multipart = $null
 try {
     if ($hasFile) {
         Add-Type -AssemblyName System.Net.Http
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $client = [System.Net.Http.HttpClient]::new()
+        # Without an explicit timeout a hung endpoint hangs the release job
+        # to its 60-minute limit; the installer is already published by then,
+        # so a hang only looks like a failed release.
+        $client.Timeout = [TimeSpan]::FromSeconds(120)
         $multipart = [System.Net.Http.MultipartFormDataContent]::new()
         $jsonContent = [System.Net.Http.StringContent]::new($jsonString, [System.Text.Encoding]::UTF8, "application/json")
         $multipart.Add($jsonContent, "payload_json")
@@ -162,10 +168,13 @@ try {
             throw "HTTP $([int]$response.StatusCode): $($response.ReasonPhrase)"
         }
     } else {
-        Invoke-RestMethod -Uri "$env:DISCORD_WEBHOOK_URL${separator}wait=true" -Method Post -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($jsonString)) | Out-Null
+        Invoke-RestMethod -Uri "$env:DISCORD_WEBHOOK_URL${separator}wait=true" -Method Post -ContentType 'application/json' -TimeoutSec 120 -Body ([Text.Encoding]::UTF8.GetBytes($jsonString)) | Out-Null
     }
 } catch {
     # Keep the cause for retries, but never echo the webhook URL back into the log.
     $detail = $_.Exception.Message -replace [regex]::Escape($env:DISCORD_WEBHOOK_URL), '<webhook>'
     throw "Discord notification failed. Detail: $detail. The release is already published; check the webhook secret before retrying."
+} finally {
+    if ($multipart) { $multipart.Dispose() }
+    if ($client) { $client.Dispose() }
 }

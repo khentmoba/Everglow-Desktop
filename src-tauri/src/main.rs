@@ -21,6 +21,35 @@ use std::sync::{atomic::Ordering, Arc, OnceLock};
 fn should_log_request_failure(count: u64) -> bool {
     count == 1 || count.is_multiple_of(10_000)
 }
+
+// Single-entry cache for the per-request Referer classification (audit
+// M-2). The Referer is the page URL — identical for the dozens-to-hundreds
+// of subresources on one page — but was re-parsed and re-resolved against
+// the public-suffix list on every request, on the UI thread. The handler
+// is UI-thread-only, so a `thread_local!` needs no synchronization.
+thread_local! {
+    static REFERER_CACHE: std::cell::RefCell<Option<(String, String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `(source_host, source_domain)` for `referer`, parsing and doing the PSL
+/// lookup only on a cache miss. Both strings are owned: the referer text is
+/// a fresh `String` per request, and the cached copy is the comparison key.
+fn referer_classification(referer: &str) -> Option<(String, String)> {
+    REFERER_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((key, host, domain)) = slot.as_ref() {
+            if key == referer {
+                return Some((host.clone(), domain.clone()));
+            }
+        }
+        let url = url::Url::parse(referer).ok()?;
+        let host = url.host_str().unwrap_or_default().to_owned();
+        let domain = blocker::registered_domain_slice(&host).to_owned();
+        *slot = Some((referer.to_owned(), host.clone(), domain.clone()));
+        Some((host, domain))
+    })
+}
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     Manager, WebviewUrl, WebviewWindowBuilder,
@@ -43,22 +72,29 @@ use windows::{
         },
     },
 };
+/// Owned `DesktopState` for the fullscreen subclass. Stored here instead of
+/// round-tripping an `Arc` through `SetWindowSubclass`'s ref data (audit
+/// L-6): the subclass reads a plain reference, so nothing is `from_raw`'d and
+/// there is no second owner to double-free if teardown edits change.
+static SUBCLASS_STATE: OnceLock<Arc<desktop::DesktopState>> = OnceLock::new();
+
 unsafe extern "system" fn fullscreen_subclass(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     _id: usize,
-    data: usize,
+    _data: usize,
 ) -> LRESULT {
+    let Some(state) = SUBCLASS_STATE.get() else {
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    };
     if msg == WM_NCDESTROY {
         let _ = RemoveWindowSubclass(hwnd, Some(fullscreen_subclass), _id);
-        let state = Arc::from_raw(data as *const desktop::DesktopState);
         state.notify_edge_watcher();
-        drop(state);
         return DefSubclassProc(hwnd, msg, wparam, lparam);
     }
-    let state = &*(data as *const desktop::DesktopState);
+    let state: &desktop::DesktopState = state;
     if msg == WM_WINDOWPOSCHANGING && state.fullscreen_transition.load(Ordering::Acquire) {
         let pos = &mut *(lparam.0 as *mut WINDOWPOS);
         let frame_only = (pos.flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE);
@@ -217,6 +253,7 @@ fn install_blocking(
             &mut token,
         )?;
         let request_blocker = Arc::clone(&blocker);
+        let request_app = window.app_handle().clone();
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let blocker = &request_blocker;
@@ -235,7 +272,12 @@ fn install_blocking(
                 // the rest of the session either.
                 static REQUEST_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
                     OnceLock::new();
-                let request_failed = |err: windows::core::Error| {
+                // Audit L-2: failing open silently for the whole session while
+                // the title bar still says "protected" is worse than a warning.
+                // Surface the first failure per session through the settings
+                // status line; keep failing open afterwards.
+                let app = request_app.clone();
+                let request_failed = move |err: windows::core::Error| {
                     let counter = REQUEST_FAILURES
                         .get_or_init(|| std::sync::atomic::AtomicU64::new(0));
                     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -243,6 +285,13 @@ fn install_blocking(
                         log_error!(
                             "WebResourceRequested inspection failed (failing open, failure #{count}): {err}"
                         );
+                    }
+                    if count == 1 {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.eval(
+                                "window.dispatchEvent(new CustomEvent('everglow-inspection-error', {detail:'Request inspection failed; ads may slip through. Please restart Everglow.'}))",
+                            );
+                        }
                     }
                 };
                 let request = match args.Request() {
@@ -289,13 +338,12 @@ fn install_blocking(
                 let blocked = match referer_header
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .and_then(|referer| url::Url::parse(referer).ok())
+                    .and_then(referer_classification)
                 {
-                    Some(source_url) => {
-                        let source_host = source_url.host_str().unwrap_or_default();
-                        let third_party = blocker::registered_domain_slice(source_host)
+                    Some((source_host, source_domain)) => {
+                        let third_party = source_domain.as_str()
                             != blocker::registered_domain_slice(url.host_str().unwrap_or_default());
-                        blocker.blocks_inspected(&uri, &url, source_host, third_party, kind)
+                        blocker.blocks_inspected(&uri, &url, &source_host, third_party, kind)
                     }
                     None => {
                         let document = document_source
@@ -360,6 +408,17 @@ fn install_blocking(
                 }
                 crash_blocker.save_stats();
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                    // A deterministic browser death (broken GPU driver, corrupt
+                    // profile) survives the restart every time because
+                    // `restart()` reuses argv and profile. Count deaths in a
+                    // persisted window and stop after 3 within 5 minutes,
+                    // telling the user to reinstall (which clears the profile)
+                    // instead of looping invisibly forever.
+                    if startup::note_browser_crash(&crash_app) {
+                        fatal_startup(
+                            "Everglow keeps crashing on startup. Please reinstall Everglow Desktop; reinstalling clears the saved browser profile.",
+                        );
+                    }
                     crash_app.restart();
                 } else {
                     startup::fail(&crash_app, "Everglow stopped responding. Please retry.");
@@ -391,7 +450,7 @@ fn install_blocking(
 /// running forever (no console in release, single-instance blocks relaunch,
 /// nothing triggers exit when `windows: []`). The log line may itself fail
 /// (e.g. the data folder could not be created), so the dialog is the trace.
-fn fatal_startup(detail: &str) -> ! {
+pub(crate) fn fatal_startup(detail: &str) -> ! {
     eprintln!("Everglow Desktop could not start: {detail}");
     diagnostics::record(&format!("Fatal startup: {detail}"));
     {
@@ -548,7 +607,7 @@ fn main() {
                 }
             }
         }
-        app.manage(startup::StartupState::new(target, profile.clone(), verify));
+        app.manage(startup::StartupState::new(target, profile.clone(), verify, data.clone()));
         if let Err(err) = startup::create(app.handle(), &profile, verify) {
             log_error!("Create startup window: {err}");
             // The fail screen needs the startup window itself, which is what
@@ -612,11 +671,15 @@ fn main() {
         };
         match window.hwnd() {
             Ok(hwnd) => {
-                let raw = Arc::into_raw(Arc::clone(&desktop_state)) as usize;
+                if SUBCLASS_STATE.set(Arc::clone(&desktop_state)).is_err() {
+                    // Already installed for this process (a second main
+                    // window): keep the first registration; the subclass
+                    // reads the shared static.
+                    log_error!("Fullscreen subclass state already registered");
+                }
                 unsafe {
-                    if !SetWindowSubclass(hwnd, Some(fullscreen_subclass), 1, raw).as_bool() {
+                    if !SetWindowSubclass(hwnd, Some(fullscreen_subclass), 1, 0).as_bool() {
                         log_error!("Install fullscreen window subclass failed (borderless-fullscreen fix inactive)");
-                        drop(Arc::from_raw(raw as *const desktop::DesktopState));
                     }
                 }
             }
@@ -807,7 +870,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::should_log_request_failure;
+    use super::{referer_classification, should_log_request_failure};
 
     #[test]
     fn request_failure_logging_is_throttled_but_not_once_ever() {
@@ -822,5 +885,21 @@ mod tests {
         for count in [10_000, 20_000, 1_000_000] {
             assert!(should_log_request_failure(count), "count {count} must log");
         }
+    }
+
+    #[test]
+    fn referer_classification_caches_the_page_url() {
+        let first = referer_classification("https://video.example.test/watch?id=1").unwrap();
+        assert_eq!(first.0, "video.example.test");
+        assert_eq!(first.1, "example.test");
+        // Same referer again: identical result (cache hit path).
+        let again = referer_classification("https://video.example.test/watch?id=1").unwrap();
+        assert_eq!(first, again);
+        // A different page replaces the cache entry.
+        let other = referer_classification("https://other.example.org/").unwrap();
+        assert_eq!(other.0, "other.example.org");
+        // Unparseable referers stay unparseable (third-party fallback).
+        assert!(referer_classification("not a url").is_none());
+        assert!(referer_classification("").is_none());
     }
 }

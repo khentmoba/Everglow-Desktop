@@ -308,7 +308,7 @@ fn prune_stale_snapshots(cache: &Path) {
     }
 }
 
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -390,8 +390,12 @@ fn read_cached_text(cache: &Path) -> Option<String> {
 }
 
 fn save_meta(cache: &Path, meta: &RefreshMeta) {
+    // A failed validators write is benign (the next launch re-downloads),
+    // but a permanently failing disk must leave a trace in the log.
     if let Ok(bytes) = serde_json::to_vec(meta) {
-        let _ = write_bytes_atomic(&meta_path(cache), &bytes);
+        if let Err(err) = write_bytes_atomic(&meta_path(cache), &bytes) {
+            log_error!("Save adblock validators: {err}");
+        }
     }
 }
 

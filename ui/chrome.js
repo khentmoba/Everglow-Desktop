@@ -588,6 +588,10 @@
     window.addEventListener('everglow-open-update', () => openUpdateDialog());
     let pinned = false;
     let updateAction = 'check';
+    // Set when an update becomes `ready` while the menu is open or the
+    // window is fullscreen, so the auto-open isn't permanently skipped
+    // (audit L-7); cleared as soon as the dialog opens or a newer phase arrives.
+    let pendingReady = false;
     let menuOpen = false;
     let findOpen = false;
     let atEdge = false;
@@ -679,6 +683,7 @@
       open();
       menuBtn.focus();
       scheduleHide();
+      maybeOpenPendingUpdate();
     });
     settings.addEventListener('change', event => {
       if (event.target.matches('input')) send(`settings:${event.target.name}`);
@@ -703,12 +708,14 @@
       scheduleHide();
       if (menuOpen && !root.contains(event.relatedTarget)) {
         closeMenu();
+        maybeOpenPendingUpdate();
       }
     });
 
     window.addEventListener('pointerdown', event => {
       if (menuOpen && !event.composedPath().includes(host)) {
         closeMenu();
+        maybeOpenPendingUpdate();
       }
     }, true);
 
@@ -782,11 +789,14 @@
     let downloadTimer;
     window.addEventListener('everglow-download-state', event => {
       const status = root.querySelector('.status');
+      // A permanent inspection warning (everglow-inspection-error) outranks
+      // download chatter: don't clobber it or blank it after 6s.
+      if (status.dataset.permanent) return;
       status.textContent = event.detail.state === 'completed'
         ? `Downloaded ${event.detail.filename}`
         : `Download failed: ${event.detail.filename}`;
       clearTimeout(downloadTimer);
-      downloadTimer = setTimeout(() => { status.textContent = ''; }, 6000);
+      downloadTimer = setTimeout(() => { if (!status.dataset.permanent) status.textContent = ''; }, 6000);
     });
     const applyUpdate = update => {
       if (!update) return;
@@ -801,26 +811,55 @@
       status.textContent = update.message;
       status.hidden = !update.message;
 
+      // Only a completed, user-initiated download announces itself by
+      // opening the dialog; a background `available` check just sets the
+      // dot/label so a modal never steals focus over playback on first
+      // sight of a new release. Dismissal is per version, not per phase.
       if (updateDialog.open) {
         renderUpdatePrompt(update);
-      } else if (update.phase === 'ready' && !host.hasAttribute('fullscreen') && !menuOpen) {
-        // Only a completed, user-initiated download announces itself by
-        // opening the dialog; a background `available` check just sets the
-        // dot/label so a modal never steals focus over playback on first
-        // sight of a new release. Dismissal is per version, not per phase.
-        if (update.version && dismissedUpdateKey !== update.version) {
-          openUpdateDialog();
+        pendingReady = false;
+      } else if (update.phase === 'ready') {
+        // Remember a `ready` that arrives while the menu is open or the
+        // window is fullscreen; the dismissal/fullscreen-exit paths retry
+        // via `maybeOpenPendingUpdate` (audit L-7). A non-`ready` phase
+        // for the same version does not clear the deferral.
+        if (!(update.version && dismissedUpdateKey === update.version)) {
+          pendingReady = true;
         }
+        maybeOpenPendingUpdate();
       }
     };
 
+    // Open the update dialog for a completed download whose auto-open was
+    // deferred (menu open / fullscreen) once the blocking state clears.
+    function maybeOpenPendingUpdate() {
+      if (!pendingReady || host.hasAttribute('fullscreen') || menuOpen || updateDialog.open) return;
+      if (currentUpdate?.version && dismissedUpdateKey === currentUpdate.version) {
+        pendingReady = false;
+        return;
+      }
+      pendingReady = false;
+      openUpdateDialog();
+    }
+
     window.addEventListener('everglow-update-state', event => applyUpdate(event.detail));
+    // Audit L-2/D6: a session-long fail-open must not present as
+    // "protected". Route the warning to the visible status line (not only
+    // the settings dialog's feedback) and keep it until dismissed by a
+    // newer status message, so it cannot be silently overwritten.
+    window.addEventListener('everglow-inspection-error', event => {
+      const status = root.querySelector('.status');
+      status.textContent = event.detail;
+      status.dataset.permanent = 'true';
+    });
     window.addEventListener('everglow-window-state', event => {
       host.toggleAttribute('fullscreen', event.detail.fullscreen);
       if (event.detail.fullscreen) {
         if (settings.open) settings.close();
         if (updateDialog.open) updateDialog.close();
         hide();
+      } else {
+        maybeOpenPendingUpdate();
       }
       if (event.detail.preferences) {
         pinned = event.detail.preferences.alwaysShowTitlebar;
@@ -841,7 +880,11 @@
       const label = event.detail.maximized ? 'Restore' : 'Maximize';
       maximize.setAttribute('aria-label', label);
       maximize.title = label;
-      root.querySelector('.status').textContent = event.detail.title?.replace(/^Everglow Desktop\s*[—-]?\s*/, '') || '';
+      // The inspection-failure warning stays until a newer title arrives
+      // (window-title sync), so a fail-open session never reads "protected".
+      const statusEl = root.querySelector('.status');
+      statusEl.textContent = event.detail.title?.replace(/^Everglow Desktop\s*[—-]?\s*/, '') || '';
+      delete statusEl.dataset.permanent;
 
       const isAdblock = event.detail.adblock !== undefined
         ? event.detail.adblock

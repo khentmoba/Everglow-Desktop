@@ -13,6 +13,9 @@ const MAX_DETAIL_CHARS: usize = 240;
 struct Log {
     path: PathBuf,
     last: Option<String>,
+    /// `true` once the current oversized-file rotation has been attempted and
+    /// failed, so a locked log doesn't retry the rename on every record.
+    rotation_failed: bool,
 }
 
 static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
@@ -24,7 +27,11 @@ macro_rules! log_error {
 }
 
 pub fn init(path: PathBuf) {
-    let _ = LOG.set(Mutex::new(Log { path, last: None }));
+    let _ = LOG.set(Mutex::new(Log {
+        path,
+        last: None,
+        rotation_failed: false,
+    }));
 }
 
 pub fn record(message: &str) {
@@ -50,7 +57,27 @@ fn record_into(log: &mut Log, message: &str) {
         .collect();
     log.last = Some(single_line.chars().take(MAX_DETAIL_CHARS).collect());
     if fs::metadata(&log.path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
-        let _ = fs::rename(&log.path, log.path.with_extension("log.1"));
+        match fs::rename(&log.path, log.path.with_extension("log.1")) {
+            Ok(()) => log.rotation_failed = false,
+            Err(err) => {
+                // The rename fails when the log is held open (editor/tail,
+                // AV scanning). Previously the error was swallowed and every
+                // later record re-failed the rename and kept appending past
+                // the cap. Fall back to truncating in place once; if the
+                // file is genuinely unwritable that fails too, so remember
+                // the attempt and stop retrying until a record fits again.
+                if !log.rotation_failed {
+                    log.rotation_failed = true;
+                    eprintln!("Log rotation failed ({err}); truncating in place");
+                    let _ = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&log.path);
+                }
+            }
+        }
+    } else {
+        log.rotation_failed = false;
     }
     let _ = OpenOptions::new()
         .create(true)
@@ -131,6 +158,7 @@ mod tests {
         let mut log = Log {
             path: path.clone(),
             last: None,
+            rotation_failed: false,
         };
         record_into(&mut log, "after rotation");
         assert!(rotated.exists(), "oversized log rotated to .log.1");
@@ -156,6 +184,7 @@ mod tests {
         let mutex = Mutex::new(Log {
             path: path.clone(),
             last: None,
+            rotation_failed: false,
         });
         // Poison the mutex: panic while holding it.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

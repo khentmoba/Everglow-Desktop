@@ -172,45 +172,60 @@ fn verify_downloads_dir(fallback_dir: &Path) -> PathBuf {
         .join("downloads")
 }
 
-/// Modal save dialog owned by the Everglow window. `None` means the user cancelled
-/// (or the dialog could not be shown, which is logged).
-fn prompt_save_path(owner: HWND, filename: &str) -> Option<PathBuf> {
+/// Outcome of the modal save dialog. A dialog-layer failure used to look
+/// exactly like a user cancel, so the download died silently with no
+/// feedback; the caller now reports `Failed` through the status line.
+enum SavePath {
+    Path(PathBuf),
+    Cancelled,
+    Failed,
+}
+
+/// Modal save dialog owned by the Everglow window.
+fn prompt_save_path(owner: HWND, filename: &str) -> SavePath {
     unsafe {
         let dialog: IFileSaveDialog =
             match CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) {
                 Ok(dialog) => dialog,
                 Err(err) => {
                     log_error!("Download save dialog: {err}");
-                    return None;
+                    return SavePath::Failed;
                 }
             };
         if let Err(err) = dialog.SetFileName(&HSTRING::from(filename)) {
             log_error!("Download save dialog filename: {err}");
-            return None;
+            return SavePath::Failed;
         }
         if let Err(err) = dialog.SetTitle(&HSTRING::from("Save download")) {
             log_error!("Download save dialog title: {err}");
-            return None;
+            return SavePath::Failed;
         }
         // Without FOS_OVERWRITEPROMPT the default dialog silently confirms
         // overwriting an existing file the user picked.
         if let Err(err) = dialog.SetOptions(FOS_OVERWRITEPROMPT) {
             log_error!("Download save dialog options: {err}");
-            return None;
+            return SavePath::Failed;
         }
         match dialog.Show(Some(owner)) {
             Ok(()) => {}
             Err(err) => {
                 // 0x800704C7 is ERROR_OPERATION_ABORTED: the user pressed Cancel.
-                if err.code().0 != 0x8007_04C7_u32 as i32 {
-                    log_error!("Download save dialog: {err}");
+                if err.code().0 == 0x8007_04C7_u32 as i32 {
+                    return SavePath::Cancelled;
                 }
-                return None;
+                log_error!("Download save dialog: {err}");
+                return SavePath::Failed;
             }
         }
-        let item = dialog.GetResult().ok()?;
-        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        Some(PathBuf::from(take_pwstr(path)))
+        let Some(item) = dialog.GetResult().ok() else {
+            log_error!("Download save dialog: no result item");
+            return SavePath::Failed;
+        };
+        let Some(path) = item.GetDisplayName(SIGDN_FILESYSPATH).ok() else {
+            log_error!("Download save dialog: no file path in result");
+            return SavePath::Failed;
+        };
+        SavePath::Path(PathBuf::from(take_pwstr(path)))
     }
 }
 
@@ -269,8 +284,16 @@ pub fn install(
                 } else {
                     let owner = window.hwnd().unwrap_or(HWND(std::ptr::null_mut()));
                     match prompt_save_path(owner, &filename) {
-                        Some(path) => path,
-                        None => {
+                        SavePath::Path(path) => path,
+                        SavePath::Cancelled => {
+                            args.SetCancel(true)?;
+                            args.SetHandled(true)?;
+                            return Ok(());
+                        }
+                        SavePath::Failed => {
+                            // The dialog itself broke: cancel the download but
+                            // tell the user, or the click just vanishes.
+                            notify(&window, "interrupted", &filename);
                             args.SetCancel(true)?;
                             args.SetHandled(true)?;
                             return Ok(());
