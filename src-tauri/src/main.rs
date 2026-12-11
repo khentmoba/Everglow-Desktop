@@ -204,10 +204,15 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
     // title bar hides it visually); detach it only in fullscreen so it
     // cannot appear above the video, and restore it on exit.
     if result.is_ok() {
+        // Audit L-2: a failed menu detach/restore otherwise fails silently
+        // (menu above the video, or never restored); log it like every
+        // other failure instead of `let _ =`.
         if fullscreen {
-            let _ = window.hide_menu();
-        } else {
-            let _ = window.show_menu();
+            if let Err(error) = window.hide_menu() {
+                log_error!("Hide native menu on fullscreen: {error}");
+            }
+        } else if let Err(error) = window.show_menu() {
+            log_error!("Restore native menu on fullscreen exit: {error}");
         }
     }
     if result.is_err() {
@@ -228,8 +233,14 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
     }
     result?;
     if !fullscreen {
-        let _ = window
-            .eval("if (document.fullscreenElement) document.exitFullscreen().catch(() => {})");
+        // Review D4: route this swallowed eval through the throttled logger
+        // like every other converted site (page usually gone, so low
+        // impact, but it still left no trace).
+        if let Err(error) =
+            window.eval("if (document.fullscreenElement) document.exitFullscreen().catch(() => {})")
+        {
+            crate::diagnostics::log_eval_failure("exit-fullscreen eval", &error);
+        }
         if state.preferences().always_on_top {
             if let Err(error) = window.set_always_on_top(true) {
                 log_error!("Reapply always on top: {error}");
@@ -239,18 +250,35 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
     chrome::sync_window(window)
 }
 
+/// Map a WebView2 resource context onto the adblock crate's request-type
+/// strings (see `cpt_match_type` in adblock-0.12: `"document"` →
+/// Document, `"csp_report"` → Csp, `"media"` → Media, unknown → Other).
+///
+/// Audit M-1: `DOCUMENT` is the main-frame document context (there is no
+/// subdocument constant in WebView2), so it must be `"document"` — the old
+/// `"subdocument"` mapping meant `$document`-scoped rules never fired on
+/// real documents while `$subdocument` rules could fire on the top page.
+/// Text tracks are media, CSP reports are `csp_report`; the remaining
+/// contexts (event-source, manifest, signed-exchange, other) have no
+/// adblock-crate type and stay `"other"` (crate limitation, not a mapping
+/// gap). No WebView2 context maps to subdocument: embedded frames surface
+/// as DOCUMENT too, so first-party iframes are classified as documents —
+/// matching the native layer's real behavior for the blocker.
 fn request_kind(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
     match context {
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK => {
+            "media"
+        }
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
         | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp_report",
         _ => "other",
     }
 }
@@ -645,12 +673,22 @@ fn main() {
     // entirely — CI builds debug for the E2E suite, so nothing there
     // changes, while a shipped exe can no longer be launched into debug
     // mode by argv alone.
+    // Audit L-3: even in debug builds, the argv flag alone binds a
+    // localhost CDP port and remaps a host, reachable by any same-user
+    // local process. Require the existing EVERGLOW_VERIFY_DATA_DIR
+    // convention as a second, env-only gate so a chance `--verify`
+    // argument (or a shortcut carrying one) cannot expose the debugging
+    // port on its own. Test launches already set the env var (see
+    // scripts/test-desktop.mjs and scripts/verify-live.mjs).
     #[cfg(debug_assertions)]
-    let verify_live = std::env::args().any(|arg| arg == "--verify-live");
+    let verify_live = std::env::args().any(|arg| arg == "--verify-live")
+        && std::env::var_os("EVERGLOW_VERIFY_DATA_DIR").is_some();
     #[cfg(not(debug_assertions))]
     let verify_live = false;
     #[cfg(debug_assertions)]
-    let verify = verify_live || std::env::args().any(|arg| arg == "--verify");
+    let verify = verify_live
+        || (std::env::args().any(|arg| arg == "--verify")
+            && std::env::var_os("EVERGLOW_VERIFY_DATA_DIR").is_some());
     #[cfg(not(debug_assertions))]
     let verify = false;
     let mut context = tauri::generate_context!();
@@ -669,9 +707,17 @@ fn main() {
     .plugin(tauri_plugin_single_instance::init(|app, _, _| {
         let label = if app.try_state::<startup::StartupState>().is_some_and(|state| state.is_ready()) { "main" } else { "startup" };
         if let Some(window) = app.get_webview_window(label) {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+            // Audit L-2: a second launch that silently fails to raise the
+            // window looks like a hang; log each failed step.
+            if let Err(error) = window.unminimize() {
+                log_error!("Second-instance unminimize: {error}");
+            }
+            if let Err(error) = window.show() {
+                log_error!("Second-instance show: {error}");
+            }
+            if let Err(error) = window.set_focus() {
+                log_error!("Second-instance focus: {error}");
+            }
         }
     }))
     .plugin(tauri_plugin_updater::Builder::new().build())
@@ -762,7 +808,21 @@ fn main() {
             }
         };
         let extension_path = if cfg!(debug_assertions) {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ubol")
+            // Audit L-6: CARGO_MANIFEST_DIR is baked to the build machine, so
+            // a debug exe tested on another machine/checkout (DESKTOP_EXE)
+            // failed extension load. Prefer the exe-relative sibling
+            // (target/debug/vendor/ubol, or a copied repo layout) when it
+            // exists; fall back to the baked manifest path for the normal
+            // in-repo debug build.
+            let manifest_path =
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ubol");
+            let exe_relative = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("vendor/ubol")));
+            match exe_relative {
+                Some(candidate) if candidate.is_dir() => candidate,
+                _ => manifest_path,
+            }
         } else {
             match app.path().resource_dir() {
                 Ok(dir) => dir.join("ubol"),
@@ -1001,7 +1061,81 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_log_request_failure, with_referer_classification};
+    use super::{request_kind, should_log_request_failure, with_referer_classification};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    };
+
+    #[test]
+    fn request_kind_maps_webview2_contexts_to_adblock_types() {
+        // Audit M-1: DOCUMENT is the main-frame document context (WebView2
+        // has no subdocument constant), so it must map to "document" for
+        // $document/$subdocument rules to classify correctly; text tracks
+        // are media; CSP reports are csp_report. adblock 0.12 maps unknown
+        // strings to Other, so unmapped contexts stay "other".
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT),
+            "document"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT),
+            "script"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET),
+            "stylesheet"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE),
+            "image"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA),
+            "media"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK),
+            "media"
+        );
+        assert_eq!(request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT), "font");
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST),
+            "xmlhttprequest"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH),
+            "xmlhttprequest"
+        );
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET),
+            "websocket"
+        );
+        assert_eq!(request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING), "ping");
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT),
+            "csp_report"
+        );
+        // Unmapped contexts (event-source, manifest, signed-exchange,
+        // other, all) stay "other" — the adblock crate has no type for them.
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER),
+            "other"
+        );
+        assert_eq!(request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL), "other");
+        assert_eq!(
+            request_kind(COREWEBVIEW2_WEB_RESOURCE_CONTEXT(99)),
+            "other",
+            "unknown numeric context must fall through to other"
+        );
+    }
 
     #[test]
     fn request_failure_logging_is_throttled_but_not_once_ever() {

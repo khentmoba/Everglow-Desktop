@@ -598,8 +598,13 @@ Section WebView2
   ${If} $4 == ""
     ; Webview2 installation
     ;
-    ; Skip if updating
-    ${If} $UpdateMode <> 1
+    ; Audit L-5: the old $UpdateMode skip assumed a missing-runtime update
+    ; carried a healthy runtime, but a runtime removed/corrupt since the
+    ; last install made an in-app update copy the app without ever
+    ; reinstalling the runtime the app then needs to start. Installing is
+    ; idempotent for an already-present runtime (this branch only runs
+    ; when the registry probes above found no pv), so the guard is gone:
+    ; the body below always runs in the missing-runtime case.
       !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
         Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         DetailPrint "$(webview2Downloading)"
@@ -644,7 +649,6 @@ Section WebView2
           Abort "$(webview2AbortError)"
         ${EndIf}
       webview2_done:
-    ${EndIf}
   ${Else}
     !if "${MINIMUMWEBVIEW2VERSION}" != ""
       ${VersionCompare} "${MINIMUMWEBVIEW2VERSION}" "$4" $R0

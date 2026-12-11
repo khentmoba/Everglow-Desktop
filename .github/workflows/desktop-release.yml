@@ -63,12 +63,43 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
-      # Same gates as desktop-checks.yml: a tag pushed from a commit that
-      # never had a green PR must not ship unlinted/un-audited.
       - name: Lint
         run: |
           cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
           cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - run: node --check ui/chrome.js
+      - run: node --check ui/startup.js
+      - run: node scripts/audit-bundle.mjs --check
+      # Audit M-3: the release job must mirror the PR gates it claims to
+      # ("a tag pushed from a commit that never had a green PR must not
+      # ship unlinted/un-audited"). Build the debug app and run the native
+      # WebView2 verification here too, so a tag cannot ship E2E-unproven.
+      - name: Build debug desktop app
+        run: cargo build --manifest-path src-tauri/Cargo.toml
+      - name: Run WebView2 verification suite
+        run: npm test
+        env:
+          EVERGLOW_EVIDENCE_DIR: ${{ runner.temp }}/everglow-evidence
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-verification-evidence
+          path: ${{ runner.temp }}/everglow-evidence
+          if-no-files-found: ignore
+      - name: Build isolated Windows installer
+        run: npm run build -- --config scripts/installer-test.json
+      - name: Test fresh install, upgrade, repair and downgrade protection
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($installer.Count -ne 1) { throw 'Expected one test installer' }
+          ./scripts/test-installer.ps1 -Installer $installer[0].FullName
+          # Review D2: the test installer must not linger in bundle/nsis/ —
+          # the publish step below counts *-setup.exe there and expects
+          # exactly one (the release installer tauri-action adds).
+          Remove-Item -LiteralPath $installer[0].FullName -Force
+          if (Test-Path -LiteralPath $installer[0].FullName) { throw 'Test installer cleanup failed' }
       # Pinned: cargo-audit 0.21.x cannot parse CVSS 4.0 advisories in the
       # RustSec DB and fails the whole job; 0.22.0 (cvss 2.2) handles them.
       # `cargo install` (not taiki-e/install-action's binstall fallback,

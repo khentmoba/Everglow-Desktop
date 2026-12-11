@@ -42,6 +42,30 @@ macro_rules! log_error {
     };
 }
 
+/// Throttle policy for best-effort UI/event eval failures (audit L-2):
+/// first failure and then every 100th — a failed settings/status event
+/// must leave a trace in desktop.log, but a broken page must not spam the
+/// log on every interaction. Pure so the policy is unit-testable.
+fn should_log_eval_failure(count: u64) -> bool {
+    count == 1 || count.is_multiple_of(100)
+}
+
+/// Shared throttled counter for `window.eval` / menu-item failures that
+/// previously used `let _ =` (audit L-2). Each distinct site passes its own
+/// context label; `count` advances across all sites so a persistently
+/// broken page cannot spam, while the first failure still logs.
+static EVAL_FAILURES: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+
+pub fn log_eval_failure(context: &str, error: &(dyn std::fmt::Display + Send + Sync)) {
+    let counter = EVAL_FAILURES.get_or_init(|| std::sync::atomic::AtomicU64::new(0));
+    let count = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if should_log_eval_failure(count) {
+        record(&format!(
+            "UI event eval failed ({context}, #{count}): {error}"
+        ));
+    }
+}
+
 pub fn init(path: PathBuf) {
     let bytes_written = std::fs::metadata(&path).map_or(0, |meta| meta.len());
     let _ = LOG.set(Mutex::new(Log {
@@ -277,7 +301,10 @@ pub fn log_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_timestamp, record_into, Log, MAX_LOG_BYTES, ROTATION_RETRY_RECORDS};
+    use super::{
+        format_timestamp, record_into, should_log_eval_failure, Log, MAX_LOG_BYTES,
+        ROTATION_RETRY_RECORDS,
+    };
     use std::path::PathBuf;
 
     fn test_log(path: PathBuf, bytes_written: u64) -> Log {
@@ -288,6 +315,21 @@ mod tests {
             bytes_written,
             rotation_failed_records: 0,
             write_failures: 0,
+        }
+    }
+
+    #[test]
+    fn eval_failure_logging_is_throttled_but_not_once_ever() {
+        // Audit L-2: first failure always logs; then only every 100th.
+        assert!(should_log_eval_failure(1));
+        for count in [2, 3, 99, 101, 199] {
+            assert!(
+                !should_log_eval_failure(count),
+                "count {count} must stay silent"
+            );
+        }
+        for count in [100, 200, 10_000] {
+            assert!(should_log_eval_failure(count), "count {count} must log");
         }
     }
 

@@ -481,13 +481,26 @@ where
                                             // to reality. Only the reload stays
                                             // generation-gated (a stale success
                                             // must not reload over a newer toggle).
-                                            EXTENSION_ENABLED
-                                                .store(target_enabled, Ordering::Release);
+                                            // Audit L-1: two in-flight Enables
+                                            // have no completion order, so an
+                                            // older toggle landing last recorded
+                                            // a stale confirmed state and left
+                                            // blocker/checkmark desynced from
+                                            // the extension. If this completion
+                                            // is not the newest toggle, do not
+                                            // let its (possibly stale) state
+                                            // become the confirmed state — the
+                                            // newest toggle's Enable result is
+                                            // the truth. Its unconditional-store
+                                            // reasoning is preserved for the
+                                            // newest completion.
                                             if TOGGLE_GENERATION.load(Ordering::Acquire)
                                                 != generation
                                             {
                                                 return Ok(());
                                             }
+                                            EXTENSION_ENABLED
+                                                .store(target_enabled, Ordering::Release);
                                             if let Err(err) = window.reload() {
                                                 log_error!("Reload after adblock toggle: {err}");
                                             }

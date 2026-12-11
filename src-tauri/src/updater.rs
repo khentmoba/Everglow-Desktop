@@ -152,7 +152,13 @@ fn publish<R: Runtime>(
 pub fn check_for_updates<R: Runtime>(app: &AppHandle<R>, interactive: bool) {
     if interactive {
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.eval("window.dispatchEvent(new Event('everglow-open-update'))");
+            // Audit L-2: a lost open-update event left the dialog silently
+            // unopened; log it (throttled) instead of `let _ =`.
+            if let Err(error) =
+                window.eval("window.dispatchEvent(new Event('everglow-open-update'))")
+            {
+                crate::diagnostics::log_eval_failure("open-update event", &error);
+            }
         }
     }
     // Audit F6: a silent background check must not publish an error phase

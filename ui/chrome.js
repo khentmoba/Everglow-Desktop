@@ -763,14 +763,21 @@
     });
 
     dropdown.addEventListener('keydown', event => {
-      const items = Array.from(dropdown.querySelectorAll('.menu-item'));
+      // Audit L-8: skip disabled items while navigating. A disabled button
+      // ignores .focus(), so landing on the inert update row dead-stopped
+      // arrow navigation; the native click handler already no-ops for
+      // those phases, so skipping is behavior-preserving.
+      const isEnabled = item => !item.disabled && item.getAttribute('aria-disabled') !== 'true';
+      const items = Array.from(dropdown.querySelectorAll('.menu-item')).filter(isEnabled);
+      if (!items.length) return;
       const index = items.indexOf(root.activeElement);
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        items[(index + 1) % items.length]?.focus();
+        // From a disabled row (index -1) start at the first enabled item.
+        items[index < 0 ? 0 : (index + 1) % items.length]?.focus();
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
-        items[(index - 1 + items.length) % items.length]?.focus();
+        items[index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length]?.focus();
       } else if (event.key === 'Home') {
         event.preventDefault();
         items[0]?.focus();
@@ -937,9 +944,15 @@
         // item carries no accelerator now — two handlers for one chord
         // would double-toggle). Sending menu:adblock routes through the
         // same Action::Adblock path as the menu item.
+        // Audit M-2: a held key auto-repeats keydown; without the guard each
+        // repeat toggles adblock and reloads the page (final state random).
+        if (event.repeat) return;
         event.preventDefault();
         send('menu:adblock');
       } else if (event.ctrlKey && event.shiftKey && event.code === 'KeyM') {
+        // Audit M-2: same repeat guard — reopening on every repeat is
+        // harmless today but refocuses the menu button each time.
+        if (event.repeat) return;
         event.preventDefault();
         previousFocus = document.activeElement;
         open();

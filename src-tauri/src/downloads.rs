@@ -17,7 +17,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-        UI::Shell::{FileSaveDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH},
+        UI::Shell::{
+            FOLDERID_Downloads, FileSaveDialog, IFileSaveDialog, IShellItem, SHGetKnownFolderItem,
+            FOS_OVERWRITEPROMPT, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+        },
     },
 };
 
@@ -239,6 +242,20 @@ fn prompt_save_path(owner: HWND, filename: &str) -> SavePath {
         if let Err(err) = dialog.SetOptions(FOS_OVERWRITEPROMPT) {
             log_error!("Download save dialog options: {err}");
             return SavePath::Failed;
+        }
+        // Audit L-9: without a default folder the dialog opens wherever the
+        // common-dialog default points (process cwd / install dir). Point it
+        // at the user's Downloads folder; a lookup failure just keeps the
+        // shell default instead of failing the download.
+        match SHGetKnownFolderItem::<IShellItem>(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+            Ok(downloads_folder) => {
+                if let Err(err) = dialog.SetDefaultFolder(&downloads_folder) {
+                    log_error!("Download save dialog default folder: {err}");
+                }
+            }
+            Err(err) => {
+                log_error!("Download save dialog downloads folder: {err}");
+            }
         }
         match dialog.Show(Some(owner)) {
             Ok(()) => {}
