@@ -6,6 +6,11 @@ import assert from 'node:assert/strict';
 const debugPort = Number(process.env.EVERGLOW_VERIFY_DEBUG_PORT || 18766);
 const exePath = resolve(process.env.DESKTOP_EXE || 'src-tauri/target/debug/everglow-desktop.exe');
 assert(existsSync(exePath), `desktop exe is missing: ${exePath} (set DESKTOP_EXE or build first)`);
+// Audit L-3: --verify-live now also requires EVERGLOW_VERIFY_DATA_DIR so the
+// argv flag alone cannot expose the debug port. Use an isolated temp dir
+// (a live profile still needs a writable data dir).
+const verifyDataDir = process.env.EVERGLOW_VERIFY_DATA_DIR || mkdtempSync(resolve(tmpdir(), 'everglow-verify-live-'));
+mkdirSync(verifyDataDir, { recursive: true });
 // Same guard as test-desktop.mjs: a leftover --verify-live process from a
 // killed manual run would answer on this port and get tested instead of the
 // one spawned below. Poll until connection-refused (bounded) before spawning.
@@ -17,7 +22,7 @@ async function waitForDebuggerExit() {
   assert.fail(`Verification debug port ${debugPort} is still in use`);
 }
 await waitForDebuggerExit();
-const child = spawn(exePath, ['--verify-live'], { stdio: 'inherit' });
+const child = spawn(exePath, ['--verify-live'], { stdio: 'inherit', env: { ...process.env, EVERGLOW_VERIFY_DATA_DIR: verifyDataDir } });
 // A spawn failure (missing DLL, AV block) must surface as a clean assertion
 // failure after cleanup, not as an unhandled 'error' event crash.
 let spawnError = null;

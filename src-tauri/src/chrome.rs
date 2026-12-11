@@ -312,13 +312,16 @@ pub fn watch_top_edge(window: &WebviewWindow) {
                 }
             }
             let stationary = now.duration_since(stationary_since) >= STATIONARY_STRETCH;
-            let wait = if reading.parked {
+            let base_wait = if reading.parked {
                 PARKED_POLL
             } else if stationary || !reading.over_window {
                 FAR_POLL
             } else {
                 NEAR_POLL
-            } * backoff as u32;
+            };
+            // Audit L-4: cap the total wait before the backoff multiplier
+            // can park the watcher (~34 min at PARKED_POLL × 1024).
+            let wait = (base_wait * backoff as u32).min(std::time::Duration::from_secs(5));
             desktop.wait_edge_watcher(wait);
         }
     });
@@ -424,24 +427,42 @@ pub fn install(
                                                 // diagnosable, so record it here.
                                                 log_error!("Always-on-top rollback: {rollback_error}");
                                             }
-                                            let _ = toggle_window_inner.eval(
+                                            // Audit L-2: previously `let _ =`;
+                                            // log throttled so a lost error event
+                                            // leaves a trace in desktop.log.
+                                            if let Err(error) = toggle_window_inner.eval(
                                                 "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update Always on top. Please try again.'}))",
-                                            );
+                                            ) {
+                                                crate::diagnostics::log_eval_failure(
+                                                    "always-on-top error event",
+                                                    &error,
+                                                );
+                                            }
                                         }
                                     } else if matches!(
                                         setting,
                                         crate::desktop::Setting::HardwareAcceleration
                                     ) {
-                                        let _ = toggle_window_inner.eval(
+                                        if let Err(error) = toggle_window_inner.eval(
                                             "window.dispatchEvent(new CustomEvent('everglow-settings-status', {detail:'Restart Everglow to apply hardware acceleration changes.'}))",
-                                        );
+                                        ) {
+                                            crate::diagnostics::log_eval_failure(
+                                                "hardware-acceleration status event",
+                                                &error,
+                                            );
+                                        }
                                     }
                                 }
                                 Ok(Err(error)) => {
                                     log_error!("Save desktop settings: {error}");
-                                    let _ = toggle_window_inner.eval(
+                                    if let Err(eval_error) = toggle_window_inner.eval(
                                         "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not save settings. Please try again.'}))",
-                                    );
+                                    ) {
+                                        crate::diagnostics::log_eval_failure(
+                                            "settings-save error event",
+                                            &eval_error,
+                                        );
+                                    }
                                 }
                                 Err(error) => {
                                     log_error!("Settings toggle task failed: {error}");

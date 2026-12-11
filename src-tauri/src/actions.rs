@@ -83,11 +83,21 @@ pub fn run(
             // confirmed state rather than this toggle's intermediate intent.
             let rollback = |window: &WebviewWindow, controls: &Controls, previous: bool| {
                 controls.blocker.enabled.store(previous, Ordering::Relaxed);
-                let _ = controls.adblock.set_checked(previous);
-                let _ = chrome::set_title(window, if previous { PROTECTED } else { PAUSED });
-                let _ = window.eval(
+                // Audit L-2: a failed rollback step otherwise leaves the
+                // checkmark/title telling the opposite story with no trace.
+                if let Err(error) = controls.adblock.set_checked(previous) {
+                    crate::diagnostics::log_eval_failure("adblock rollback checkmark", &error);
+                }
+                if let Err(error) =
+                    chrome::set_title(window, if previous { PROTECTED } else { PAUSED })
+                {
+                    crate::diagnostics::log_eval_failure("adblock rollback title", &error);
+                }
+                if let Err(error) = window.eval(
                     "window.dispatchEvent(new CustomEvent('everglow-settings-error', {detail:'Could not update adblock. Please try again.'}))",
-                );
+                ) {
+                    crate::diagnostics::log_eval_failure("adblock rollback event", &error);
+                }
             };
             let applied = controls
                 .adblock
