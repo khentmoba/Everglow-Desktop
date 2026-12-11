@@ -194,7 +194,7 @@ try {
     return { captionVisible: !!host?.hasAttribute('open') && getComputedStyle(host).display !== 'none', opacity: Number(style?.opacity), transform: style?.transform, height: innerHeight, fullscreen: host?.hasAttribute('fullscreen'), hover: host?.matches(':hover'), focus: host?.shadowRoot.activeElement?.outerHTML, focusVisible: host?.shadowRoot.activeElement?.matches(':focus-visible'), pinned: host?.shadowRoot.querySelector('[name=titlebar]').checked };
   })()`);
   await movePointer('Content');
-  assert.equal(nativeWindow().menuVisible, false, 'Native menu stays hidden');
+  assert.equal(nativeWindow().menuVisible, true, 'Native menu stays attached (frameless window never paints it; fullscreen detaches it)');
   const initialChrome = await chromeState();
   assert.equal(initialChrome.captionVisible, false, 'Title bar starts hidden: ' + JSON.stringify(initialChrome));
   for (let n = 0; n < 2; n++) {
@@ -429,7 +429,7 @@ try {
   await evaluate('document.exitFullscreen().then(()=>true)');
   assert(await until(() => evaluate('!document.fullscreenElement')), 'DOM fullscreen must exit');
   assert.equal(windowState().maximized, true, 'Leaving fullscreen restores the maximized window');
-  assert.equal(nativeWindow().menuVisible, false, 'Leaving fullscreen keeps the native menu hidden');
+  assert.equal(nativeWindow().menuVisible, true, 'Leaving fullscreen re-attaches the native menu');
   assert.deepEqual(await evaluate('window.__fsResizeLog'), [maximizedViewport], 'Maximized fullscreen exit must resize directly back to the maximized work area in a single step');
   assert.deepEqual(await evaluate('window.__fsStateLog'), [{ fullscreen: false, maximized: true }], 'Maximized fullscreen exit must emit a single non-fullscreen maximized state');
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
@@ -445,7 +445,7 @@ try {
     await evaluate('window.__fsResizeLog = []; true');
     await evaluate('document.exitFullscreen().then(()=>true)');
     assert(await until(() => evaluate('!document.fullscreenElement')), 'Video fullscreen must exit');
-    assert.equal(nativeWindow().menuVisible, false, 'Exiting video fullscreen returns to hidden chrome');
+    assert.equal(nativeWindow().menuVisible, true, 'Exiting video fullscreen re-attaches the native menu');
     assert.deepEqual(await evaluate('window.__fsResizeLog'), [restoredBeforeMax], 'Video fullscreen exit must resize directly back to restored bounds in a single step');
     await movePointer('Top');
     assert.equal((await chromeState()).captionVisible, true, 'Hover reveal resumes after video fullscreen');
@@ -455,7 +455,7 @@ try {
   assert(await until(() => evaluate('!!document.fullscreenElement')), 'Final video fullscreen must engage');
   nativeWindow(true);
   assert(await until(() => evaluate('!document.fullscreenElement')), 'Exiting native fullscreen via F11 also exits DOM fullscreen');
-  assert.deepEqual(nativeWindow(), { menuVisible: false, fillsMonitor: false }, 'F11 exits video fullscreen cleanly');
+  assert.deepEqual(nativeWindow(), { menuVisible: true, fillsMonitor: false }, 'F11 exits video fullscreen cleanly');
   results.push('Repeated video fullscreen transitions in a single step, syncs F11 exit, and restores auto-hide on exit');
   for (let n = 0; n < 2; n++) {
     nativeWindow(true);
@@ -464,7 +464,7 @@ try {
     assert.equal((await chromeState()).captionVisible, false, 'Hover must not expose the title bar in fullscreen');
     await movePointer('Content');
     nativeWindow(true);
-    assert(await untilNative(() => nativeWindow().menuVisible === false), 'F11 returns to hidden chrome');
+    assert(await untilNative(() => nativeWindow().menuVisible === true), 'F11 returns to hidden chrome');
     await movePointer('Top');
     assert.equal((await chromeState()).captionVisible, true, 'Hover reveal resumes after F11');
     await movePointer('Content');
