@@ -49,7 +49,9 @@ try {
   // The live app is React (Vite): #root shows a boot splash until the bundle mounts.
   const rootRendered = "!!document.getElementById('root') && !document.querySelector('.eg-boot') && document.getElementById('root').childElementCount > 0";
   for(let n=0;n<120;n++) {
-    if(await evaluate(rootRendered))break;
+    // A poll can land mid-navigation and throw (execution context destroyed);
+    // keep waiting instead of failing the smoke on a transient.
+    try { if(await evaluate(rootRendered))break; }catch{}
     await delay(500);
   }
   assert(await evaluate(rootRendered),'React app must render');
