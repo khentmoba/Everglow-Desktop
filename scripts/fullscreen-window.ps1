@@ -8,23 +8,33 @@ public class FullscreenWindow {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowCallback callback, IntPtr parameter);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
   public static IntPtr FindAppWindow(uint processId) {
+    // The startup window ("Everglow Desktop", 520px) shares the PID and
+    // passes a plain size filter while it is up, so prefer the main window
+    // by its "Everglow Desktop — ..." title; fall back to the largest
+    // window only if no such title exists yet (early startup probes).
+    IntPtr fallback = IntPtr.Zero;
+    int bestArea = 0;
     IntPtr result = IntPtr.Zero;
     EnumWindows((window, parameter) => {
       uint owner;
       GetWindowThreadProcessId(window, out owner);
       Rect bounds;
-      if (owner == processId && IsWindowVisible(window) && GetWindowRect(window, out bounds)
-          && bounds.Right - bounds.Left > 100 && bounds.Bottom - bounds.Top > 100) {
-        result = window;
-        return false;
-      }
+      if (owner != processId || !IsWindowVisible(window) || !GetWindowRect(window, out bounds)) return true;
+      int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
+      if (width <= 100 || height <= 100) return true;
+      var title = new System.Text.StringBuilder(256);
+      GetWindowText(window, title, title.Capacity);
+      if (title.ToString().StartsWith("Everglow Desktop \u2014")) { result = window; return false; }
+      int area = width * height;
+      if (area > bestArea) { bestArea = area; fallback = window; }
       return true;
     }, IntPtr.Zero);
-    return result;
+    return result != IntPtr.Zero ? result : fallback;
   }
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] public struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int maxCount);
   [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr window);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);

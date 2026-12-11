@@ -69,6 +69,35 @@ fn with_referer_classification<R>(referer: &str, f: impl FnOnce(&str, &str) -> R
         Some(f(&host, &domain))
     })
 }
+
+// Single-entry cache for the request-host side of the same per-request
+// classification (finding F2): `should_inspect` already parsed the URL, but
+// the PSL binary search for the request host still ran on every inspected
+// request, while a page typically hits a handful of distinct hosts. The
+// handler is UI-thread-only, so a `thread_local!` needs no synchronization;
+// a miss replaces the entry (no growth, no retained state across pages).
+thread_local! {
+    static REQUEST_HOST_CACHE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f(request_domain)` for `url`'s host, resolving the registrable
+/// domain only on a cache miss. Callback form mirrors
+/// `with_referer_classification` (borrows the cached string, no clones).
+pub(crate) fn with_request_domain<R>(url: &url::Url, f: impl FnOnce(&str) -> R) -> R {
+    let host = url.host_str().unwrap_or_default();
+    REQUEST_HOST_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((key, domain)) = slot.as_ref() {
+            if key == host {
+                return f(domain);
+            }
+        }
+        let domain = blocker::registered_domain_slice(host).to_owned();
+        *slot = Some((host.to_owned(), domain.clone()));
+        f(&domain)
+    })
+}
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     Manager, WebviewUrl, WebviewWindowBuilder,
@@ -391,9 +420,12 @@ fn install_blocking(
                 }
                 let kind = request_kind(context);
                 let inspect = |source_host: &str, source_domain: &str| {
-                    let third_party = source_domain
-                        != blocker::registered_domain_slice(url.host_str().unwrap_or_default());
-                    blocker.blocks_inspected(&uri, &url, source_host, third_party, kind)
+                    // Request-side PSL lookup is cached (F2); the source side
+                    // arrives precomputed from the Referer/document caches.
+                    with_request_domain(&url, |request_domain| {
+                        let third_party = source_domain != request_domain;
+                        blocker.blocks_inspected(&uri, &url, source_host, third_party, kind)
+                    })
                 };
                 // Audit L-1: `with_referer_classification` borrows the cached
                 // (host, domain) straight into `inspect` — no clones on a hit.

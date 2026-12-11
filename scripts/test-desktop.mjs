@@ -88,7 +88,13 @@ async function untilNative(check, timeoutMs = 5000) {
 async function connectTarget(target) {
   ws?.close();
   ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((r, j) => { ws.addEventListener('open', r, { once: true }); ws.addEventListener('error', j, { once: true }); });
+  // Bounded like verify-live.mjs: a debugger endpoint that accepts TCP but
+  // never finishes the handshake must fail fast, not hold the CI job open.
+  await new Promise((r, j) => {
+    const timer = setTimeout(() => j(Error('WebSocket connect timed out')), 10000);
+    ws.addEventListener('open', () => { clearTimeout(timer); r(); }, { once: true });
+    ws.addEventListener('error', event => { clearTimeout(timer); j(event.error || Error('WebSocket error')); }, { once: true });
+  });
   ws.addEventListener('message', event => {
     const data = JSON.parse(event.data), waiter = pending.get(data.id);
     if (!waiter) return;
@@ -271,7 +277,17 @@ try {
   await clickControl('minimize');
   assert(await untilNative(() => windowState().minimized), 'Minimize button minimizes the native window');
   const duplicate = await launch();
-  await new Promise((resolve, reject) => { duplicate.once('error', reject); duplicate.once('exit', code => { try { assert.equal(code, 0); resolve(); } catch (error) { reject(error); } }); });
+  // Bounded: if single-instance regresses and the second process stays
+  // alive, neither 'error' nor 'exit' fires — fail fast instead of holding
+  // the CI job to its timeout.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { duplicate.kill(); reject(Error('Second launch did not exit within 10s')); }, 10000);
+    const settle = (fn, value) => { clearTimeout(timer); fn(value); };
+    duplicate.once('error', err => settle(reject, err));
+    duplicate.once('exit', code => {
+      try { assert.equal(code, 0); settle(resolve); } catch (error) { settle(reject, error); }
+    });
+  });
   await delay(300);
   assert.equal(windowState().minimized, false, 'Second launch restores the existing window');
   assert.equal(windowState().focused, true, 'Second launch focuses the existing window');

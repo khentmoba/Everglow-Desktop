@@ -59,10 +59,18 @@ pub fn allows_origin(url: &Url) -> bool {
     let Some(port) = url.port_or_known_default() else {
         return false;
     };
-    ORIGINS.iter().any(|origin| {
-        let Ok(expected) = Url::parse(origin) else {
-            return false;
-        };
+    // Parsed once (same OnceLock treatment HOME got in audit L-5): this runs
+    // per WebView2 message on the trust-check path, and the expected origins
+    // are compile-time constants. Parse failures drop the entry — the
+    // startup/origin tests pin the consts so a bad edit fails loudly there.
+    static TRUSTED_ORIGINS: std::sync::OnceLock<Vec<Url>> = std::sync::OnceLock::new();
+    let origins = TRUSTED_ORIGINS.get_or_init(|| {
+        ORIGINS
+            .iter()
+            .filter_map(|origin| Url::parse(origin).ok())
+            .collect::<Vec<_>>()
+    });
+    origins.iter().any(|expected| {
         url.scheme() == expected.scheme()
             && expected.host_str().is_some_and(|expected_host| {
                 normalized_host(host).eq_ignore_ascii_case(expected_host)
