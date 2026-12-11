@@ -20,6 +20,12 @@ use windows::{
     },
 };
 
+const MAX_FILENAME_CHARS: usize = 200;
+const RESERVED_STEMS: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -32,11 +38,45 @@ fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim().trim_matches('.');
-    if cleaned.is_empty() {
+    let cleaned = if cleaned.is_empty() {
         "everglow-download".to_owned()
     } else {
         cleaned.to_owned()
+    };
+    // Windows device names (CON, NUL, COM1...) and near-MAX_PATH names make
+    // SetFileName fail, which the caller then misreads as a user cancel.
+    let stem = cleaned.split('.').next().unwrap_or(&cleaned);
+    let mut result = if RESERVED_STEMS
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    };
+    if result.chars().count() > MAX_FILENAME_CHARS {
+        // Cap total length, truncating the extension first so an over-long
+        // extension cannot leave a name that is only ".<ext>".
+        let (stem, extension) = match result.rfind('.') {
+            Some(dot) if dot > 0 => (result[..dot].to_owned(), result[dot + 1..].to_owned()),
+            _ => (result.clone(), String::new()),
+        };
+        let ext_budget = (MAX_FILENAME_CHARS / 4).min(extension.chars().count());
+        let extension: String = extension.chars().take(ext_budget).collect();
+        let ext_len = if extension.is_empty() {
+            0
+        } else {
+            extension.chars().count() + 1
+        };
+        let stem_budget = MAX_FILENAME_CHARS.saturating_sub(ext_len);
+        let stem_part: String = stem.chars().take(stem_budget).collect();
+        result = if extension.is_empty() {
+            stem_part
+        } else {
+            format!("{stem_part}.{extension}")
+        };
     }
+    result
 }
 
 /// The filename WebView2 suggests, falling back to the URL's last segment.
@@ -245,6 +285,29 @@ mod tests {
     fn filenames_are_sanitized_and_derived() {
         assert_eq!(sanitize_filename("a<b>c:d.txt"), "a_b_c_d.txt");
         assert_eq!(sanitize_filename("  ..  "), "everglow-download");
+        // Windows reserved device names would make SetFileName fail (cancel).
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("COM1.log"), "_COM1.log");
+        assert_eq!(sanitize_filename("concert.txt"), "concert.txt");
+        // Over-long names truncate while preserving the extension.
+        let long = format!("{}.mp4", "a".repeat(300));
+        let cleaned = sanitize_filename(&long);
+        assert!(
+            cleaned.chars().count() <= 200,
+            "{}",
+            cleaned.chars().count()
+        );
+        assert!(cleaned.ends_with(".mp4"));
+        // An over-long extension is truncated too, never left alone.
+        let long_ext = format!("file.{}", "x".repeat(300));
+        let cleaned = sanitize_filename(&long_ext);
+        assert!(
+            cleaned.chars().count() <= 200,
+            "{}",
+            cleaned.chars().count()
+        );
+        assert!(cleaned.starts_with("file."), "{cleaned}");
         assert_eq!(
             download_filename(
                 r"C:\Users\me\Downloads\movie file?.mp4",

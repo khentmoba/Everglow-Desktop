@@ -8,7 +8,7 @@ window.addEventListener('everglow-startup-state', event => {
   details.textContent = event.detail.details ? `Technical details: ${event.detail.details}` : '';
   details.hidden = !event.detail.details;
   document.querySelector('.actions').hidden = !failed;
-  document.getElementById('retry').disabled = false;
+  if (failed) document.getElementById('retry').disabled = false;
 });
 document.getElementById('retry').addEventListener('click', () => {
   document.getElementById('retry').disabled = true;

@@ -13,6 +13,32 @@ use url::Url;
 
 pub use crate::origins::HOME;
 
+/// Registrable domain (`domain` in adblock-crate terms) for `third_party`
+/// classification: the labels after the public suffix, or the hostname itself
+/// when it has no dot / is an IP. Mirrors the crate's embedded resolver for
+/// the common cases (single-level TLDs); a few well-known multi-level
+/// suffixes (`co.uk` and friends) are special-cased.
+pub(crate) fn registered_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.');
+    // IPs have no registrable domain above the address itself.
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_owned();
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return host.to_owned();
+    }
+    const MULTI_LEVEL_SUFFIXES: [&str; 6] =
+        ["co.uk", "org.uk", "com.au", "co.jp", "com.br", "co.nz"];
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let take_last = if MULTI_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - take_last..].join(".")
+}
+
 fn env_port(name: &str, default: u16) -> u16 {
     std::env::var(name)
         .ok()
@@ -94,14 +120,30 @@ fn engine_from_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Engine {
 
 fn bundled_engine() -> Engine {
     let mut engine = Engine::default();
-    engine
-        .deserialize(BUNDLED_SNAPSHOT)
-        .expect("build.rs produces a valid adblock snapshot");
-    engine
+    match engine.deserialize(BUNDLED_SNAPSHOT) {
+        Ok(()) => engine,
+        Err(err) => {
+            // The build-time snapshot only fails if the `adblock` pins in
+            // Cargo.toml's [build-dependencies] and [dependencies] drift apart.
+            // Fall back to parsing the raw bundled lists instead of crashing.
+            let _ = &err;
+            log_error!("Bundled adblock snapshot unreadable; parsing bundled lists");
+            #[cfg(not(test))]
+            let text = include_str!("../lists/easylist.txt").to_owned()
+                + "\n"
+                + include_str!("../lists/easyprivacy.txt");
+            #[cfg(test)]
+            let text = format!("{EASYLIST}\n{EASYPRIVACY}");
+            engine_from_lines(text.lines())
+        }
+    }
 }
 
 fn valid_list_with_limit(text: &str, max_bytes: usize) -> bool {
-    text.starts_with("[Adblock Plus") && text.lines().count() > 1000 && text.len() < max_bytes
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    stripped.starts_with("[Adblock Plus")
+        && stripped.lines().count() > 1000
+        && text.len() < max_bytes
 }
 
 fn valid_list(text: &str) -> bool {
@@ -246,6 +288,14 @@ fn fetch_list(
     if response.status() == 304 {
         return Ok(FetchOutcome::NotModified);
     }
+    // Redirects are disabled on the agent (max_redirects(0)) so a list URL can
+    // never be silently downgraded to plaintext or a lookalike host.
+    if !(200..300).contains(&response.status().as_u16()) {
+        return Err(format!(
+            "adblock list fetch returned HTTP {}",
+            response.status()
+        ));
+    }
     let etag = response
         .headers()
         .get("etag")
@@ -274,12 +324,24 @@ fn fetch_list(
     })
 }
 
+/// One fetched pane of the combined rules text. `Failed` panes keep their
+/// previously cached text alive in `refresh` instead of discarding every list.
+enum PaneSource {
+    Fresh(String),
+    /// The whole previously cached combined text (cache holds one combined file).
+    Cached,
+    Failed,
+}
+
 fn fetch_all_lists(
     agent: &ureq::Agent,
     urls: &[&str],
     existing_meta: Option<&RefreshMeta>,
+    cached_style: Option<&str>,
 ) -> Result<Option<(String, RefreshMeta)>, String> {
-    let outcomes: Result<Vec<FetchOutcome>, String> = std::thread::scope(|scope| {
+    // Fetches run in parallel; join errors are per-URL so one failure never
+    // discards the other list's fresh text.
+    let raw: Vec<Result<FetchOutcome, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = urls
             .iter()
             .map(|&uri| {
@@ -292,35 +354,80 @@ fn fetch_all_lists(
             .map(|handle| {
                 handle
                     .join()
-                    .map_err(|_| "adblock download thread panicked".to_owned())?
+                    .map_err(|_| "adblock download thread panicked".to_owned())
+                    .and_then(|result| result)
             })
             .collect()
     });
-    let outcomes = outcomes?;
     if existing_meta.is_some()
-        && outcomes
+        && raw
             .iter()
-            .all(|outcome| matches!(outcome, FetchOutcome::NotModified))
+            .all(|outcome| matches!(outcome, Ok(FetchOutcome::NotModified)))
     {
         return Ok(None);
     }
     let mut combined = Vec::with_capacity(urls.len());
     let mut next_meta = RefreshMeta::new();
-    for (&uri, outcome) in urls.iter().zip(outcomes) {
-        match outcome {
-            FetchOutcome::Updated { text, meta } => {
-                combined.push(text);
+    let mut any_fresh = false;
+    let mut any_gap = false;
+    for (&uri, outcome) in urls.iter().zip(raw) {
+        let source = match outcome {
+            Ok(FetchOutcome::Updated { text, meta }) => {
+                any_fresh = true;
                 next_meta.insert(uri.to_owned(), meta);
+                PaneSource::Fresh(text)
             }
-            FetchOutcome::NotModified => match fetch_list(agent, uri, None)? {
-                FetchOutcome::Updated { text, meta } => {
-                    combined.push(text);
+            Ok(FetchOutcome::NotModified) => match fetch_list(agent, uri, None) {
+                Ok(FetchOutcome::Updated { text, meta }) => {
+                    any_fresh = true;
                     next_meta.insert(uri.to_owned(), meta);
+                    PaneSource::Fresh(text)
                 }
-                FetchOutcome::NotModified => {
-                    return Err("unexpected 304 on unconditional adblock list fetch".into());
+                // 304 without a conditional request, or a failed refetch:
+                // keep whatever rules we already have for this pane.
+                _ => PaneSource::Cached,
+            },
+            Err(err) => {
+                log_error!("Adblock list refresh for {uri} failed; keeping cached rules: {err}");
+                PaneSource::Failed
+            }
+        };
+        match source {
+            PaneSource::Fresh(text) => combined.push(text),
+            // The cache file holds both lists concatenated, so a failed pane
+            // contributes the whole cached text — but at most once across all
+            // panes, or repeated partial failures would duplicate rules and
+            // grow the cache until valid_cache rejects it.
+            PaneSource::Cached | PaneSource::Failed => match cached_style {
+                None => {
+                    // No cache to fall back on: this pane would be missing
+                    // entirely. Returning the fresh panes would write a
+                    // partial list as "fresh" and suppress the missing one
+                    // for the whole TTL, so treat the round as a failure.
+                    any_gap = true;
+                }
+                Some(cached) => {
+                    if !combined.iter().any(|pane| pane.as_str() == cached) {
+                        combined.push(cached.to_owned());
+                    }
                 }
             },
+        }
+    }
+    if !any_fresh {
+        // Nothing fresh landed: keep the previous engine/cache untouched and
+        // let refresh()'s delayed retry (or the TTL gate) repoll later
+        // instead of rewriting the cache with its own contents.
+        return Err("no adblock list fetch succeeded this round".into());
+    }
+    if combined.is_empty() || any_gap {
+        return Err("adblock list fetch incomplete and no cache is available".into());
+    }
+    // Untouched panes keep their previous validators so the next launch can
+    // still answer 304 for them instead of re-downloading.
+    if let Some(old) = existing_meta {
+        for (uri, meta) in old.iter() {
+            next_meta.entry(uri.clone()).or_insert_with(|| meta.clone());
         }
     }
     Ok(Some((combined.join("\n"), next_meta)))
@@ -392,26 +499,47 @@ impl Blocker {
 
     /// Cheap pre-filter so WebView2's UI-thread callback skips COM header/context lookups for
     /// non-HTTP(S) URIs, first-party/essential hosts, or when protection is paused.
-    pub fn should_inspect(&self, uri: &str) -> bool {
+    /// Returns the parsed URL once so `blocks_inspected` never re-parses it.
+    pub fn should_inspect(&self, uri: &str) -> Option<Url> {
         if !self.enabled.load(Ordering::Relaxed)
             || !(uri.starts_with("http://") || uri.starts_with("https://"))
         {
-            return false;
+            return None;
         }
-        let Ok(url) = Url::parse(uri) else {
-            return false;
-        };
-        matches!(url.scheme(), "http" | "https") && !crate::origins::is_essential_host(&url)
+        let url = Url::parse(uri).ok()?;
+        if matches!(url.scheme(), "http" | "https") && !crate::origins::is_essential_host(&url) {
+            Some(url)
+        } else {
+            None
+        }
     }
 
-    pub fn blocks_inspected(&self, uri: &str, source: &str, kind: &str) -> bool {
+    /// Test whether the (already parsed) request URL is blocked.
+    ///
+    /// `source_host` and `third_party` are computed by the caller from the
+    /// Referer/document fallback; this avoids a second full URL parse plus the
+    /// public-suffix lookup `Request::new` used to repeat per request.
+    /// Passing an empty `source_host` (or `third_party = true`) matches both
+    /// first- and third-party-scoped rules, mirroring `Request::new`'s
+    /// unparseable-source path.
+    pub fn blocks_inspected(
+        &self,
+        uri: &str,
+        url: &Url,
+        source_host: &str,
+        third_party: bool,
+        kind: &str,
+    ) -> bool {
         if self.verify && uri.contains("/desktop-ad-probe") {
             self.blocked.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        let Ok(request) = Request::new(uri, source, kind) else {
-            return false;
-        };
+        // adblock's Request::new resolves the registrable domain itself; the
+        // preparsed constructor skips that lookup, so third_party is supplied
+        // by the caller using the same rule (source domain != request domain,
+        // with "no known source" treated as third-party).
+        let hostname = url.host_str().unwrap_or_default();
+        let request = Request::preparsed(uri, hostname, source_host, kind, third_party);
         let blocked = self
             .engine
             .read()
@@ -425,10 +553,21 @@ impl Blocker {
     }
 
     pub fn blocks(&self, uri: &str, source: &str, kind: &str) -> bool {
-        if !self.should_inspect(uri) {
+        let Some(url) = self.should_inspect(uri) else {
             return false;
-        }
-        self.blocks_inspected(uri, source, kind)
+        };
+        let parsed_source = Url::parse(source).ok();
+        let (source_host, third_party) = match &parsed_source {
+            Some(src) => (
+                src.host_str().unwrap_or_default().to_owned(),
+                registered_domain(src.host_str().unwrap_or_default())
+                    != registered_domain(url.host_str().unwrap_or_default()),
+            ),
+            None => (String::new(), true),
+        };
+        // Unparseable source (empty string from WebView2 when no Referer):
+        // keep Request::new's semantics — third-party with no source host.
+        self.blocks_inspected(uri, &url, &source_host, third_party, kind)
     }
 
     /// Session count plus the persisted total from previous launches.
@@ -464,45 +603,63 @@ impl Blocker {
         }
         let blocker = Arc::clone(self);
         std::thread::spawn(move || {
-            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(20)))
-                    .build()
-                    .into();
-                let has_valid_cache = std::fs::read_to_string(&cache)
-                    .ok()
-                    .is_some_and(|cached| valid_cache(&cached));
-                let existing_meta = has_valid_cache.then(|| load_meta(&cache));
-                let Some((text, next_meta)) =
-                    fetch_all_lists(&agent, &LIST_URLS, existing_meta.as_ref())?
-                else {
+            // One delayed retry: a startup-time network hiccup should not leave
+            // stale rules until the next relaunch. The cache TTL still gates
+            // every attempt, so this never turns into a polling loop.
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(20)))
+                        .max_redirects(0)
+                        .http_status_as_error(false)
+                        .build()
+                        .into();
+                    let cached_text = std::fs::read_to_string(&cache)
+                        .ok()
+                        .filter(|cached| valid_cache(cached));
+                    let existing_meta = cached_text.as_ref().map(|_| load_meta(&cache));
+                    let Some((text, next_meta)) = fetch_all_lists(
+                        &agent,
+                        &LIST_URLS,
+                        existing_meta.as_ref(),
+                        cached_text.as_deref(),
+                    )?
+                    else {
+                        let _guard = blocker
+                            .snapshot_lock
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        touch_cache(&cache);
+                        return Ok(());
+                    };
+                    let updated = engine_from_lines(text.lines());
+                    let snapshot_bytes = updated.serialize();
+                    // Build outside the lock so list downloads/parsing never stall the player.
+                    *blocker
+                        .engine
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = updated;
+                    blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
                     let _guard = blocker
                         .snapshot_lock
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    touch_cache(&cache);
-                    return Ok(());
-                };
-                let updated = engine_from_lines(text.lines());
-                let snapshot_bytes = updated.serialize();
-                // Build outside the lock so list downloads/parsing never stall the player.
-                *blocker
-                    .engine
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner()) = updated;
-                blocker.snapshot_generation.fetch_add(1, Ordering::AcqRel);
-                let _guard = blocker
-                    .snapshot_lock
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                write_cache(&cache, &text)?;
-                let _ = write_bytes_atomic(&snapshot_path(&cache), &snapshot_bytes);
-                save_meta(&cache, &next_meta);
-                prune_stale_snapshots(&cache);
-                Ok(())
-            })();
-            if let Err(err) = result {
-                log_error!("Adblock refresh: {err}");
+                    write_cache(&cache, &text)?;
+                    let _ = write_bytes_atomic(&snapshot_path(&cache), &snapshot_bytes);
+                    save_meta(&cache, &next_meta);
+                    prune_stale_snapshots(&cache);
+                    Ok(())
+                })();
+                let succeeded = result.is_ok();
+                if let Err(err) = &result {
+                    log_error!("Adblock refresh (attempt {attempts}): {err}");
+                }
+                if succeeded || attempts >= 2 || cache_is_fresh(&cache, SystemTime::now()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(60 * attempts));
             }
         });
     }
@@ -603,6 +760,25 @@ mod tests {
         assert!(!valid_list("<html>blocked</html>"));
         assert!(valid_list(EASYLIST));
         assert!(valid_list(EASYPRIVACY));
+        // A BOM-prefixed body (some mirrors/CDNs add one) is still a real list.
+        assert!(valid_list(&format!("\u{feff}{EASYLIST}")));
+    }
+
+    #[test]
+    fn registered_domains_classify_party_correctly() {
+        assert_eq!(registered_domain("www.example.com"), "example.com");
+        assert_eq!(registered_domain("example.com"), "example.com");
+        assert_eq!(registered_domain("a.b.example.co.uk"), "example.co.uk");
+        assert_eq!(registered_domain("127.0.0.1"), "127.0.0.1");
+        assert_eq!(registered_domain("localhost"), "localhost");
+    }
+
+    #[test]
+    fn missing_referer_source_is_third_party_by_default() {
+        // Empty/unparseable source must not be treated as the Everglow origin:
+        // it matches both party scopes, so third-party-only rules still fire.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        assert!(b.blocks("https://ad.doubleclick.net/ad.js", "", "script"));
     }
 
     #[test]
@@ -683,14 +859,114 @@ mod tests {
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
             .into();
-        let first = fetch_all_lists(&agent, &[url.as_str()], None)
+        let first = fetch_all_lists(&agent, &[url.as_str()], None, None)
             .unwrap()
             .expect("first fetch downloads");
         assert_eq!(first.0, valid_body);
         assert_eq!(first.1.get(&url).unwrap().etag.as_deref(), Some("\"v1\""));
 
-        let second = fetch_all_lists(&agent, &[url.as_str()], Some(&first.1)).unwrap();
+        let second = fetch_all_lists(&agent, &[url.as_str()], Some(&first.1), None).unwrap();
         assert!(second.is_none(), "matching ETag should return 304");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_list_fetch_falls_back_to_cached_text() {
+        // One pane fails (connection refused); the other succeeds. The fresh
+        // pane must still land, with the cached text covering the failed one,
+        // instead of the whole refresh being discarded.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||fresh{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let cached_text = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||cached{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let body_clone = fresh_body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let good_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let result = fetch_all_lists(
+            &agent,
+            &[dead_url.as_str(), good_url.as_str()],
+            None,
+            Some(&cached_text),
+        )
+        .unwrap()
+        .expect("partial success still returns fresh + cached text");
+        assert!(result.0.contains("fresh0.example.test"), "fresh pane kept");
+        assert!(
+            result.0.contains("||cached0.example.test^"),
+            "cached pane kept"
+        );
+        assert!(result.0.lines().count() > 1000);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn partial_success_without_cache_fails_so_retry_repolls() {
+        // One pane succeeds, the other fails, and there is no cache to cover
+        // the gap: the round must fail (so refresh retries) instead of
+        // writing a single-list cache that suppresses the missing list for
+        // the whole TTL.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||fresh{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let body_clone = fresh_body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let good_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let result = fetch_all_lists(&agent, &[dead_url.as_str(), good_url.as_str()], None, None);
+        let err =
+            result.expect_err("no-cache partial success must fail so the delayed retry repolls");
+        assert!(err.contains("incomplete"), "unexpected error: {err}");
         server.join().unwrap();
     }
 

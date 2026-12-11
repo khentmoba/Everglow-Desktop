@@ -23,7 +23,7 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 use windows::{
-    core::{w, Interface, BOOL, PWSTR},
+    core::{w, Interface, BOOL, HSTRING, PWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED},
@@ -155,6 +155,34 @@ fn install_blocking(
             )?;
         }
         let mut token = 0;
+        // Last navigated main-frame document (owned string + parsed host), so
+        // subresources without a Referer (no-referrer policies, stripped
+        // cross-origin referers) are classified against the page that loaded
+        // them instead of the Everglow origin, which wrongly marked embedded
+        // players' requests first-party.
+        let document_source: Arc<std::sync::Mutex<Option<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let document_source_nav = Arc::clone(&document_source);
+        core.add_NavigationStarting(
+            &webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                if let Ok(url) = url::Url::parse(&uri) {
+                    if matches!(url.scheme(), "http" | "https") {
+                        let host = url.host_str().unwrap_or_default().to_owned();
+                        if let Ok(mut slot) = document_source_nav.lock() {
+                            *slot = Some((uri, host));
+                        }
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 if !blocker.enabled.load(Ordering::Relaxed) {
@@ -167,9 +195,9 @@ fn install_blocking(
                 let mut uri = PWSTR::null();
                 request.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
-                if !blocker.should_inspect(&uri) {
+                let Some(url) = blocker.should_inspect(&uri) else {
                     return Ok(());
-                }
+                };
                 let mut referer = PWSTR::null();
                 let headers = request.Headers()?;
                 let referer_header = if headers.GetHeader(w!("Referer"), &mut referer).is_ok() {
@@ -177,13 +205,39 @@ fn install_blocking(
                 } else {
                     None
                 };
-                let source = referer_header
+                // Fall back to the tracked document, never HOME: assuming the
+                // Everglow origin made third-party requests look first-party
+                // to Everglow whenever the browser omitted the Referer.
+                let (source_host, third_party) = match referer_header
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(HOME);
+                    .and_then(|referer| url::Url::parse(referer).ok())
+                {
+                    Some(source_url) => {
+                        let source_host = source_url.host_str().unwrap_or_default().to_owned();
+                        let third_party = blocker::registered_domain(&source_host)
+                            != blocker::registered_domain(url.host_str().unwrap_or_default());
+                        (source_host, third_party)
+                    }
+                    None => match document_source.lock().ok().and_then(|slot| slot.clone()) {
+                        Some((page_uri, page_host)) => {
+                            let _ = page_uri;
+                            let third_party = blocker::registered_domain(&page_host)
+                                != blocker::registered_domain(url.host_str().unwrap_or_default());
+                            (page_host, third_party)
+                        }
+                        None => (String::new(), true),
+                    },
+                };
                 let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                 args.ResourceContext(&mut context)?;
-                if blocker.blocks_inspected(&uri, source, request_kind(context)) {
+                if blocker.blocks_inspected(
+                    &uri,
+                    &url,
+                    &source_host,
+                    third_party,
+                    request_kind(context),
+                ) {
                     let response = environment.CreateWebResourceResponse(
                         None,
                         204,
@@ -291,7 +345,7 @@ fn main() {
     }
     let layout_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let run_layout_generation = Arc::clone(&layout_generation);
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
     .plugin(tauri_plugin_single_instance::init(|app, _, _| {
         let label = if app.try_state::<startup::StartupState>().is_some_and(|state| state.is_ready()) { "main" } else { "startup" };
         if let Some(window) = app.get_webview_window(label) {
@@ -459,11 +513,41 @@ fn main() {
         if !verify { lists.refresh(cache); }
         updater::check_on_startup(app.handle(), verify);
         Ok(())
-    }).build(context).expect("Everglow Desktop could not start").run(move |app, event| {
+    });
+    let built = builder.build(context);
+    let app = match built {
+        Ok(app) => app,
+        Err(err) => {
+            // Release builds run windowless: a bare expect() here panics with
+            // no console, no dialog, and (diagnostics::init runs inside
+            // setup) possibly no log line either. Leave a trace instead.
+            eprintln!("Everglow Desktop could not start: {err}");
+            {
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+                let text = HSTRING::from(format!(
+                    "Everglow Desktop could not start.\n\n{err}\n\nPlease reinstall Everglow Desktop."
+                ));
+                unsafe {
+                    let _ = MessageBoxW(
+                        None,
+                        &text,
+                        &HSTRING::from("Everglow Desktop"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+            std::process::exit(1);
+        }
+    };
+    app.run(move |app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
             run_layout_generation.fetch_add(1, Ordering::AcqRel);
-            if let Some(window) = app.get_webview_window("main") { desktop::save_layout(&window); }
-            if let Some(blocker) = app.try_state::<Arc<blocker::Blocker>>() { blocker.save_stats(); }
+            if let Some(window) = app.get_webview_window("main") {
+                desktop::save_layout(&window);
+            }
+            if let Some(blocker) = app.try_state::<Arc<blocker::Blocker>>() {
+                blocker.save_stats();
+            }
         }
     });
 }

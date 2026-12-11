@@ -17,6 +17,17 @@ test('desktop package, lockfiles and native app advertise the same version', () 
   // The vendored NSIS template must be reviewed alongside bundler upgrades.
   assert.equal(pkg.devDependencies['@tauri-apps/cli'], '2.12.1');
   assert.equal(lock.packages['node_modules/@tauri-apps/cli'].version, '2.12.1');
+  // build.rs serializes the bundled adblock snapshot with the build-dependency
+  // pin while the app deserializes it with the runtime pin; the two must move
+  // together or every fresh install crashes (blocker.rs used to expect()).
+  const adblockPins = [...cargo.matchAll(/adblock = \{ version = "([^"]+)"/g)].map(m => m[1]);
+  assert.equal(adblockPins.length, 2, 'expected build + runtime adblock pins');
+  assert.equal(adblockPins[0], adblockPins[1], 'adblock build/runtime pins drifted');
+  const lockedAdblock = cargoLock.match(/name = "adblock"\r?\nversion = "([^"]+)"/)[1];
+  assert.ok(
+    lockedAdblock === adblockPins[0] || lockedAdblock.startsWith(`${adblockPins[0]}.`),
+    `Cargo.lock adblock ${lockedAdblock} does not satisfy pin ${adblockPins[0]}`,
+  );
   if (process.env.GITHUB_REF_TYPE === 'tag') {
     assert.equal(process.env.GITHUB_REF_NAME, `v${pkg.version}`);
   }

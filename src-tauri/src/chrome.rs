@@ -186,6 +186,7 @@ pub fn watch_top_edge(window: &WebviewWindow) {
     let window = window.clone();
     std::thread::spawn(move || {
         let mut was_at_edge = false;
+        let mut consecutive_failures: u32 = 0;
         loop {
             let desktop = window.state::<Arc<crate::desktop::DesktopState>>();
             let suppressed = desktop.fullscreen.load(Ordering::Acquire)
@@ -195,21 +196,41 @@ pub fn watch_top_edge(window: &WebviewWindow) {
             };
             if reading.at_edge != was_at_edge {
                 let at_edge = reading.at_edge;
-                if let Err(err) = window.eval(format!(
+                match window.eval(format!(
                     "window.dispatchEvent(new CustomEvent('everglow-top-edge', {{detail:{at_edge}}}))"
                 )) {
-                    log_error!("Top-edge reveal: {err}");
-                } else {
-                    was_at_edge = at_edge;
+                    Ok(()) => {
+                        was_at_edge = at_edge;
+                        consecutive_failures = 0;
+                    }
+                    Err(err) => {
+                        consecutive_failures += 1;
+                        if consecutive_failures == 1 || consecutive_failures.is_multiple_of(20) {
+                            log_error!("Top-edge reveal ({consecutive_failures} failures): {err}");
+                        }
+                        if consecutive_failures >= 100 {
+                            // The webview is gone while the HWND lingers (or the
+                            // HWND was reused): stop instead of logging forever.
+                            log_error!("Top-edge watcher giving up after {consecutive_failures} failures");
+                            break;
+                        }
+                    }
                 }
             }
+            // Only a successful eval resets the counter: resetting on any
+            // steady reading would make fail→steady→fail alternation defeat
+            // both the backoff and the give-up below.
+            let backoff = 1u64
+                .checked_shl(consecutive_failures.min(10))
+                .unwrap_or(1024)
+                .min(1024);
             let wait = if reading.parked {
                 PARKED_POLL
             } else if reading.over_window {
                 NEAR_POLL
             } else {
                 FAR_POLL
-            };
+            } * backoff as u32;
             desktop.wait_edge_watcher(wait);
         }
     });

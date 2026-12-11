@@ -32,6 +32,12 @@ fn wait_for_protection(
         let timeout_app = window.app_handle().clone();
         let handler_token = std::rc::Rc::new(std::cell::Cell::new(0));
         let remove_token = handler_token.clone();
+        // WebMessageReceived removal must happen on the UI thread (the COM
+        // objects are !Send), so the async timeout only flips the settled
+        // flag and posts the removal back through the window handle.
+        let timeout_token = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
+        let timeout_token_sink = std::sync::Arc::clone(&timeout_token);
+        let timeout_window = window.clone();
         core.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
@@ -81,12 +87,32 @@ fn wait_for_protection(
             &mut token,
         )?;
         handler_token.set(token);
+        if let Ok(mut slot) = timeout_token_sink.lock() {
+            *slot = Some(token);
+        }
         // The generic 30-second startup watchdog remains a backstop, but a protection
         // handshake that never answers gets its own message instead of a silent hang.
         let timeout_settled = Arc::clone(&settled);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             if !timeout_settled.swap(true, Ordering::AcqRel) {
+                // Remove the handler too, or a late ready message is swallowed while the
+                // user sits on the error screen and the handler leaks for the launch.
+                // COM objects are !Send, so the removal runs on the UI thread via
+                // with_webview; only the token (an i64 in an Arc<Mutex>) crosses threads.
+                let token = timeout_token
+                    .lock()
+                    .ok()
+                    .and_then(|slot| *slot)
+                    .unwrap_or(0);
+                let core_for_removal = timeout_window.clone();
+                let _ = core_for_removal.with_webview(move |view| {
+                    if let Ok(core) = view.controller().CoreWebView2() {
+                        if let Err(err) = core.remove_WebMessageReceived(token) {
+                            log_error!("Remove protection-ready handler on timeout: {err}");
+                        }
+                    }
+                });
                 log_error!("Protection did not signal readiness within 15 seconds");
                 crate::startup::fail(&timeout_app, "Protection did not start. Please retry.");
             }
@@ -113,10 +139,18 @@ pub fn install(
                 move |result, extension| {
                     if result.is_err() || extension.is_none() {
                         log_error!("Unable to load cosmetic/scriptlet blocker: {result:?}");
-                        crate::startup::fail(
-                            window.app_handle(),
-                            "Could not load protection. Please retry.",
-                        );
+                        if DESIRED_ENABLED.load(Ordering::Acquire) {
+                            crate::startup::fail(
+                                window.app_handle(),
+                                "Could not load protection. Please retry.",
+                            );
+                        } else if let Err(err) = crate::startup::connect(&window) {
+                            log_error!("Open Everglow (extension failed while paused): {err}");
+                            crate::startup::fail(
+                                window.app_handle(),
+                                "Could not connect to Everglow. Please retry.",
+                            );
+                        }
                         return Ok(());
                     }
                     let extension = extension.expect("checked extension");
@@ -127,17 +161,43 @@ pub fn install(
                         let ready_extension = extension.clone();
                         let core = core.clone();
                         let enable_window = window.clone();
-                        // Pausing protection is session-only: restore BOTH layers on next launch.
+                        // Apply any pause the user made before we finished loading; the native
+                        // layer already honored it, so enabling unconditionally would desync
+                        // the two layers for the whole session.
                         extension.Enable(
-                            true,
+                            DESIRED_ENABLED.load(Ordering::Acquire),
                             &BrowserExtensionEnableCompletedHandler::create(Box::new(
                                 move |result| {
                                     if let Err(error) = result {
                                         log_error!("Enable protection: {error}");
-                                        crate::startup::fail(
-                                            enable_window.app_handle(),
-                                            "Could not enable protection. Please retry.",
-                                        );
+                                        if DESIRED_ENABLED.load(Ordering::Acquire) {
+                                            crate::startup::fail(
+                                                enable_window.app_handle(),
+                                                "Could not enable protection. Please retry.",
+                                            );
+                                        } else if let Err(err) =
+                                            crate::startup::connect(&enable_window)
+                                        {
+                                            log_error!("Open Everglow (extension paused, enable failed): {err}");
+                                            crate::startup::fail(
+                                                enable_window.app_handle(),
+                                                "Could not connect to Everglow. Please retry.",
+                                            );
+                                        }
+                                        return Ok(());
+                                    }
+                                    // A disabled extension never runs its service
+                                    // worker, so the ready handshake would time out.
+                                    // Pausing during load only needs the native
+                                    // layer (already paused) to connect directly.
+                                    if !DESIRED_ENABLED.load(Ordering::Acquire) {
+                                        if let Err(err) = crate::startup::connect(&enable_window) {
+                                            log_error!("Open Everglow (extension paused): {err}");
+                                            crate::startup::fail(
+                                                enable_window.app_handle(),
+                                                "Could not connect to Everglow. Please retry.",
+                                            );
+                                        }
                                         return Ok(());
                                     }
                                     if let Err(error) = wait_for_protection(
@@ -158,10 +218,18 @@ pub fn install(
                     })();
                     if let Err(error) = init_result {
                         log_error!("Initialize protection extension: {error}");
-                        crate::startup::fail(
-                            window.app_handle(),
-                            "Could not load protection. Please retry.",
-                        );
+                        if DESIRED_ENABLED.load(Ordering::Acquire) {
+                            crate::startup::fail(
+                                window.app_handle(),
+                                "Could not load protection. Please retry.",
+                            );
+                        } else if let Err(err) = crate::startup::connect(&window) {
+                            log_error!("Open Everglow (extension paused, init failed): {err}");
+                            crate::startup::fail(
+                                window.app_handle(),
+                                "Could not connect to Everglow. Please retry.",
+                            );
+                        }
                     }
                     Ok(())
                 },
@@ -226,6 +294,8 @@ pub fn set_enabled(window: WebviewWindow, enabled: bool) -> tauri::Result<()> {
                                 break;
                             }
                             if !found {
+                                // Extension still loading (or already gone): the completion
+                                // path re-reads DESIRED_ENABLED, so the intent lands then.
                                 log_error!("Toggle extension blocker: extension is not loaded yet");
                             }
                         }

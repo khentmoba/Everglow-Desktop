@@ -322,8 +322,14 @@ pub fn install(
                 if !matches!(url.scheme(), "http" | "https") || !crate::blocker::allow_navigation(&url, verify) { return Ok(()); }
             }
             let mut success = BOOL::default(); args.IsSuccess(&mut success)?;
+            // ICoreWebView2NavigationCompletedEventArgs2 needs a recent WebView2
+            // runtime; on older ones fall back to IsSuccess alone (status 0 =
+            // "unknown, don't let it veto a success") instead of aborting the
+            // ready-transition on every navigation.
             let mut status = 0;
-            args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?.HttpStatusCode(&mut status)?;
+            if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                let _ = args2.HttpStatusCode(&mut status);
+            }
             if !success.as_bool() || status >= 400 {
                 let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
                 args.WebErrorStatus(&mut error)?;
