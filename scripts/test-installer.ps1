@@ -55,17 +55,24 @@ try {
   Assert ((Get-FileHash -LiteralPath (Join-Path $installDir 'everglow-desktop.exe')).Hash -eq $exeHash) 'Downgrade leaves installed files intact'
 } finally {
   # Every fixture path is fixed above; never touch the real Everglow installation.
-  if (Test-Path (Join-Path $installDir 'uninstall.exe')) {
-    $cleanup = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -WindowStyle Hidden -PassThru
-    if (-not $cleanup.WaitForExit(30000)) { throw 'Test uninstaller cleanup timed out' }
-    if ($cleanup.ExitCode -ne 0) { throw "Test uninstaller cleanup failed: $($cleanup.ExitCode)" }
-  }
-  foreach ($path in @($installDir, $dataDir)) {
-    $resolved = [IO.Path]::GetFullPath($path)
-    if ($resolved -notin @((Join-Path $env:LOCALAPPDATA $product), (Join-Path $env:LOCALAPPDATA 'com.everglow.installer-test'))) {
-      throw "Unexpected fixture cleanup path: $resolved"
+  # Cleanup failure must warn, not throw: a throw here would mask the real
+  # assertion failure (same pattern test-desktop.mjs/verify-live.mjs guard).
+  try {
+    if (Test-Path (Join-Path $installDir 'uninstall.exe')) {
+      $cleanup = Start-Process -FilePath (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -WindowStyle Hidden -PassThru
+      if (-not $cleanup.WaitForExit(30000)) { $cleanup.Kill(); Write-Warning 'Test uninstaller cleanup timed out' }
+      elseif ($cleanup.ExitCode -ne 0) { Write-Warning "Test uninstaller cleanup failed: $($cleanup.ExitCode)" }
     }
-    if (Test-Path -LiteralPath $resolved) { Remove-Item -LiteralPath $resolved -Recurse -Force }
+    foreach ($path in @($installDir, $dataDir)) {
+      $resolved = [IO.Path]::GetFullPath($path)
+      if ($resolved -notin @((Join-Path $env:LOCALAPPDATA $product), (Join-Path $env:LOCALAPPDATA 'com.everglow.installer-test'))) {
+        Write-Warning "Unexpected fixture cleanup path: $resolved"
+        continue
+      }
+      if (Test-Path -LiteralPath $resolved) { Remove-Item -LiteralPath $resolved -Recurse -Force }
+    }
+    if (Test-Path $productKey) { Remove-Item -LiteralPath $productKey -Recurse -Force }
+  } catch {
+    Write-Warning "Installer test cleanup failed: $_"
   }
-  if (Test-Path $productKey) { Remove-Item -LiteralPath $productKey -Recurse -Force }
 }

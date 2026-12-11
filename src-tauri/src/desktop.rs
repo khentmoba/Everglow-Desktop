@@ -78,17 +78,22 @@ pub struct DesktopState {
     pub always_show_titlebar: std::sync::atomic::AtomicBool,
 }
 
+/// Settings are a few KB of JSON; refuse a corrupt/stray huge file instead
+/// of allocating for it whole at startup (same policy as the blocker cache).
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
 impl DesktopState {
     pub fn load(path: PathBuf) -> Self {
-        let preferences: Preferences = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+        let preferences: Preferences = match crate::blocker::read_capped(&path, MAX_SETTINGS_BYTES)
+        {
+            Some(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(preferences) => preferences,
                 Err(err) => {
                     log_error!("Desktop settings unreadable; using defaults: {err}");
                     Preferences::default()
                 }
             },
-            Err(_) => Preferences::default(),
+            None => Preferences::default(),
         };
         let always_show_titlebar = preferences.always_show_titlebar;
         Self {

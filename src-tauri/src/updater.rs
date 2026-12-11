@@ -109,6 +109,17 @@ pub fn check_for_updates<R: Runtime>(app: &AppHandle<R>, interactive: bool) {
 pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
     let state = app.state::<UpdateState>();
     if state.busy.swap(true, Ordering::AcqRel) {
+        // The page transitions optimistically on click (download ->
+        // downloading, install -> installing with both buttons hidden), so
+        // a silent busy-reject would stick the dialog forever. Re-publish
+        // the current status so the page resyncs to the real phase.
+        let status = state.status();
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.eval(format!(
+                "window.dispatchEvent(new CustomEvent('everglow-update-state', {{detail:{}}}))",
+                serde_json::json!(status)
+            ));
+        }
         return;
     }
     let guard = BusyGuard(state.busy.clone());

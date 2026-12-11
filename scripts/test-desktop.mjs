@@ -28,6 +28,10 @@ const settingsDir = mkdtempSync(resolve(tmpdir(), 'everglow-desktop-'));
 // Evidence used to overwrite tracked PNGs in evidence/. Keep generated files outside the repo.
 const evidenceDir = process.env.EVERGLOW_EVIDENCE_DIR
   || mkdtempSync(resolve(tmpdir(), 'everglow-evidence-'));
+// Only harness-created temp evidence is cleaned up in finally; an
+// explicitly provided EVERGLOW_EVIDENCE_DIR (CI uploads it as an artifact)
+// must survive the run.
+const harnessCreatedEvidence = !process.env.EVERGLOW_EVIDENCE_DIR;
 mkdirSync(evidenceDir, { recursive: true });
 const evidence = name => resolve(evidenceDir, name);
 const appEnvironment = { ...process.env, EVERGLOW_VERIFY_DATA_DIR: settingsDir };
@@ -343,6 +347,44 @@ try {
   await delay(300);
   assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-dialog').open"), false, 'Dismissed version does not reopen the dialog on ready');
   results.push('Dismissed update version persists and does not reopen on later background checks');
+  // BUG-4 regression: starting the download and choosing "Keep watching in
+  // background" is NOT a dismissal — the ready prompt must still open when
+  // the download finishes. Use a fresh version so the dismissed 9.9.9 above
+  // cannot mask the behavior, and clear the persisted dismissal first.
+  await evaluate("localStorage.removeItem('everglow-dismissed-update-version'); true");
+  await showUpdate({ phase: 'available', version: '9.9.10', action: 'download', message: 'Desktop 9.9.10 is available. Download when you’re ready.' });
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"check_updates\"]').click(); true");
+  await showUpdate({ phase: 'downloading', version: '9.9.10', action: 'download', progress: 10, message: 'Downloading update: 10%. Keep watching.' });
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-btn-secondary').click(); true");
+  await delay(200);
+  assert.equal(await evaluate("localStorage.getItem('everglow-dismissed-update-version')"), null, 'Keep-watching during download does not persist a dismissal');
+  await showUpdate({ phase: 'ready', version: '9.9.10', action: 'install', message: 'Desktop 9.9.10 is verified and ready. Restart when you’re ready.' });
+  await delay(300);
+  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-dialog').open"), true, 'Ready prompt opens after keep-watching during download');
+  await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-close').click(); true");
+  results.push('Keep-watching during a download does not suppress the ready-to-install prompt');
+  // BUG-5 regression: Ctrl+Shift+B is advertised in the menu and must toggle
+  // adblock exactly once via the page keydown handler. CDP key events reach
+  // the renderer directly and bypass Win32 accelerator translation, so this
+  // proves only the in-page path toggles (the native item carries no
+  // accelerator — see everglow_menu — so no second handler exists on the
+  // physical keyboard path either).
+  const adblockChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]').getAttribute('aria-checked')");
+  await movePointer('Top');
+  const beforeShortcut = await adblockChecked();
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
+  await delay(400);
+  const afterShortcut = await adblockChecked();
+  assert.notEqual(afterShortcut, beforeShortcut, 'Ctrl+Shift+B toggles adblock exactly once');
+  // Restore the pre-test state: later sections assert the checkmark is
+  // visible initially (adblock on), so a leaked toggle would fail them.
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
+  await delay(400);
+  assert.equal(await adblockChecked(), beforeShortcut, 'Second Ctrl+Shift+B restores the pre-test adblock state');
+  await delay(300);
+  results.push('Ctrl+Shift+B toggles adblock exactly once and restores state');
   await movePointer('Content');
   const restoredBeforeMax = await evaluate('({ w: innerWidth, h: innerHeight })');
   await evaluate(`(() => {
@@ -630,4 +672,7 @@ try {
   // A still-locked profile file (antivirus/module unloading) must not throw
   // inside finally and mask the real assertion failure.
   try { rmSync(settingsDir, { recursive: true, force: true }); } catch (err) { console.error(`cleanup: could not remove ${settingsDir}: ${err.message}`); }
+  if (harnessCreatedEvidence) {
+    try { rmSync(evidenceDir, { recursive: true, force: true }); } catch (err) { console.error(`cleanup: could not remove ${evidenceDir}: ${err.message}`); }
+  }
 }

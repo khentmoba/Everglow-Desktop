@@ -13,10 +13,14 @@ mod startup;
 mod updater;
 mod website_bridge;
 use blocker::{allow_navigation, Blocker, HOME};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
-};
+use std::sync::{atomic::Ordering, Arc, OnceLock};
+
+/// Throttle for request-inspection failure logs: first failure and every
+/// 10,000th thereafter. Pure so the policy is unit-testable (the COM
+/// failure itself is not).
+fn should_log_request_failure(count: u64) -> bool {
+    count == 1 || count.is_multiple_of(10_000)
+}
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     Manager, WebviewUrl, WebviewWindowBuilder,
@@ -224,13 +228,21 @@ fn install_blocking(
                 };
                 // COM failures here previously propagated with `?`, letting the
                 // request through uninspected with nothing in the log. Fail open
-                // deliberately and log (throttled: a broken controller could
-                // otherwise spam the log file on every request forever).
-                static REQUEST_WARNED: OnceLock<AtomicBool> = OnceLock::new();
+                // deliberately and log throttled: the first failure and every
+                // 10,000th thereafter, with the running count — a broken
+                // controller must not spam the log on every request, but a
+                // single early transient must not silence diagnostics for
+                // the rest of the session either.
+                static REQUEST_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+                    OnceLock::new();
                 let request_failed = |err: windows::core::Error| {
-                    let flag = REQUEST_WARNED.get_or_init(|| AtomicBool::new(false));
-                    if !flag.swap(true, Ordering::Relaxed) {
-                        log_error!("WebResourceRequested inspection failed (failing open): {err}");
+                    let counter = REQUEST_FAILURES
+                        .get_or_init(|| std::sync::atomic::AtomicU64::new(0));
+                    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if should_log_request_failure(count) {
+                        log_error!(
+                            "WebResourceRequested inspection failed (failing open, failure #{count}): {err}"
+                        );
                     }
                 };
                 let request = match args.Request() {
@@ -400,8 +412,10 @@ fn fatal_startup(detail: &str) -> ! {
 }
 
 /// The native Everglow menu and the shared controls handle for the in-page title bar.
-/// Zoom items carry no native accelerators: the page script owns Ctrl/+/-/0 keys while
-/// the webview is focused, which is always.
+/// Zoom and adblock items carry no native accelerators: the page script owns
+/// Ctrl/+/-/0 and Ctrl+Shift+B keys while the webview is focused, which is
+/// always. (A native accelerator plus the in-page handler would both fire
+/// on one physical press and double-toggle adblock.)
 fn everglow_menu(
     app: &tauri::AppHandle,
     blocker: &Arc<Blocker>,
@@ -412,7 +426,7 @@ fn everglow_menu(
         "Block ads and trackers",
         true,
         true,
-        Some("Ctrl+Shift+B"),
+        None::<&str>,
     )?;
     let controls = actions::Controls {
         blocker: Arc::clone(blocker),
@@ -513,6 +527,27 @@ fn main() {
         app.manage(Arc::clone(&desktop_state));
         let target = if verify && !verify_live { format!("http://127.0.0.1:{}/", blocker::verification_port()) } else { HOME.to_owned() };
         let profile = data.join(if verify { format!("verification-profile-{}", std::process::id()) } else { "profile".to_owned() });
+        if verify {
+            // Verification profiles are per-PID and were never cleaned up:
+            // every --verify launch (3x per test run, plus restart retries)
+            // left a full profile dir behind forever. Sweep stale siblings
+            // (everything except this process's own dir) before use.
+            if let Ok(entries) = std::fs::read_dir(&data) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_stale_profile = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("verification-profile-")
+                                && path != profile
+                        });
+                    if is_stale_profile {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            }
+        }
         app.manage(startup::StartupState::new(target, profile.clone(), verify));
         if let Err(err) = startup::create(app.handle(), &profile, verify) {
             log_error!("Create startup window: {err}");
@@ -726,7 +761,7 @@ fn main() {
             }
             if let Err(err) = extension::install(&view, extension_path, start_window) {
                 log_error!("Install extension: {err}");
-                startup::fail(&app_handle, "Could not load protection. Please retry.");
+                startup::fail(&app_handle, "Could not load protection. Update Microsoft Edge WebView2 Runtime, then retry.");
             }
         }) {
             // The closure already reported every install failure above; this
@@ -768,4 +803,24 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_log_request_failure;
+
+    #[test]
+    fn request_failure_logging_is_throttled_but_not_once_ever() {
+        // REL-3: first failure always logs; then only every 10,000th.
+        assert!(should_log_request_failure(1));
+        for count in [2, 3, 100, 9_999, 10_001, 19_999] {
+            assert!(
+                !should_log_request_failure(count),
+                "count {count} must stay silent"
+            );
+        }
+        for count in [10_000, 20_000, 1_000_000] {
+            assert!(should_log_request_failure(count), "count {count} must log");
+        }
+    }
 }
