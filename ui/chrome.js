@@ -680,7 +680,6 @@
     root.querySelector('.clear-cache').addEventListener('click', () => send('settings:clear-cache'));
     root.querySelector('.open-logs').addEventListener('click', () => send('settings:open-logs'));
     window.addEventListener('everglow-open-settings', openSettings);
-    window.addEventListener('everglow-open-menu', () => { open(); openMenu(); menuBtn.focus(); });
     window.addEventListener('everglow-cache-status', event => {
       root.querySelector('.feedback').textContent = event.detail;
       root.querySelector('.clear-cache').disabled = event.detail.startsWith('Clearing');
@@ -774,7 +773,6 @@
     const drag = root.querySelector('.drag');
     drag.addEventListener('mousedown', event => { if (event.button === 0 && event.detail === 1) send('drag'); });
     drag.addEventListener('dblclick', () => send('maximize'));
-    window.addEventListener('everglow-menu-closed', () => { closeMenu(); });
     let downloadTimer;
     window.addEventListener('everglow-download-state', event => {
       const status = root.querySelector('.status');

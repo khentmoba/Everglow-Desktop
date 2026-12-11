@@ -142,6 +142,7 @@ fn install_blocking(
     view: &tauri::webview::PlatformWebview,
     blocker: Arc<Blocker>,
     window: tauri::WebviewWindow,
+    verify: bool,
 ) -> windows::core::Result<()> {
     // WebView2 interfaces are accessed only on Tauri's UI thread.
     unsafe {
@@ -193,7 +194,12 @@ fn install_blocking(
                 args.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
                 if let Ok(url) = url::Url::parse(&uri) {
-                    if matches!(url.scheme(), "http" | "https") {
+                    // Only navigations the policy actually allows may replace
+                    // the classification source: storing at NavigationStarting
+                    // unconditionally let a canceled/redirected hop's host
+                    // misclassify the still-current page's subresources until
+                    // the next navigation. `startup.rs` gates the same way.
+                    if matches!(url.scheme(), "http" | "https") && allow_navigation(&url, verify) {
                         let host = url.host_str().unwrap_or_default().to_owned();
                         let domain = blocker::registered_domain(&host);
                         let mut slot = document_source_nav
@@ -259,47 +265,49 @@ fn install_blocking(
                 // Fall back to the tracked document, never HOME: assuming the
                 // Everglow origin made third-party requests look first-party
                 // to Everglow whenever the browser omitted the Referer.
-                let (source_host, third_party) = match referer_header
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|referer| url::Url::parse(referer).ok())
-                {
-                    Some(source_url) => {
-                        let source_host = source_url.host_str().unwrap_or_default().to_owned();
-                        let third_party = blocker::registered_domain_slice(&source_host).eq(
-                            blocker::registered_domain_slice(url.host_str().unwrap_or_default()),
-                        );
-                        (source_host, !third_party)
-                    }
-                    None => {
-                        let document = document_source
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .clone();
-                        match document {
-                            Some((page_host, page_domain)) => {
-                                let third_party = page_domain.as_str()
-                                    != blocker::registered_domain_slice(
-                                        url.host_str().unwrap_or_default(),
-                                    );
-                                (page_host, third_party)
-                            }
-                            None => (String::new(), true),
-                        }
-                    }
-                };
+                // Borrowed throughout: this runs per request on the UI thread,
+                // so no String clones on either branch (the lock guard is held
+                // only across the check, which is a pure read of the engine).
                 let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                 if let Err(err) = args.ResourceContext(&mut context) {
                     request_failed(err);
                     return Ok(());
                 }
-                if blocker.blocks_inspected(
-                    &uri,
-                    &url,
-                    &source_host,
-                    third_party,
-                    request_kind(context),
-                ) {
+                let kind = request_kind(context);
+                let blocked = match referer_header
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|referer| url::Url::parse(referer).ok())
+                {
+                    Some(source_url) => {
+                        let source_host = source_url.host_str().unwrap_or_default();
+                        let third_party = blocker::registered_domain_slice(source_host)
+                            != blocker::registered_domain_slice(url.host_str().unwrap_or_default());
+                        blocker.blocks_inspected(&uri, &url, source_host, third_party, kind)
+                    }
+                    None => {
+                        let document = document_source
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match document.as_ref() {
+                            Some((page_host, page_domain)) => {
+                                let third_party = page_domain.as_str()
+                                    != blocker::registered_domain_slice(
+                                        url.host_str().unwrap_or_default(),
+                                    );
+                                blocker.blocks_inspected(
+                                    &uri,
+                                    &url,
+                                    page_host.as_str(),
+                                    third_party,
+                                    kind,
+                                )
+                            }
+                            None => blocker.blocks_inspected(&uri, &url, "", true, kind),
+                        }
+                    }
+                };
+                if blocked {
                     let response = environment.CreateWebResourceResponse(
                         None,
                         204,
@@ -397,7 +405,7 @@ fn fatal_startup(detail: &str) -> ! {
 fn everglow_menu(
     app: &tauri::AppHandle,
     blocker: &Arc<Blocker>,
-) -> tauri::Result<(Menu<tauri::Wry>, Submenu<tauri::Wry>, actions::Controls)> {
+) -> tauri::Result<(Menu<tauri::Wry>, actions::Controls)> {
     let adblock = CheckMenuItem::with_id(
         app,
         "adblock",
@@ -449,7 +457,7 @@ fn everglow_menu(
         ],
     )?;
     let menu = Menu::with_items(app, &[&submenu])?;
-    Ok((menu, submenu, controls))
+    Ok((menu, controls))
 }
 
 fn main() {
@@ -521,7 +529,7 @@ fn main() {
         let cache = data.join("adblock-lists.txt");
         let blocker = Blocker::new(&cache, verify);
         app.manage(Arc::clone(&blocker));
-        let (menu, submenu, controls) = match everglow_menu(app.handle(), &blocker) {
+        let (menu, controls) = match everglow_menu(app.handle(), &blocker) {
             Ok(parts) => parts,
             Err(err) => {
                 log_error!("Create Everglow menu: {err}");
@@ -684,7 +692,7 @@ fn main() {
         let popup_blocker = Arc::clone(&blocker);
         let downloads_fallback = data.clone();
         if let Err(err) = window.with_webview(move |view| {
-            if let Err(err) = chrome::install(&view, start_window.clone(), submenu, install_controls, verify) {
+            if let Err(err) = chrome::install(&view, start_window.clone(), install_controls, verify) {
                 log_error!("Unable to install desktop top bar: {err}");
                 startup::fail(&app_handle, "Could not prepare the desktop controls. Please retry.");
                 return;
@@ -694,7 +702,7 @@ fn main() {
                 startup::fail(&app_handle, "Could not prepare desktop updates. Please retry.");
                 return;
             }
-            let result = install_blocking(&view, blocker, start_window.clone());
+            let result = install_blocking(&view, blocker, start_window.clone(), verify);
             // Never load remote content before native protection is installed.
             if let Err(err) = result {
                 log_error!("Unable to enable WebView2 adblock: {err}. Update Microsoft Edge WebView2 Runtime.");
@@ -727,8 +735,19 @@ fn main() {
             startup::fail(&install_app_handle, "Could not prepare Everglow. Please retry.");
         }
         if !verify {
-            lists.refresh(cache);
+            lists.refresh(cache.clone());
             lists.spawn_stats_saver();
+            // `refresh` is TTL-gated (24 h) and only spawns when stale, so a
+            // long-running session re-checks cheaply instead of serving
+            // increasingly stale rules for days. A bare thread would keep
+            // the Blocker alive after exit; the async task ends with the app.
+            let lists = Arc::clone(&lists);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+                    lists.refresh(cache.clone());
+                }
+            });
         }
         updater::check_on_startup(app.handle(), verify);
         Ok(())

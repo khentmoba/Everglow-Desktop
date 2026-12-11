@@ -15,9 +15,12 @@ pub use crate::origins::HOME;
 
 /// Registrable domain (`domain` in adblock-crate terms) for `third_party`
 /// classification: the labels after the public suffix, or the hostname itself
-/// when it has no dot / is an IP. Mirrors the crate's embedded resolver for
-/// the common cases (single-level TLDs); a few well-known multi-level
-/// suffixes (`co.uk` and friends) are special-cased.
+/// when it has no dot / is an IP. Resolved with the full public-suffix list
+/// (`psl` crate, already in the tree via `addr`); hosts that *are* a public
+/// suffix fall back to the whole host. The previous hand-rolled suffix table
+/// covered only six multi-level suffixes, so hosts under unlisted ones
+/// (`*.com.cn`, `*.github.io`, …) collapsed to one registrable domain and
+/// `$third-party` / `$first-party` rules misclassified them.
 pub(crate) fn registered_domain(host: &str) -> String {
     registered_domain_slice(host).to_owned()
 }
@@ -25,33 +28,19 @@ pub(crate) fn registered_domain(host: &str) -> String {
 /// Allocation-free core of [`registered_domain`]: returns the registrable
 /// portion as a slice of `host` (trailing dot trimmed), so callers that
 /// compute it on the per-request path can compare slices instead of building
-/// a `Vec` of labels and a `format!` string for every request.
+/// a `Vec` of labels and a `format!` string for every request. Backed by the
+/// full public-suffix list via the `psl` crate: `domain_str` returns exactly
+/// the registrable suffix of the host (or `None` when the host *is* a public
+/// suffix or has no registrable part, where the whole host is the domain).
+/// Lookup is a binary search over the embedded list — the hot path stays
+/// allocation-free, and only single-label/IP hosts fall back unused.
 pub(crate) fn registered_domain_slice(host: &str) -> &str {
     let host = host.trim_end_matches('.');
-    // IPs have no registrable domain above the address itself.
-    if host.parse::<std::net::IpAddr>().is_ok() {
+    // IPs and dotless hosts have no registrable domain above the host itself.
+    if !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok() {
         return host;
     }
-    // Scan dots from the right: <=2 labels means the whole host is
-    // registrable; otherwise the last two (or three for multi-level public
-    // suffixes like `co.uk`) labels are.
-    let mut dots = host.rmatch_indices('.');
-    let Some((last_dot, _)) = dots.next() else {
-        return host;
-    };
-    let Some((second_dot, _)) = dots.next() else {
-        return host;
-    };
-    let _ = last_dot;
-    const MULTI_LEVEL_SUFFIXES: [&str; 6] =
-        ["co.uk", "org.uk", "com.au", "co.jp", "com.br", "co.nz"];
-    if MULTI_LEVEL_SUFFIXES.contains(&&host[second_dot + 1..]) {
-        return match dots.next() {
-            Some((third_dot, _)) => &host[third_dot + 1..],
-            None => host,
-        };
-    }
-    &host[second_dot + 1..]
+    psl::domain_str(host).unwrap_or(host)
 }
 
 /// Extract the host from an `http://`/`https://` URI by scanning, for the
@@ -1097,6 +1086,15 @@ mod tests {
         assert_eq!(registered_domain("a.b.example.co.uk"), "example.co.uk");
         assert_eq!(registered_domain("127.0.0.1"), "127.0.0.1");
         assert_eq!(registered_domain("localhost"), "localhost");
+        // Multi-level suffixes beyond the old hand-rolled table: these are
+        // the cases that motivated switching to the full public-suffix
+        // list. Under the old table every *.com.cn host collapsed to
+        // "com.cn" and every *.github.io host to "github.io", so unrelated
+        // registrable domains looked first-party to each other.
+        assert_eq!(registered_domain("a.example.com.cn"), "example.com.cn");
+        assert_eq!(registered_domain("b.other.com.cn"), "other.com.cn");
+        assert_eq!(registered_domain("x.github.io"), "x.github.io");
+        assert_eq!(registered_domain("deep.y.github.io"), "y.github.io");
     }
 
     #[test]
@@ -1499,6 +1497,10 @@ mod tests {
             "sub.deep.example.org.uk.",
             "x.com.br",
             "a.b.com.au",
+            "example.com.cn",
+            "other.com.cn",
+            "x.github.io",
+            "deep.y.github.io",
             "alone",
             "2001:db8::1",
         ] {

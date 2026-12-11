@@ -45,7 +45,15 @@ fn sanitize_filename(name: &str) -> String {
     };
     // Windows device names (CON, NUL, COM1...) and near-MAX_PATH names make
     // SetFileName fail, which the caller then misreads as a user cancel.
-    let stem = cleaned.split('.').next().unwrap_or(&cleaned);
+    // Windows path normalization strips trailing spaces/dots from each
+    // component, so `"CON .txt"` still resolves to the CON device: compare
+    // the stem with trailing spaces trimmed, or the reserved check is
+    // bypassed. (The stem is split at the first `.`, so no dot arm needed.)
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or(&cleaned)
+        .trim_end_matches(' ');
     let mut result = if RESERVED_STEMS
         .iter()
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
@@ -311,6 +319,9 @@ mod tests {
         assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
         assert_eq!(sanitize_filename("COM1.log"), "_COM1.log");
         assert_eq!(sanitize_filename("concert.txt"), "concert.txt");
+        // Windows strips trailing spaces from path components, so a stem of
+        // "CON " still resolves to the device; the check must trim it.
+        assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");
         // Over-long names truncate while preserving the extension.
         let long = format!("{}.mp4", "a".repeat(300));
         let cleaned = sanitize_filename(&long);

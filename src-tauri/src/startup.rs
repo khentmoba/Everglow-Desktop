@@ -148,6 +148,10 @@ fn retry(app: &AppHandle) {
             return;
         }
     }
+    // Tauri's `restart()` preserves the original argv (verify-mode's
+    // --verify flags survive) and cleans up resources — including the
+    // single-instance lock — before relaunching, so a hand-rolled spawn
+    // would race the lock and lose. Keep it for every mode.
     app.restart();
 }
 
