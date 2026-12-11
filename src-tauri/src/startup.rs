@@ -33,12 +33,15 @@ pub struct StartupState {
     verify: bool,
     /// App data dir for the persisted browser-crash counter.
     data_dir: Option<PathBuf>,
+    /// Audit M-2: set only by `note_browser_crash`; `clear_browser_crash`
+    /// skips its fsync write (and log line) while the flag is clear, so a
+    /// clean session never pays a write per navigation.
+    crash_dirty: AtomicBool,
 }
 
 impl StartupState {
     pub fn new(target: String, profile: PathBuf, verify: bool, data_dir: PathBuf) -> Self {
-        let target_url = url::Url::parse(&target)
-            .unwrap_or_else(|_| url::Url::parse(crate::blocker::HOME).expect("fixed Everglow URL"));
+        let target_url = url::Url::parse(&target).unwrap_or_else(|_| crate::origins::home_url());
         Self {
             status: Mutex::new(Status {
                 phase: "loading",
@@ -53,6 +56,7 @@ impl StartupState {
             profile,
             verify,
             data_dir: Some(data_dir),
+            crash_dirty: true.into(),
         }
     }
 
@@ -73,10 +77,22 @@ fn sync(app: &AppHandle) {
         .unwrap_or_else(|error| error.into_inner())
         .clone();
     if let Some(window) = app.get_webview_window("startup") {
-        let _ = window.eval(format!(
+        // Audit L-3: log (throttled) instead of discarding — a sync lost
+        // mid-navigation otherwise leaves no trace in desktop.log.
+        if let Err(err) = window.eval(format!(
             "window.dispatchEvent(new CustomEvent('everglow-startup-state', {{detail:{}}}))",
             serde_json::json!(status)
-        ));
+        )) {
+            static SYNC_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+                std::sync::OnceLock::new();
+            let count = SYNC_FAILURES
+                .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if count == 1 || count.is_multiple_of(100) {
+                log_error!("Startup status eval failed (#{count}): {err}");
+            }
+        }
     }
 }
 
@@ -191,12 +207,23 @@ pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
     record.count += 1;
     record.last = now;
     save_crash_record(&dir, &record);
+    // Audit M-2: the next successful navigation must persist the clear;
+    // until then `clear_browser_crash` is a no-op in a clean session.
+    app.state::<StartupState>()
+        .crash_dirty
+        .store(true, Ordering::Release);
     should_stop_restarting(&record, now)
 }
 
 /// A successful navigation proves the app can run; clear the streak so one
-/// bad day cannot haunt the next month.
+/// bad day cannot haunt the next month. Audit M-2: runs on every
+/// `NavigationCompleted` on the UI thread — skip the atomic fsync write
+/// entirely unless a crash was noted this session.
 pub(crate) fn clear_browser_crash(app: &AppHandle) {
+    let state = app.state::<StartupState>();
+    if !state.crash_dirty.swap(false, Ordering::AcqRel) {
+        return;
+    }
     let Some(dir) = crash_dir(app) else {
         return;
     };
@@ -338,7 +365,11 @@ fn create_window(app: &AppHandle, profile: &std::path::Path, verify: bool) -> ta
                         return Ok(());
                     };
                     let mut source = PWSTR::null();
-                    args.Source(&mut source)?;
+                    // Audit L-4: log and drop instead of propagating.
+                    if let Err(err) = args.Source(&mut source) {
+                        log_error!("Startup message source: {err}");
+                        return Ok(());
+                    }
                     if !local_source(&take_pwstr(source)) {
                         return Ok(());
                     }

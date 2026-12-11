@@ -880,11 +880,20 @@
       const label = event.detail.maximized ? 'Restore' : 'Maximize';
       maximize.setAttribute('aria-label', label);
       maximize.title = label;
-      // The inspection-failure warning stays until a newer title arrives
-      // (window-title sync), so a fail-open session never reads "protected".
+      // The inspection-failure warning stays while the native side reports
+      // `inspectionFailed`; only a sync without that flag may replace it
+      // with the title text, so a fail-open session never reads "protected"
+      // just because the window was maximized (audit M-1).
       const statusEl = root.querySelector('.status');
-      statusEl.textContent = event.detail.title?.replace(/^Everglow Desktop\s*[—-]?\s*/, '') || '';
-      delete statusEl.dataset.permanent;
+      if (event.detail.inspectionFailed) {
+        if (!statusEl.dataset.permanent) {
+          statusEl.textContent = 'Request inspection failed; ads may slip through. Please restart Everglow.';
+          statusEl.dataset.permanent = 'true';
+        }
+      } else {
+        statusEl.textContent = event.detail.title?.replace(/^Everglow Desktop\s*[—-]?\s*/, '') || '';
+        delete statusEl.dataset.permanent;
+      }
 
       const isAdblock = event.detail.adblock !== undefined
         ? event.detail.adblock

@@ -22,6 +22,13 @@ fn should_log_request_failure(count: u64) -> bool {
     count == 1 || count.is_multiple_of(10_000)
 }
 
+/// Set on the first request-inspection failure (fail-open). `sync_window`
+/// carries it in every payload so a routine title sync (maximize toggle,
+/// settings change, `set_title`) cannot silently clear the permanent
+/// "ads may slip through" warning back to "protected" (audit M-1).
+pub(crate) static INSPECTION_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 // Single-entry cache for the per-request Referer classification (audit
 // M-2). The Referer is the page URL — identical for the dozens-to-hundreds
 // of subresources on one page — but was re-parsed and re-resolved against
@@ -32,15 +39,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// `(source_host, source_domain)` for `referer`, parsing and doing the PSL
-/// lookup only on a cache miss. Both strings are owned: the referer text is
-/// a fresh `String` per request, and the cached copy is the comparison key.
-fn referer_classification(referer: &str) -> Option<(String, String)> {
+/// Run `f(source_host, source_domain)` for `referer`, parsing and doing the
+/// PSL lookup only on a cache miss. Audit L-1: the callback borrows the
+/// cached strings (the handler only compares/classifies, never retains), so
+/// a cache hit allocates nothing instead of cloning both strings per request.
+fn with_referer_classification<R>(referer: &str, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
     REFERER_CACHE.with(|cache| {
         let mut slot = cache.borrow_mut();
         if let Some((key, host, domain)) = slot.as_ref() {
             if key == referer {
-                return Some((host.clone(), domain.clone()));
+                return Some(f(host, domain));
             }
         }
         // Cache miss: take the host via the allocation-free scan used for
@@ -58,7 +66,7 @@ fn referer_classification(referer: &str) -> Option<(String, String)> {
         };
         let domain = blocker::registered_domain_slice(&host).to_owned();
         *slot = Some((referer.to_owned(), host.clone(), domain.clone()));
-        Some((host, domain))
+        Some(f(&host, &domain))
     })
 }
 use tauri::{
@@ -72,8 +80,9 @@ use webview2_com::{
 use windows::{
     core::{w, Interface, BOOL, HSTRING, PWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -83,6 +92,24 @@ use windows::{
         },
     },
 };
+
+/// Whether `pid` names a running process (audit L-7). `OpenProcess` +
+/// `GetExitCodeProcess == 259` (STILL_ACTIVE, kept inline so the crate
+/// doesn't need the Threading feature's constant); any failure reads as
+/// not-alive so the sweep still reclaims genuinely stale profiles.
+fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: pid comes from a directory name we just swept; the calls are
+    // the standard liveness probe and the handle is closed on every path.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == 259;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
 /// Owned `DesktopState` for the fullscreen subclass. Stored here instead of
 /// round-tripping an `Arc` through `SetWindowSubclass`'s ref data (audit
 /// L-6): the subclass reads a plain reference, so nothing is `from_raw`'d and
@@ -308,10 +335,17 @@ fn install_blocking(
                         );
                     }
                     if count == 1 {
+                        // Audit M-1: latch the flag first so every later
+                        // `sync_window` payload carries `inspectionFailed`
+                        // and re-asserts the warning, even if this direct
+                        // eval lands before the page listener exists.
+                        INSPECTION_FAILED.store(true, Ordering::Release);
                         if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.eval(
+                            if let Err(err) = window.eval(
                                 "window.dispatchEvent(new CustomEvent('everglow-inspection-error', {detail:'Request inspection failed; ads may slip through. Please restart Everglow.'}))",
-                            );
+                            ) {
+                                log_error!("Inspection-failure warning eval: {err}");
+                            }
                         }
                     }
                 };
@@ -356,34 +390,25 @@ fn install_blocking(
                     return Ok(());
                 }
                 let kind = request_kind(context);
+                let inspect = |source_host: &str, source_domain: &str| {
+                    let third_party = source_domain
+                        != blocker::registered_domain_slice(url.host_str().unwrap_or_default());
+                    blocker.blocks_inspected(&uri, &url, source_host, third_party, kind)
+                };
+                // Audit L-1: `with_referer_classification` borrows the cached
+                // (host, domain) straight into `inspect` — no clones on a hit.
                 let blocked = match referer_header
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .and_then(referer_classification)
+                    .and_then(|referer| with_referer_classification(referer, inspect))
                 {
-                    Some((source_host, source_domain)) => {
-                        let third_party = source_domain.as_str()
-                            != blocker::registered_domain_slice(url.host_str().unwrap_or_default());
-                        blocker.blocks_inspected(&uri, &url, &source_host, third_party, kind)
-                    }
+                    Some(blocked) => blocked,
                     None => {
                         let document = document_source
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
                         match document.as_ref() {
-                            Some((page_host, page_domain)) => {
-                                let third_party = page_domain.as_str()
-                                    != blocker::registered_domain_slice(
-                                        url.host_str().unwrap_or_default(),
-                                    );
-                                blocker.blocks_inspected(
-                                    &uri,
-                                    &url,
-                                    page_host.as_str(),
-                                    third_party,
-                                    kind,
-                                )
-                            }
+                            Some((page_host, page_domain)) => inspect(page_host, page_domain),
                             None => blocker.blocks_inspected(&uri, &url, "", true, kind),
                         }
                     }
@@ -620,18 +645,32 @@ fn main() {
             // Verification profiles are per-PID and were never cleaned up:
             // every --verify launch (3x per test run, plus restart retries)
             // left a full profile dir behind forever. Sweep stale siblings
-            // (everything except this process's own dir) before use.
+            // before use — but audit L-7: two concurrent verifies with
+            // different data dirs have different PIDs (so single-instance
+            // doesn't exclude each other); deleting a profile whose PID
+            // parses to a live process corrupts the other run. Skip recent
+            // dirs (<1h) and live-PID dirs.
             if let Ok(entries) = std::fs::read_dir(&data) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    let is_stale_profile = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with("verification-profile-")
-                                && path != profile
-                        });
-                    if is_stale_profile {
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                        continue;
+                    };
+                    let Some(pid_str) = name.strip_prefix("verification-profile-") else {
+                        continue;
+                    };
+                    if path == profile {
+                        continue;
+                    }
+                    let live_pid = pid_str.parse::<u32>().is_ok_and(process_is_alive);
+                    let recent = std::fs::metadata(&path).is_ok_and(|meta| {
+                        meta.modified().is_ok_and(|modified| {
+                            modified
+                                .elapsed()
+                                .is_ok_and(|age| age < std::time::Duration::from_secs(3600))
+                        })
+                    });
+                    if !live_pid && !recent {
                         let _ = std::fs::remove_dir_all(&path);
                     }
                 }
@@ -901,7 +940,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{referer_classification, should_log_request_failure};
+    use super::{should_log_request_failure, with_referer_classification};
 
     #[test]
     fn request_failure_logging_is_throttled_but_not_once_ever() {
@@ -920,17 +959,24 @@ mod tests {
 
     #[test]
     fn referer_classification_caches_the_page_url() {
-        let first = referer_classification("https://video.example.test/watch?id=1").unwrap();
+        // Audit L-1: the borrowed-callback form must return identical
+        // results on miss and hit (the hit no longer clones).
+        let classify = |referer: &str| {
+            with_referer_classification(referer, |host, domain| {
+                (host.to_owned(), domain.to_owned())
+            })
+        };
+        let first = classify("https://video.example.test/watch?id=1").unwrap();
         assert_eq!(first.0, "video.example.test");
         assert_eq!(first.1, "example.test");
         // Same referer again: identical result (cache hit path).
-        let again = referer_classification("https://video.example.test/watch?id=1").unwrap();
+        let again = classify("https://video.example.test/watch?id=1").unwrap();
         assert_eq!(first, again);
         // A different page replaces the cache entry.
-        let other = referer_classification("https://other.example.org/").unwrap();
+        let other = classify("https://other.example.org/").unwrap();
         assert_eq!(other.0, "other.example.org");
         // Unparseable referers stay unparseable (third-party fallback).
-        assert!(referer_classification("not a url").is_none());
-        assert!(referer_classification("").is_none());
+        assert!(classify("not a url").is_none());
+        assert!(classify("").is_none());
     }
 }

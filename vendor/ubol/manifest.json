@@ -53,66 +53,6 @@
         "path": "/rulesets/main/urlhaus-full.json"
       },
       {
-        "id": "adguard-mobile",
-        "enabled": false,
-        "path": "/rulesets/main/adguard-mobile.json"
-      },
-      {
-        "id": "block-lan",
-        "enabled": false,
-        "path": "/rulesets/main/block-lan.json"
-      },
-      {
-        "id": "adguard-spyware-url",
-        "enabled": false,
-        "path": "/rulesets/main/adguard-spyware-url.json"
-      },
-      {
-        "id": "annoyances-ai",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-ai.json"
-      },
-      {
-        "id": "annoyances-cookies",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-cookies.json"
-      },
-      {
-        "id": "annoyances-overlays",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-overlays.json"
-      },
-      {
-        "id": "annoyances-social",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-social.json"
-      },
-      {
-        "id": "annoyances-widgets",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-widgets.json"
-      },
-      {
-        "id": "annoyances-others",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-others.json"
-      },
-      {
-        "id": "annoyances-notifications",
-        "enabled": false,
-        "path": "/rulesets/main/annoyances-notifications.json"
-      },
-      {
-        "id": "ublock-experimental",
-        "enabled": false,
-        "path": "/rulesets/main/ublock-experimental.json"
-      },
-      {
-        "id": "ubol-tests",
-        "enabled": false,
-        "path": "/rulesets/main/ubol-tests.json"
-      },
-      {
         "id": "alb-0",
         "enabled": false,
         "path": "/rulesets/main/alb-0.json"

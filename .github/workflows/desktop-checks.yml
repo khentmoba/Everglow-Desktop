@@ -9,7 +9,9 @@ permissions:
 jobs:
   check:
     runs-on: windows-latest
-    timeout-minutes: 20
+    # 20 was marginal: cold-cache runs (test+clippy+fmt+install+release
+    # build+installer test) now exceed it and get cancelled mid-build.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -28,12 +30,11 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       # Pinned: cargo-audit 0.21.x cannot parse CVSS 4.0 advisories in the
       # RustSec DB and fails the whole job; 0.22.0 (cvss 2.2) handles them.
-      # (This install-action takes no `version` input; pin via tool@version.)
-      - uses: taiki-e/install-action@7fe7b8c79a3c5569643cf27dfc32456883a4cd4d # v2.62.16
-        with:
-          tool: cargo-audit@0.22.0
+      # `cargo install` (not taiki-e/install-action's binstall fallback,
+      # which needs `unzip` and dies with exit 127 on current runner images).
+      - run: cargo install cargo-audit --version 0.22.0 --locked
       - run: cargo audit --file src-tauri/Cargo.lock
-      - run: node scripts/audit-bundle.mjs
+      - run: node scripts/audit-bundle.mjs --check
       - run: node --check ui/chrome.js
       - run: node --check ui/startup.js
       - run: node --test scripts/release-contract.test.mjs

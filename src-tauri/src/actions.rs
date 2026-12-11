@@ -1,8 +1,5 @@
 //! One path for menu actions, whether they come from the native menu or the in-page title bar.
-use crate::{
-    blocker::{Blocker, HOME},
-    chrome, extension, set_fullscreen, updater,
-};
+use crate::{blocker::Blocker, chrome, extension, set_fullscreen, updater};
 use std::sync::{atomic::Ordering, Arc};
 use tauri::{menu::CheckMenuItem, Manager, WebviewWindow, Wry};
 
@@ -55,7 +52,9 @@ pub fn run(
     verify: bool,
 ) -> tauri::Result<()> {
     match action {
-        Action::Home => window.navigate(HOME.parse().expect("home URL")),
+        // Audit L-5: `home_url()` parses the const once (pinned by tests)
+        // instead of re-parsing (and panicking) on this UI-thread path.
+        Action::Home => window.navigate(crate::origins::home_url()),
         Action::Reload => window.reload(),
         Action::Fullscreen => window
             .is_fullscreen()

@@ -5,6 +5,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 use tauri::WebviewWindow;
 use webview2_com::{
@@ -248,9 +249,20 @@ fn record_download(dir: &Path, path: &Path) {
 
 fn notify(window: &WebviewWindow, state: &str, filename: &str) {
     let detail = serde_json::json!({ "state": state, "filename": filename });
-    let _ = window.eval(format!(
+    // Audit L-3: log (throttled) instead of discarding a lost notification.
+    if let Err(err) = window.eval(format!(
         "window.dispatchEvent(new CustomEvent('everglow-download-state', {{detail:{detail}}}))"
-    ));
+    )) {
+        static NOTIFY_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+            std::sync::OnceLock::new();
+        let count = NOTIFY_FAILURES
+            .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count == 1 || count.is_multiple_of(100) {
+            log_error!("Download notification eval failed (#{count}): {err}");
+        }
+    }
 }
 
 static DOWNLOAD_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
