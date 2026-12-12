@@ -231,8 +231,12 @@ pub fn install(
     // never becomes the startup-failure detail.
     {
         let manifest_path = path.join("manifest.json");
-        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) {
+        // Capped read (audit follow-up F5): every other state-file read
+        // is bounded (`read_capped`); this one ran uncapped on the UI
+        // thread, so a corrupt/replaced multi-GB manifest would hang or
+        // OOM startup. The legit manifest is ~3 KiB.
+        if let Some(bytes) = crate::blocker::read_capped(&manifest_path, 64 * 1024) {
+            if let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if let Some(version) = manifest.get("version").and_then(|v| v.as_str()) {
                     crate::diagnostics::record_info(&format!(
                         "Bundled uBOL extension version: {version}"
@@ -376,6 +380,140 @@ pub fn install(
     Ok(())
 }
 
+/// Whether an `Enable` completion must converge the physical extension
+/// state onto the newest intent. Two rapid toggles put two Enables in
+/// flight with no completion order (audit follow-up F2): when the older
+/// completion lands last it is generation-stale, and until it lands the
+/// physical state is whatever WebView2 applied last — which need not be
+/// the newest `DESIRED_ENABLED`. Convergence is needed exactly when the
+/// value this completion physically applied differs from the intent,
+/// i.e. `applied != desired`. Pure so the decision is unit-testable
+/// without COM.
+fn needs_convergence(applied: bool, desired: bool) -> bool {
+    applied != desired
+}
+
+/// Issue one follow-up `Enable(desired)` from a stale completion whose
+/// applied value disagrees with the newest intent (audit follow-up F2).
+/// Runs on the UI thread inside the stale completion handler, with the
+/// `ICoreWebView2BrowserExtension` already in hand. Completion handling
+/// mirrors the toggle path: success records the confirmed state,
+/// reloads, and — if a toggle landed during the flight (generation
+/// moved again, intent changed again) — converges once more; failure
+/// rolls DESIRED_ENABLED back to the confirmed state and reports
+/// through the *current* generation's error sink, so the UI still lands
+/// on reality instead of the newest toggle's optimistic layers.
+/// The error sink is read fresh per attempt (see
+/// [`CURRENT_TOGGLE_ERROR`]), never captured from the stale toggle.
+fn converge_enable(
+    extension: ICoreWebView2BrowserExtension,
+    window: WebviewWindow,
+    desired: bool,
+    generation: u64,
+) {
+    let converge_window = window.clone();
+    let converge_extension = extension.clone();
+    if let Err(err) = unsafe {
+        extension.Enable(
+            desired,
+            &BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
+                if let Err(error) = result {
+                    log_error!(
+                        "Toggle extension blocker: convergence Enable failed: {error} (reverting adblock state)"
+                    );
+                    if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+                        DESIRED_ENABLED.store(
+                            EXTENSION_ENABLED.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
+                        invoke_current_toggle_error();
+                    }
+                    return Ok(());
+                }
+                // This convergence Enable physically applied `desired`
+                // (the intent at its issue), whether or not it is still
+                // the newest toggle — record it like the toggle path
+                // does for its newest completion, so a later failed
+                // toggle reconciles to reality.
+                EXTENSION_ENABLED.store(desired, Ordering::Release);
+                let newest = DESIRED_ENABLED.load(Ordering::Acquire);
+                if needs_convergence(desired, newest) {
+                    // A toggle landed during the flight changed the
+                    // intent again: converge once more onto it rather
+                    // than leaving the stale value in place.
+                    converge_enable(
+                        converge_extension,
+                        converge_window,
+                        newest,
+                        TOGGLE_GENERATION.load(Ordering::Acquire),
+                    );
+                    return Ok(());
+                }
+                if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+                    if let Err(err) = window.reload() {
+                        log_error!("Reload after adblock toggle: {err}");
+                    }
+                }
+                Ok(())
+            })),
+        )
+    } {
+        log_error!(
+            "Toggle extension blocker: convergence Enable call failed: {err} (reverting adblock state)"
+        );
+        if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+            DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+            invoke_current_toggle_error();
+        }
+    }
+}
+
+/// Registry of the newest toggle's once-only error sink (audit
+/// follow-up F2): a stale completion that must converge reports failure
+/// through the *current* generation's callback, never its own — the
+/// stale toggle's `actions::run` layers already moved on, and its cell
+/// firing would roll the UI back to a state the newest toggle has since
+/// superseded. `.take()` under the lock keeps it exactly-once; a sink
+/// is replaced (not merged) on every `set_enabled` call.
+static CURRENT_TOGGLE_ERROR: Mutex<Option<ToggleErrorSink>> = Mutex::new(None);
+
+fn register_current_toggle_error(sink: ToggleErrorSink) {
+    *CURRENT_TOGGLE_ERROR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(sink);
+}
+
+/// Retire this generation's sink without firing it (audit follow-up
+/// D4): the newest generation succeeded, so no late convergence failure
+/// for it may report through its callback. Identity-checked against
+/// the toggle's own cell Arc — if a newer toggle already replaced the
+/// registry entry, its sink is left untouched (cell Arcs are unique per
+/// toggle; a cleared-or-replaced entry simply no-ops).
+fn clear_current_toggle_error(own: &ToggleErrorSink) {
+    let mut current = CURRENT_TOGGLE_ERROR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if current.as_ref().is_some_and(|sink| Arc::ptr_eq(sink, own)) {
+        *current = None;
+    }
+}
+
+fn invoke_current_toggle_error() {
+    let sink = CURRENT_TOGGLE_ERROR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(cell) = sink {
+        let callback = cell
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
 /// Toggles the extension layer. When the newest toggle cannot reach the
 /// extension (COM failure, `GetBrowserExtensions` error, `Enable` error),
 /// restores DESIRED_ENABLED to the extension's last known state
@@ -402,6 +540,10 @@ where
     // Clone kept outside the with_webview closure for its synchronous
     // failure path (the closure moves the original Arc by value).
     let sync_error_cell = Arc::clone(&on_error);
+    // Publish as the current generation's sink so a stale completion's
+    // convergence follow-up can report failure through this toggle's
+    // callback (audit follow-up F2). Replaced, not merged, per toggle.
+    register_current_toggle_error(Arc::clone(&on_error));
     // Synchronous-completion failure sink: runs when the casts or the
     // GetBrowserExtensions call itself fails, before any async completion
     // exists. Owns its copies so it can join the 'static with_webview
@@ -455,6 +597,8 @@ where
                                 let window = reload_window.clone();
                                 let enable_error_cell = Arc::clone(&on_error);
                                 let enable_generation = generation;
+                                let converge_extension = extension.clone();
+                                let converge_window = reload_window.clone();
                                 extension.Enable(
                                     target_enabled,
                                     &BrowserExtensionEnableCompletedHandler::create(Box::new(
@@ -502,13 +646,82 @@ where
                                             // the truth. Its unconditional-store
                                             // reasoning is preserved for the
                                             // newest completion.
+                                            //
+                                            // Audit follow-up F2: dropping the
+                                            // stale result without converging
+                                            // left the physical extension state
+                                            // at whatever WebView2 applied
+                                            // last, while DESIRED_ENABLED and
+                                            // the checkmark/title claimed the
+                                            // newest intent. When the value
+                                            // this completion physically
+                                            // applied differs from the newest
+                                            // intent, issue one follow-up
+                                            // Enable(newest intent) instead of
+                                            // returning — convergence, not
+                                            // abandonment. The follow-up
+                                            // reports failure through the
+                                            // current generation's sink (see
+                                            // `converge_enable`).
+                                            //
+                                            // Audit follow-up D2: record this
+                                            // completion's physically applied
+                                            // value as the confirmed state
+                                            // unconditionally, even stale —
+                                            // if the convergence follow-up then
+                                            // fails, the rollback below (and
+                                            // `actions::run` via
+                                            // `desired_enabled_confirmed()`)
+                                            // must reconcile to physical
+                                            // reality (this value), not to the
+                                            // pre-stale confirmed value while
+                                            // the extension holds `target`. The
+                                            // L-1 concern (a stale landing
+                                            // becoming "the truth") is now
+                                            // handled by convergence itself,
+                                            // which re-applies the newest
+                                            // intent whenever they differ, so
+                                            // storing the applied value here
+                                            // can only be overwritten by the
+                                            // newest intent's own Enable.
                                             if TOGGLE_GENERATION.load(Ordering::Acquire)
                                                 != generation
                                             {
+                                                EXTENSION_ENABLED.store(
+                                                    target_enabled,
+                                                    Ordering::Release,
+                                                );
+                                                let newest = DESIRED_ENABLED
+                                                    .load(Ordering::Acquire);
+                                                if needs_convergence(
+                                                    target_enabled,
+                                                    newest,
+                                                ) {
+                                                    converge_enable(
+                                                        converge_extension,
+                                                        converge_window,
+                                                        newest,
+                                                        TOGGLE_GENERATION
+                                                            .load(Ordering::Acquire),
+                                                    );
+                                                }
                                                 return Ok(());
                                             }
                                             EXTENSION_ENABLED
                                                 .store(target_enabled, Ordering::Release);
+                                            // Audit follow-up D4: the newest
+                                            // toggle succeeded — retire its
+                                            // error sink (identity-checked
+                                            // against this toggle's cell, so
+                                            // a newer toggle's sink is never
+                                            // dropped) so a late convergence
+                                            // failure for this same generation
+                                            // cannot fire a spurious "Could
+                                            // not update" rollback after
+                                            // success.
+                                            clear_current_toggle_error(
+                                                &enable_error_cell,
+                                            );
                                             if let Err(err) = window.reload() {
                                                 log_error!("Reload after adblock toggle: {err}");
                                             }
@@ -636,5 +849,74 @@ mod tests {
         assert!(!extension_matches(&any, None));
         let web = Url::parse("https://example.com/").unwrap();
         assert!(!extension_matches(&web, None));
+    }
+
+    #[test]
+    fn convergence_decision_is_applied_neq_desired() {
+        // Audit follow-up F2/D2: the stale-completion convergence decision
+        // is exactly `applied != desired` — a stale Enable that physically
+        // applied the newest intent needs no follow-up (the newest layers
+        // already agree with reality), and any disagreement must converge.
+        use super::needs_convergence;
+        assert!(!needs_convergence(true, true));
+        assert!(!needs_convergence(false, false));
+        assert!(needs_convergence(true, false));
+        assert!(needs_convergence(false, true));
+    }
+
+    #[test]
+    fn current_toggle_error_sink_is_latest_and_exactly_once() {
+        // Audit follow-up F2: registration replaces (never merges), and
+        // invocation drains the cell exactly once — a stale convergence
+        // failure reports through the newest toggle's callback, and a
+        // second invoke is a no-op. The registry is process-global, so
+        // this test serializes on the same cells it drains.
+        use super::CURRENT_TOGGLE_ERROR;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let make_sink = |hits: &Arc<AtomicUsize>| {
+            let hits = Arc::clone(hits);
+            Arc::new(Mutex::new(Some(Box::new(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }) as Box<dyn FnOnce() + Send>)))
+        };
+        super::register_current_toggle_error(make_sink(&hits));
+        super::invoke_current_toggle_error();
+        super::invoke_current_toggle_error();
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "exactly once");
+        // Replacement: a newer registration supersedes an un-invoked one.
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        super::register_current_toggle_error(make_sink(&hits));
+        super::register_current_toggle_error(make_sink(&hits2));
+        super::invoke_current_toggle_error();
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "superseded sink dropped");
+        assert_eq!(hits2.load(Ordering::SeqCst), 1, "newest sink fires");
+        // Identity-checked clear (audit follow-up D4): clearing with a
+        // superseded generation's cell must not drop the newest sink;
+        // clearing with the registered cell retires it silently.
+        let hits3 = Arc::new(AtomicUsize::new(0));
+        let sink3 = make_sink(&hits3);
+        super::register_current_toggle_error(Arc::clone(&sink3));
+        let stale = make_sink(&hits2);
+        super::clear_current_toggle_error(&stale);
+        super::invoke_current_toggle_error();
+        assert_eq!(
+            hits3.load(Ordering::SeqCst),
+            1,
+            "newest sink survived stale clear"
+        );
+        let hits4 = Arc::new(AtomicUsize::new(0));
+        let sink4 = make_sink(&hits4);
+        super::register_current_toggle_error(Arc::clone(&sink4));
+        super::clear_current_toggle_error(&sink4);
+        super::invoke_current_toggle_error();
+        assert_eq!(hits4.load(Ordering::SeqCst), 0, "cleared sink stays silent");
+        // Leave the registry empty for other tests.
+        *CURRENT_TOGGLE_ERROR
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 }

@@ -90,6 +90,17 @@ pub fn init(path: PathBuf) {
 /// a poisoned mutex (panic inside `record`) returns `Err(Poisoned)` from
 /// `try_lock` — recover via `into_inner()` like `record()` does, so the
 /// panic-during-logging case is exactly the one that still records.
+/// Best-effort stderr echo for the logging paths (audit follow-up F4):
+/// `eprintln!` *panics* when the write to stderr fails (std's `_eprint`
+/// expects success), so a closed terminal / broken pipe in a debug build
+/// would unwind — or, inside the panic hook itself, abort before the file
+/// record is written. Logging must never panic: ignore the result.
+/// (No console in release builds — this is still a no-op there.)
+fn echo_stderr(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let location = info
@@ -98,7 +109,7 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "<unknown location>".to_owned());
         let payload = panic_payload_string(info.payload());
         let message = format!("panic at {location}: {payload}");
-        eprintln!("{message}");
+        echo_stderr(&message);
         if let Some(log) = LOG.get() {
             // Never block (or deadlock) from inside a panic: try once,
             // non-blocking. Poisoned is recoverable (into_inner); only a
@@ -128,7 +139,7 @@ fn panic_payload_string(payload: &dyn std::any::Any) -> String {
 }
 
 pub fn record(message: &str) {
-    eprintln!("{message}");
+    echo_stderr(message);
     let Some(log) = LOG.get() else { return };
     // Recover from poisoning like every other module: diagnostics must keep
     // working precisely when something else panicked while holding the lock.
@@ -141,7 +152,7 @@ pub fn record(message: &str) {
 /// uBOL version) cannot masquerade as the failure detail shown on the
 /// recovery screen. Use only for non-error notices.
 pub fn record_info(message: &str) {
-    eprintln!("{message}");
+    echo_stderr(message);
     let Some(log) = LOG.get() else { return };
     let mut log = log.lock().unwrap_or_else(|error| error.into_inner());
     record_into_info(&mut log, message);
@@ -199,7 +210,7 @@ fn record_into_inner(log: &mut Log, message: &str, is_error: bool) {
             }
             Err(err) => {
                 log.rotation_failed_records = 1;
-                eprintln!("Log rotation failed ({err}); truncating in place");
+                echo_stderr(&format!("Log rotation failed ({err}); truncating in place"));
                 match OpenOptions::new()
                     .write(true)
                     .truncate(true)
