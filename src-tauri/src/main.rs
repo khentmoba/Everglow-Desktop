@@ -604,7 +604,15 @@ fn install_blocking(
 /// nothing triggers exit when `windows: []`). The log line may itself fail
 /// (e.g. the data folder could not be created), so the dialog is the trace.
 pub(crate) fn fatal_startup(detail: &str) -> ! {
-    eprintln!("Everglow Desktop could not start: {detail}");
+    // Non-panicking stderr echo (audit follow-up F4): a broken-pipe stderr
+    // must not unwind before the file record + dialog below.
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "Everglow Desktop could not start: {detail}"
+        );
+    }
     diagnostics::record(&format!("Fatal startup: {detail}"));
     // Audit S2: MessageBoxW pumps its own modal message loop. Callers
     // include WebView2 COM callbacks (browser-process death), where a

@@ -239,15 +239,28 @@ fn workspace_areas(
         .collect()
 }
 
-fn query_layout<R: tauri::Runtime>(
+/// Resolve the HWND (a Tauri UI-thread round-trip) — done *before*
+/// `write_lock` so it never happens while holding it (audit S1).
+fn resolve_hwnd<R: tauri::Runtime>(
     window: &WebviewWindow<R>,
+) -> Result<windows::Win32::Foundation::HWND, Box<dyn std::error::Error>> {
+    Ok(window.hwnd()?)
+}
+
+/// Read placement from an already-resolved HWND. Pure Win32 — no Tauri
+/// marshal — so it is safe to call while holding `write_lock` (audit
+/// follow-up F3): re-reading under the lock means the writer that
+/// *acquires last* writes the placement as of its acquisition, not as
+/// of a stale pre-lock capture.
+fn query_layout(
+    hwnd: windows::Win32::Foundation::HWND,
 ) -> Result<Layout, Box<dyn std::error::Error>> {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
     unsafe {
-        GetWindowPlacement(window.hwnd()?, &mut placement)?;
+        GetWindowPlacement(hwnd, &mut placement)?;
     }
     let rect = placement.rcNormalPosition;
     Ok(Layout {
@@ -276,17 +289,20 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     // Serialize file writes (see DesktopState::write_lock): snapshot under
     // `preferences`, write unlocked, then assign under the same write lock
     // so disk and memory never diverge. Readers still never queue behind fsync.
-    // Audit S1: placement is queried BEFORE the lock (a Tauri `hwnd()`
+    // Audit S1: the HWND is resolved BEFORE the lock (a Tauri `hwnd()`
     // round-trip to the UI thread must never happen while holding
     // `write_lock` — a debouncer holding the lock and waiting for the UI
     // thread deadlocks against a close/exit save on the UI thread
     // blocked on the lock without pumping; CI caught exactly that hang).
-    // Such a stale capture can only land if this save acquired
-    // `write_lock` BEFORE the newer close/exit save, in which case the
-    // close/exit save — acquiring last — overwrites it with the truth.
-    // The preferences check is repeated under the lock for the same reason.
-    let next_layout = match query_layout(window) {
-        Ok(layout) => layout,
+    // Audit follow-up F3: the placement itself is re-read with raw
+    // `GetWindowPlacement(hwnd)` *after* acquiring the lock (pure Win32
+    // on the captured handle, no UI-thread marshal, so S1 is not
+    // reintroduced) — the pre-lock capture could otherwise land *after*
+    // a newer close/exit save that acquired the lock in between,
+    // overwriting the truth with a stale position. The preferences
+    // check is repeated under the lock for the same reason.
+    let hwnd = match resolve_hwnd(window) {
+        Ok(hwnd) => hwnd,
         Err(error) => {
             log_error!("Save window layout: {error}");
             return;
@@ -296,6 +312,13 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
         .write_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let next_layout = match query_layout(hwnd) {
+        Ok(layout) => layout,
+        Err(error) => {
+            log_error!("Save window layout: {error}");
+            return;
+        }
+    };
     let next_preferences = {
         let preferences = state
             .preferences
@@ -428,14 +451,39 @@ fn release_cache_latch(state: &DesktopState, generation: u64) -> bool {
 /// operation via the same atomic `release_cache_latch` the completions
 /// use and reports failure — unless the operation already finished and
 /// claimed the release itself.
-fn spawn_cache_watchdog(window: WebviewWindow, generation: u64) {
-    std::thread::spawn(move || {
-        std::thread::sleep(CACHE_CLEAR_WATCHDOG);
-        let state = window.state::<Arc<DesktopState>>();
-        if release_cache_latch(&state, generation) {
-            cache_status(&window, "Could not clear cached files. Please try again.");
+/// Returns whether the watchdog thread actually spawned. On failure the
+/// caller must abort the clear *before* starting it: claiming the latch
+/// here and then letting `clear_cache` proceed would strand the UI on
+/// "Clearing…" forever, because every later release loses the
+/// generation CAS to this claim (audit follow-up D1).
+fn spawn_cache_watchdog(window: WebviewWindow, generation: u64) -> bool {
+    // Fallible spawn (audit follow-up F1): a refused thread must not
+    // panic the UI message thread mid-clear. Degrade by claiming the
+    // latch now — the clear button stays usable and reports failure —
+    // instead of leaving `cache_busy` set forever (which is exactly
+    // what the watchdog exists to prevent). The closure takes its own
+    // clone so the error arm below can still use `window`.
+    let thread_window = window.clone();
+    match std::thread::Builder::new()
+        .name("everglow-cache-watchdog".into())
+        .spawn(move || {
+            let window = thread_window;
+            std::thread::sleep(CACHE_CLEAR_WATCHDOG);
+            let state = window.state::<Arc<DesktopState>>();
+            if release_cache_latch(&state, generation) {
+                cache_status(&window, "Could not clear cached files. Please try again.");
+            }
+        }) {
+        Ok(_) => true,
+        Err(err) => {
+            let state = window.state::<Arc<DesktopState>>();
+            if release_cache_latch(&state, generation) {
+                cache_status(&window, "Could not clear cached files. Please try again.");
+            }
+            log_error!("Spawn cache watchdog thread: {err}");
+            false
         }
-    });
+    }
 }
 
 pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
@@ -452,7 +500,13 @@ pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
     // completion or the watchdog claims first wins, and a late completion
     // can never clear a newer operation's latch or overwrite its status.
     let generation = state.cache_generation.fetch_add(1, Ordering::AcqRel) + 1;
-    spawn_cache_watchdog(window.clone(), generation);
+    if !spawn_cache_watchdog(window.clone(), generation) {
+        // The watchdog already claimed the latch and reported failure
+        // (audit follow-up D1): abort before the "Clearing…" status and
+        // ClearBrowsingData, or the completion loses the generation CAS
+        // and the UI strands on "Clearing…" with the button disabled.
+        return Ok(());
+    }
     cache_status(window, "Clearing cached files…");
     let callback_window = window.clone();
     let callback_generation = generation;
@@ -522,31 +576,38 @@ pub fn open_log_folder(verify: bool) {
         }
         return;
     }
-    std::thread::spawn(move || {
-        let target = HSTRING::from(dir.as_os_str());
-        let launched = unsafe {
-            let com_initialized =
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-            let result = ShellExecuteW(
-                None,
-                w!("open"),
-                &target,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-            if com_initialized {
-                CoUninitialize();
+    // Fallible spawn (audit follow-up F1): a refused thread logs and
+    // drops the folder-open instead of panicking the settings click.
+    if let Err(err) = std::thread::Builder::new()
+        .name("everglow-open-log-folder".into())
+        .spawn(move || {
+            let target = HSTRING::from(dir.as_os_str());
+            let launched = unsafe {
+                let com_initialized =
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+                let result = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    &target,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+                if com_initialized {
+                    CoUninitialize();
+                }
+                result
+            };
+            if launched.0 as isize <= 32 {
+                log_error!(
+                    "Open log folder: ShellExecute returned {}",
+                    launched.0 as isize
+                );
             }
-            result
-        };
-        if launched.0 as isize <= 32 {
-            log_error!(
-                "Open log folder: ShellExecute returned {}",
-                launched.0 as isize
-            );
-        }
-    });
+        })
+    {
+        log_error!("Open log folder: spawn failed: {err}");
+    }
 }
 
 #[cfg(test)]

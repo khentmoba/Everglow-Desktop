@@ -415,12 +415,14 @@ fn load_meta(cache: &Path) -> RefreshMeta {
 /// for them: a corrupt or stray multi-hundred-MB cache must not hang or OOM
 /// startup before the size cap is ever consulted.
 fn read_cached_text(cache: &Path) -> Option<String> {
-    let len = std::fs::metadata(cache).ok()?.len();
-    if len > MAX_COMBINED_CACHE_BYTES as u64 {
-        log_error!("Adblock cache too large ({len} bytes); ignoring it");
-        return None;
-    }
-    match std::fs::read_to_string(cache) {
+    // Bounded read (audit follow-up F6): the old metadata-length-then-
+    // `read_to_string` pattern reintroduced the growing-file race that
+    // `read_capped`'s `take(cap + 1)` was added to close — a cache that
+    // grows between the length check and the read allocated unboundedly.
+    // (`read_capped` already logs the oversized case, so the explicit
+    // length check is gone.)
+    let bytes = read_capped(cache, MAX_COMBINED_CACHE_BYTES as u64)?;
+    match String::from_utf8(bytes) {
         Ok(text) if valid_cache(&text) => Some(text),
         Ok(_) => {
             log_error!("Adblock cache invalid; ignoring it");
@@ -708,8 +710,10 @@ impl Blocker {
     /// dance plus a verify-mode exemption, and navigation does not start
     /// until the extension handshake completes anyway. Measure
     /// `Blocker::new` duration in a debug log before restructuring — if it
-    /// exceeds ~50 ms on target hardware, defer then.
+    /// exceeds ~50 ms on target hardware, defer then. (Follow-up F7:
+    /// construction is now timed into desktop.log on every launch.)
     pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
+        let construction_started = std::time::Instant::now();
         // `deferred_cache_parse` holds the on-disk cache text when no snapshot
         // exists yet (the one-time 0.6.x -> 0.7.0 upgrade path). Parsing the
         // full ~136k-line cache inline would freeze first paint on the setup
@@ -754,54 +758,73 @@ impl Blocker {
         {
             let cache_path = cache.to_path_buf();
             let writer = Arc::clone(&blocker);
-            std::thread::spawn(move || {
-                prune_stale_snapshots(&cache_path);
-                if let Some(cached) = deferred_cache_parse {
-                    // Upgrade path: parse the cached lists off the setup thread,
-                    // swap them in, and persist a snapshot for the next launch.
-                    // The generation check keeps a concurrent refresh() (which
-                    // bumps snapshot_generation) authoritative. Parse+serialize
-                    // run unlocked: snapshot_lock only serializes file writes
-                    // (refresh() takes it for cache/snapshot/meta), and holding
-                    // it across the multi-second parse stalled refresh writes.
-                    if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
-                        return;
-                    }
-                    let engine = engine_from_lines(cached.lines());
-                    let bytes = engine.serialize();
-                    // Hold snapshot_lock across the swap AND the write
-                    // (audit C1 companion): re-checking generation only
-                    // under the engine write lock left a window where a
-                    // concurrent refresh() could persist a fresh snapshot
-                    // while this thread then overwrote it with the stale
-                    // parsed cache.
-                    let _guard = writer
-                        .snapshot_lock
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
-                        return;
-                    }
-                    {
-                        let mut slot = writer
-                            .engine
-                            .write()
+            // Fallible spawn (audit follow-up F1): bare `thread::spawn`
+            // panics when the OS refuses thread creation — an abort in
+            // release (`panic = "abort"`) instead of a degraded start.
+            if let Err(err) = std::thread::Builder::new()
+                .name("everglow-snapshot".into())
+                .spawn(move || {
+                    prune_stale_snapshots(&cache_path);
+                    if let Some(cached) = deferred_cache_parse {
+                        // Upgrade path: parse the cached lists off the setup thread,
+                        // swap them in, and persist a snapshot for the next launch.
+                        // The generation check keeps a concurrent refresh() (which
+                        // bumps snapshot_generation) authoritative. Parse+serialize
+                        // run unlocked: snapshot_lock only serializes file writes
+                        // (refresh() takes it for cache/snapshot/meta), and holding
+                        // it across the multi-second parse stalled refresh writes.
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        let engine = engine_from_lines(cached.lines());
+                        let bytes = engine.serialize();
+                        // Hold snapshot_lock across the swap AND the write
+                        // (audit C1 companion): re-checking generation only
+                        // under the engine write lock left a window where a
+                        // concurrent refresh() could persist a fresh snapshot
+                        // while this thread then overwrote it with the stale
+                        // parsed cache.
+                        let _guard = writer
+                            .snapshot_lock
+                            .lock()
                             .unwrap_or_else(|error| error.into_inner());
                         if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
                             return;
                         }
-                        let old = std::mem::replace(&mut *slot, engine);
-                        drop(slot);
-                        drop(old);
+                        {
+                            let mut slot = writer
+                                .engine
+                                .write()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                                return;
+                            }
+                            let old = std::mem::replace(&mut *slot, engine);
+                            drop(slot);
+                            drop(old);
+                        }
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        if let Err(err) = write_bytes_atomic(&snapshot_path(&cache_path), &bytes) {
+                            log_error!("Adblock snapshot write: {err}");
+                        }
                     }
-                    if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
-                        return;
-                    }
-                    if let Err(err) = write_bytes_atomic(&snapshot_path(&cache_path), &bytes) {
-                        log_error!("Adblock snapshot write: {err}");
-                    }
-                }
-            });
+                })
+            {
+                log_error!("Spawn snapshot thread: {err}");
+            }
+        }
+        if !verify {
+            // Audit follow-up F7: time the synchronous snapshot
+            // deserialize so a slow-disk/AV-hit regression is visible in
+            // desktop.log instead of silently lengthening the loading
+            // screen (the F8 note's own trigger: >~50 ms means defer).
+            // Info channel only — never `last_error`.
+            crate::diagnostics::record_info(&format!(
+                "Blocker construction took {} ms",
+                construction_started.elapsed().as_millis()
+            ));
         }
         blocker
     }
@@ -926,15 +949,23 @@ impl Blocker {
             return;
         }
         let saver = Arc::clone(self);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(60));
-            if Arc::strong_count(&saver) <= 1 {
-                break;
-            }
-            // Skip the fsync write when the totals haven't moved; exit-time
-            // `save_stats` still persists unconditionally.
-            saver.save_stats_if_changed();
-        });
+        // Fallible spawn (audit follow-up F1): a refused thread must
+        // degrade to "no periodic saver" (exit-time save still persists),
+        // not panic/abort.
+        if let Err(err) = std::thread::Builder::new()
+            .name("everglow-stats-saver".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(60));
+                if Arc::strong_count(&saver) <= 1 {
+                    break;
+                }
+                // Skip the fsync write when the totals haven't moved; exit-time
+                // `save_stats` still persists unconditionally.
+                saver.save_stats_if_changed();
+            })
+        {
+            log_error!("Spawn stats saver thread: {err}");
+        }
     }
 
     /// Persist lifetime totals. Called on app exit and before an update restart.
@@ -1007,51 +1038,63 @@ impl Blocker {
         }
         let blocker = Arc::clone(self);
         let guard_blocker = Arc::clone(self);
-        std::thread::spawn(move || {
-            let _guard = RefreshGuard(guard_blocker);
-            // One delayed retry: a startup-time network hiccup should not leave
-            // stale rules until the next relaunch. The cache TTL still gates
-            // every attempt, so this never turns into a polling loop.
-            let mut attempts = 0;
-            loop {
-                attempts += 1;
-                let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-                    let agent: ureq::Agent = ureq::Agent::config_builder()
-                        .timeout_global(Some(Duration::from_secs(20)))
-                        .max_redirects(0)
-                        .http_status_as_error(false)
-                        .build()
-                        .into();
-                    let cached_text = read_cached_text(&cache);
-                    let existing_meta = cached_text.as_ref().map(|_| load_meta(&cache));
-                    let Some((text, next_meta)) = fetch_all_lists(
-                        &agent,
-                        &LIST_URLS,
-                        existing_meta.as_ref(),
-                        cached_text.as_deref(),
-                    )?
-                    else {
-                        let _guard = blocker
-                            .snapshot_lock
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        touch_cache(&cache);
-                        return Ok(());
-                    };
-                    let updated = engine_from_lines(text.lines());
-                    apply_refresh(&blocker, &cache, &text, updated, &next_meta)?;
-                    Ok(())
-                })();
-                let succeeded = result.is_ok();
-                if let Err(err) = &result {
-                    log_error!("Adblock refresh (attempt {attempts}): {err}");
+        // Fallible spawn (audit follow-up F1): `refreshing` was already
+        // swapped true above, and bare `thread::spawn` panics on OS
+        // refusal — an abort in release, and in debug the panic unwinds
+        // past the not-yet-constructed RefreshGuard, latching
+        // `refreshing` forever (every later refresh silently no-ops).
+        // On error, hand the flag back before returning.
+        if let Err(err) = std::thread::Builder::new()
+            .name("everglow-adblock-refresh".into())
+            .spawn(move || {
+                let _guard = RefreshGuard(guard_blocker);
+                // One delayed retry: a startup-time network hiccup should not leave
+                // stale rules until the next relaunch. The cache TTL still gates
+                // every attempt, so this never turns into a polling loop.
+                let mut attempts = 0;
+                loop {
+                    attempts += 1;
+                    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                        let agent: ureq::Agent = ureq::Agent::config_builder()
+                            .timeout_global(Some(Duration::from_secs(20)))
+                            .max_redirects(0)
+                            .http_status_as_error(false)
+                            .build()
+                            .into();
+                        let cached_text = read_cached_text(&cache);
+                        let existing_meta = cached_text.as_ref().map(|_| load_meta(&cache));
+                        let Some((text, next_meta)) = fetch_all_lists(
+                            &agent,
+                            &LIST_URLS,
+                            existing_meta.as_ref(),
+                            cached_text.as_deref(),
+                        )?
+                        else {
+                            let _guard = blocker
+                                .snapshot_lock
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            touch_cache(&cache);
+                            return Ok(());
+                        };
+                        let updated = engine_from_lines(text.lines());
+                        apply_refresh(&blocker, &cache, &text, updated, &next_meta)?;
+                        Ok(())
+                    })();
+                    let succeeded = result.is_ok();
+                    if let Err(err) = &result {
+                        log_error!("Adblock refresh (attempt {attempts}): {err}");
+                    }
+                    if succeeded || attempts >= 2 || cache_is_fresh(&cache, SystemTime::now()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(60 * attempts));
                 }
-                if succeeded || attempts >= 2 || cache_is_fresh(&cache, SystemTime::now()) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(60 * attempts));
-            }
-        });
+            })
+        {
+            self.refreshing.store(false, Ordering::Release);
+            log_error!("Spawn adblock refresh thread: {err}");
+        }
     }
 }
 
@@ -1990,6 +2033,27 @@ mod tests {
         );
         assert!(valid_cache(&round2.0));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn valid_cache_still_loads_through_bounded_read() {
+        // Audit follow-up F6: `read_cached_text` now reads through
+        // `read_capped`'s bounded `take(cap + 1)` instead of
+        // metadata-then-`read_to_string`; the oversized-refusal half is
+        // covered by `oversized_cache_is_ignored_without_reading_it_to_string`
+        // below. This half pins that a valid cache still loads through
+        // the bounded path (`[Adblock Plus` header + >1000 lines).
+        let dir =
+            std::env::temp_dir().join(format!("everglow-growcache-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut valid = String::from("[Adblock Plus 2.0]\n");
+        for i in 0..1001 {
+            valid.push_str(&format!("||ads{i}.example.com^\n"));
+        }
+        std::fs::write(&cache, &valid).unwrap();
+        assert!(read_cached_text(&cache).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

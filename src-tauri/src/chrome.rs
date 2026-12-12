@@ -264,7 +264,11 @@ pub fn watch_top_edge(window: &WebviewWindow) {
         return;
     }
     let window = window.clone();
-    std::thread::spawn(move || {
+    // Fallible spawn (audit follow-up F1): a refused thread degrades to
+    // "no top-edge reveal" instead of panicking setup / aborting release.
+    if let Err(err) = std::thread::Builder::new()
+        .name("everglow-top-edge".into())
+        .spawn(move || {
         let mut was_at_edge = false;
         let mut consecutive_failures: u32 = 0;
         let mut last_cursor: Option<(i32, i32)> = None;
@@ -338,7 +342,10 @@ pub fn watch_top_edge(window: &WebviewWindow) {
             let wait = (base_wait * backoff as u32).min(std::time::Duration::from_secs(5));
             desktop.wait_edge_watcher(wait);
         }
-    });
+        })
+    {
+        log_error!("Spawn top-edge watcher thread: {err}");
+    }
 }
 
 pub fn install(
@@ -535,7 +542,7 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_destructive_slot_at, is_destructive, next_zoom, trusted};
+    use super::{claim_destructive_slot_at, is_destructive, next_zoom, script, trusted};
     use std::{
         sync::Mutex,
         time::{Duration, Instant},
@@ -555,6 +562,25 @@ mod tests {
         ] {
             assert!(!trusted(source, false), "{source}");
         }
+    }
+
+    #[test]
+    fn chrome_script_embeds_origins_as_raw_json() {
+        // Audit follow-up F8: the origins are now embedded as a raw JSON
+        // array literal (`const allowedOrigins = __EVERGLOW_ORIGINS__;`),
+        // matching website_bridge.rs. The old single-quoted
+        // `JSON.parse('…')` form silently broke the whole titlebar script
+        // for any future origin containing `'`, `\`, or a newline.
+        let text = script(false);
+        assert!(
+            text.contains("const allowedOrigins = ["),
+            "raw JSON array literal expected"
+        );
+        assert!(!text.contains("JSON.parse('"), "no JSON.parse('…') form");
+        assert!(
+            text.contains("https://everglow-1c6db.web.app"),
+            "trusted origin present"
+        );
     }
 
     #[test]

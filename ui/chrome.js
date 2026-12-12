@@ -1,5 +1,5 @@
 (() => {
-  const allowedOrigins = JSON.parse('__EVERGLOW_ORIGINS__');
+  const allowedOrigins = __EVERGLOW_ORIGINS__;
   // Match the Rust origin gate (origins::allows_origin): compare protocol +
   // dot-stripped hostname + port instead of the raw origin string, which
   // keeps a trailing FQDN dot the Rust gate accepts.
