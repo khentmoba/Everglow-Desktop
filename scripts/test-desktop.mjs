@@ -791,7 +791,7 @@ try {
     await evaluate("window.chrome.webview.postMessage('everglow-window:state'); true").catch(() => {});
     if (!await until(titlebarChecked, 15000)) {
       let diagnostic = 'unavailable';
-      try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, titlebar: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=titlebar]')?.checked, layout: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=layout]')?.checked, pinned: document.querySelector('everglow-titlebar')?.hasAttribute('open')})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+      try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, titlebar: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=titlebar]')?.checked, layout: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=layout]')?.checked, pinned: document.querySelector('everglow-titlebar')?.hasAttribute('open'), persisted: JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json')).toString()).alwaysShowTitlebar})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
       assert.fail(`Title bar preference persists across relaunch (state: ${JSON.stringify(diagnostic)})`);
     }
   }
