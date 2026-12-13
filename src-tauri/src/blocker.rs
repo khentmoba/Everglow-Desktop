@@ -396,9 +396,11 @@ fn cache_is_fresh(cache: &Path, now: SystemTime) -> bool {
 /// Best-effort throughout, exactly like the `set_modified` calls in
 /// [`touch_cache`].
 fn expire_cache(cache: &Path) {
-    // Audit L-6: plain subtraction panics if the clock sits within TTL+60s
-    // of the epoch (clock set near 1970). `checked_sub` + epoch fallback
-    // keeps every staleness comparison intact on such a clock.
+    // Audit L-6 / follow-up F4: plain subtraction panics if the clock sits
+    // within TTL+60s of the epoch (clock set near 1970), and with the
+    // release profile's `panic = "abort"` that turns this recoverable
+    // background-thread expiry into a process abort. `checked_sub` + epoch
+    // fallback keeps every staleness comparison intact on such a clock.
     let stale = SystemTime::now()
         .checked_sub(CACHE_TTL + Duration::from_secs(60))
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1070,7 +1072,17 @@ impl Blocker {
         // preparsed constructor skips that lookup, so third_party is supplied
         // by the caller using the same rule (source domain != request domain,
         // with "no known source" treated as third-party).
-        let hostname = url.host_str().unwrap_or_default();
+        // Audit follow-up F2: the `url` crate folds case but keeps a trailing
+        // FQDN dot, and the engine matches rules against these raw hostnames
+        // — `ad.doubleclick.net.` must trim to `ad.doubleclick.net` like
+        // everywhere else (`extract_host`, `registered_domain_slice`, the
+        // origin gates) or `||doubleclick.net^`-style rules can miss on the
+        // dotted spelling Chromium resolves to the same host. Same for the
+        // source side (review D4): a dotted Referer/document host must not
+        // escape `$domain=`-scoped rules, so both sides trim here, centrally,
+        // covering every caller (`blocks` and the native handler alike).
+        let hostname = url.host_str().unwrap_or_default().trim_end_matches('.');
+        let source_host = source_host.trim_end_matches('.');
         // Audit F1: pass the normalized serialization, not the raw URI.
         // `Request::preparsed` slices the scheme verbatim and compares it
         // case-sensitively (`== "http"`/`"https"`), so an uppercase-scheme
@@ -1486,6 +1498,17 @@ mod tests {
         assert!(b.blocks("HTTPS://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(b.blocks("HtTpS://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(b.blocks("HTTP://ad.doubleclick.net/ad.js", HOME, "script"));
+    }
+
+    #[test]
+    fn trailing_dot_host_is_actually_blocked_not_just_inspected() {
+        // Audit follow-up F2: the `url` crate keeps a trailing FQDN dot in
+        // `host_str`, and the engine matches suffix rules against that raw
+        // hostname — `ad.doubleclick.net.` must block like the undotted
+        // spelling, mirroring the uppercase-scheme regression test above.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        assert!(b.blocks("https://ad.doubleclick.net./ad.js", HOME, "script"));
+        assert!(b.blocks("http://ad.doubleclick.net./ad.js", HOME, "script"));
     }
 
     #[test]

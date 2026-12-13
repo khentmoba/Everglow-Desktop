@@ -29,6 +29,28 @@ try {
   Assert ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $version) 'Fresh installation registers the version'
   Assert (Test-Path (Join-Path $installDir 'everglow-desktop.exe')) 'Fresh installation copies the app'
   Assert (Test-Path $shortcut) 'Fresh installation creates the Start menu shortcut'
+  # Audit follow-up F1: the installed resource tree, not just the exe. The
+  # release binary loads the extension from resource_dir()/ubol — the path
+  # the debug/E2E suite never exercises — so assert the tree the installer
+  # actually placed matches the vendored tree (excluding the
+  # runtime-generated `_metadata/` cache, which regenerates on first run).
+  $installedUbol = Join-Path $installDir 'ubol'
+  Assert (Test-Path (Join-Path $installedUbol 'manifest.json')) 'Fresh installation ships the bundled extension manifest'
+  # Resolve-Path first (review D2): Join-Path keeps a literal ..\ segment
+  # whose length does not match Get-ChildItem's normalized FullNames, which
+  # garbles the Substring below and defeats the _metadata exclusion.
+  $vendorUbol = (Resolve-Path (Join-Path $PSScriptRoot '..\vendor\ubol')).Path
+  # Expected = shipped set, not every vendor file: LICENSE.txt and README.md
+  # at the vendored root have no tauri.conf.json resources entry and never
+  # ship, and _metadata/ is runtime-generated (regenerates on first run).
+  $expected = @(Get-ChildItem -LiteralPath $vendorUbol -Recurse -File |
+    Where-Object { $_.FullName -notmatch [regex]::Escape((Join-Path $vendorUbol '_metadata')) } |
+    Where-Object { $_.FullName -notin @((Join-Path $vendorUbol 'LICENSE.txt'), (Join-Path $vendorUbol 'README.md')) } |
+    ForEach-Object { $_.FullName.Substring($vendorUbol.TrimEnd('\').Length + 1) })
+  $shipped = @(Get-ChildItem -LiteralPath $installedUbol -Recurse -File |
+    ForEach-Object { $_.FullName.Substring($installedUbol.TrimEnd('\').Length + 1) })
+  $missing = @($expected | Where-Object { $_ -notin $shipped })
+  Assert ($missing.Count -eq 0) "Fresh installation ships the complete bundled extension tree (missing: $($missing -join ', '))"
   $shortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
   New-Item -ItemType Directory -Path $dataDir | Out-Null
   $marker = Join-Path $dataDir 'fake-session.txt'

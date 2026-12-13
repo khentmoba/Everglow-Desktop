@@ -1449,7 +1449,8 @@ where
     // (which restores the confirmed state and fires the once-only callback)
     // and report Ok so `actions::run` does not double-roll-back to its
     // cruder `!enabled` target.
-    if result.is_err() {
+    if let Err(error) = result {
+        log_error!("Toggle extension blocker: dispatch failed: {error} (reverting adblock state)");
         report_sync_failure(generation, enabled, &tail_error_cell);
         return Ok(());
     }

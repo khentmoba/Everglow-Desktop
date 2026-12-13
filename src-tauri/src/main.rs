@@ -625,11 +625,25 @@ fn install_blocking(
             &mut token,
         )?;
         let fullscreen_window = window.clone();
+        // Audit follow-up F5: a transient COM failure reading the fullscreen
+        // state must not propagate an error HRESULT out of the handler
+        // (leaving fullscreen state silently desynced with no log trace).
+        // Log throttled like every sibling handler and drop the event.
+        static FULLSCREEN_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+            OnceLock::new();
+        let fullscreen_failures =
+            FULLSCREEN_FAILURES.get_or_init(|| std::sync::atomic::AtomicU64::new(0));
         core.add_ContainsFullScreenElementChanged(
             &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(sender) = sender {
                     let mut fullscreen = BOOL::default();
-                    sender.ContainsFullScreenElement(&mut fullscreen)?;
+                    if let Err(err) = sender.ContainsFullScreenElement(&mut fullscreen) {
+                        let failures = fullscreen_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                        if should_log_request_failure(failures) {
+                            log_error!("Fullscreen state read: {err}");
+                        }
+                        return Ok(());
+                    }
                     if let Err(err) = set_fullscreen(&fullscreen_window, fullscreen.as_bool()) {
                         log_error!("Fullscreen: {err}");
                     }
