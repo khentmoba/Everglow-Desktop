@@ -56,14 +56,21 @@ fn claim_external_slot_at(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
 /// caps the rate, not the count). The sender is kept in a static so the
 /// worker lives for the process; it has no way back to the UI thread, so a
 /// hung worker fails safe (dropped handoffs) rather than stalling the app.
-static EXTERNAL_WORKER: OnceLock<SyncSender<String>> = OnceLock::new();
+static EXTERNAL_WORKER: Mutex<Option<SyncSender<String>>> = Mutex::new(None);
 
 fn external_worker() -> Option<SyncSender<String>> {
     // Audit S4: only cache the sender when the worker thread actually
     // spawned. Caching a dead channel made every later handoff fail
     // `try_send` forever, silently killing external links for the
     // session; an uncached failure retries on the next call instead.
-    if let Some(sender) = EXTERNAL_WORKER.get() {
+    // Audit P2 follow-up: the slot is a `Mutex<Option<_>>` (not a
+    // `OnceLock`) and the spawn runs under it, so two concurrent first
+    // callers cannot each spawn a worker and leak one parked on `recv`
+    // forever — the loser of the race simply reuses the winner's sender.
+    let mut slot = EXTERNAL_WORKER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(sender) = slot.as_ref() {
         return Some(sender.clone());
     }
     let (tx, rx) = sync_channel::<String>(1);
@@ -72,7 +79,7 @@ fn external_worker() -> Option<SyncSender<String>> {
         .spawn(move || external_worker_loop(rx))
     {
         Ok(_) => {
-            let _ = EXTERNAL_WORKER.set(tx.clone());
+            *slot = Some(tx.clone());
             Some(tx)
         }
         Err(err) => {

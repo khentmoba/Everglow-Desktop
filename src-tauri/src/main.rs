@@ -1028,11 +1028,19 @@ fn main() {
                             // the debouncer after this save (the teardown's
                             // `exit(0)` is what guarantees ordering).
                             let save_window = debouncer_window.clone();
-                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                            // Audit P2-2: only mark the generation saved when
+                            // the write actually landed (or there was nothing
+                            // to write). On failure leave `last_saved` stale
+                            // so the next quiet period retries instead of
+                            // losing the layout until the next move/resize.
+                            let saved = tauri::async_runtime::spawn_blocking(move || {
                                 desktop::save_layout(&save_window)
                             })
-                            .await;
-                            last_saved = seen;
+                            .await
+                            .unwrap_or(false);
+                            if saved {
+                                last_saved = seen;
+                            }
                         }
                         break;
                     }

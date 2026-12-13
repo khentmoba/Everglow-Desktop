@@ -806,63 +806,72 @@ type WatchdogJob = Box<dyn FnOnce() + Send + 'static>;
 /// but entries are removed as they fire, and a settled job's body still
 /// runs (harmless — the settlement claim has already moved on, exactly as
 /// the per-toggle threads behaved). A refused spawn degrades to dropping
-/// the job (the pre-watchdog behavior) rather than panicking the caller.
+/// the job (the pre-watchdog behavior) rather than panicking the caller,
+/// and leaves the slot empty so the next call retries the spawn (audit
+/// P2 follow-up: the old `OnceLock<Option<_>>` cached a `None` forever,
+/// silently losing every watchdog for the session after one refused
+/// spawn). The spawn itself runs under the mutex, so concurrent first
+/// callers cannot race into two dispatchers.
 fn watchdog_sender() -> Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>> {
-    use std::sync::OnceLock;
-    static SENDER: OnceLock<Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>>> =
-        OnceLock::new();
-    SENDER
-        .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, WatchdogJob)>();
-            let spawn = std::thread::Builder::new()
-                .name("everglow-watchdog".into())
-                .spawn(move || {
-                    let mut pending: Vec<(std::time::Instant, WatchdogJob)> = Vec::new();
-                    loop {
-                        // Block until the next entry arrives (or a deadline
-                        // comes due, whichever is sooner).
-                        let next_deadline = pending.iter().map(|(at, _)| *at).min();
-                        let entry = match next_deadline {
-                            None => rx.recv().ok(),
-                            Some(deadline) => {
-                                let wait =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                match rx.recv_timeout(wait) {
-                                    Ok(entry) => Some(entry),
-                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                        break;
-                                    }
-                                }
-                            }
-                        };
-                        if let Some(entry) = entry {
-                            pending.push(entry);
-                        }
-                        if pending.is_empty() {
-                            continue;
-                        }
-                        let now = std::time::Instant::now();
-                        let mut i = 0;
-                        while i < pending.len() {
-                            if pending[i].0 <= now {
-                                let (_, job) = pending.swap_remove(i);
-                                job();
-                            } else {
-                                i += 1;
+    use std::sync::Mutex;
+    static SENDER: Mutex<Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>>> =
+        Mutex::new(None);
+    let mut slot = SENDER.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(tx) = slot.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, WatchdogJob)>();
+    let spawn = std::thread::Builder::new()
+        .name("everglow-watchdog".into())
+        .spawn(move || {
+            let mut pending: Vec<(std::time::Instant, WatchdogJob)> = Vec::new();
+            loop {
+                // Block until the next entry arrives (or a deadline
+                // comes due, whichever is sooner).
+                let next_deadline = pending.iter().map(|(at, _)| *at).min();
+                let entry = match next_deadline {
+                    None => rx.recv().ok(),
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                        match rx.recv_timeout(wait) {
+                            Ok(entry) => Some(entry),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                break;
                             }
                         }
                     }
-                });
-            match spawn {
-                Ok(_) => Some(tx),
-                Err(err) => {
-                    log_error!("Spawn watchdog dispatcher thread: {err}");
-                    None
+                };
+                if let Some(entry) = entry {
+                    pending.push(entry);
+                }
+                if pending.is_empty() {
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                let mut i = 0;
+                while i < pending.len() {
+                    if pending[i].0 <= now {
+                        let (_, job) = pending.swap_remove(i);
+                        job();
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-        })
-        .clone()
+        });
+    match spawn {
+        Ok(_) => {
+            *slot = Some(tx.clone());
+            Some(tx)
+        }
+        Err(err) => {
+            // Slot stays `None`: the next schedule retries the spawn
+            // instead of degrading for the rest of the session.
+            log_error!("Spawn watchdog dispatcher thread: {err}");
+            None
+        }
+    }
 }
 
 /// Schedule `job` to run after [`TOGGLE_WATCHDOG`] via the shared

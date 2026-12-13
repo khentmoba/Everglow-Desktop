@@ -198,7 +198,10 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
                     .await
                     .unwrap_or_else(|err| Err(err.into()))
             }
-            _ => check(&app).await,
+            // `interactive` threads the silent/interactive policy into
+            // `check` (audit follow-up P2-1): a silent check must not
+            // publish "checking" over a known-available update.
+            _ => check(&app, should_publish_error_phase(action)).await,
         };
         if let Err(error) = result {
             log_error!("Desktop update: {error}");
@@ -231,7 +234,7 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
 
 type UpdateResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
+async fn check<R: Runtime>(app: &AppHandle<R>, interactive: bool) -> UpdateResult {
     let state = app.state::<UpdateState>();
     if state
         .ready
@@ -245,14 +248,28 @@ async fn check<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
         publish_resync(app);
         return Ok(());
     }
-    publish(
-        app,
-        "checking",
-        None,
-        None,
-        None,
-        "Checking for desktop updates…".into(),
-    );
+    // Audit P2-1: a silent background check must not publish "checking"
+    // (which wipes version/notes) over a known-available update — with
+    // the update dialog open, the 8-hourly check would regress it to
+    // "Checking for updates…" for up to the 30 s network timeout.
+    // Interactive checks always publish; silent checks publish only when
+    // nothing is already available (the common no-update case then still
+    // shows progress if a dialog happens to be open).
+    let has_available = state
+        .available
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some();
+    if interactive || !has_available {
+        publish(
+            app,
+            "checking",
+            None,
+            None,
+            None,
+            "Checking for desktop updates…".into(),
+        );
+    }
     let update = app
         .updater_builder()
         .timeout(Duration::from_secs(30))
