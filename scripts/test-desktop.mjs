@@ -937,10 +937,24 @@ try {
   assert.equal((await chromeState()).captionVisible, true);
   // Audit B-1: resume protection for the rest of the run so the suite
   // ends in the protected baseline it started in.
+  //
+  // CI failure 49168045605: the resume toggle sent (index=7) but the
+  // cosmetic ad stayed VISIBLE for the full poll — the mirror image
+  // of the bracket pause failure. Same churn class: landing on the
+  // about:blank shell or a page whose extension Enable raced the
+  // reload. The early resume assert (:619) passes with a single poll,
+  // so mirror it exactly here, but first confirm the fixture page is
+  // actually mounted (cosmetic element present) — on the blank shell
+  // the display reads null, never 'none', and the poll burns its full
+  // budget measuring nothing. On failure, dump the layer state.
   await movePointer('Top');
   await toggle();
   await movePointer('Content');
-  assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display === 'none'"), 15000), 'Resumed blocking hides the ad again');
+  if (!await until(async () => (await evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()")) === 'none', 15000)) {
+    let diagnostic = 'unavailable';
+    try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: document.getElementById('cosmetic-ad') ? getComputedStyle(document.getElementById('cosmetic-ad')).display : null, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked'), title: document.title})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+    assert.fail(`Resumed blocking hides the ad again (${JSON.stringify(diagnostic)}, persisted: ${JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled})`);
+  }
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === true), 'Adblock resume persists before final close');
   results.push('Relaunch while paused stays paused; resume re-enables both layers');
   await clickControl('close');
