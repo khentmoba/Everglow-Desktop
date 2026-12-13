@@ -628,10 +628,11 @@ try {
   await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://everglow-1c6db.web.app/*', resourceType: 'Document' }] });
   await cdp('Page.navigate', { url: 'https://everglow-1c6db.web.app/desktop-bridge-demo' });
   // Audit F2: deadline poll via `until` — see the clear-cache poll above.
-  // 15 s, matching the file's other poll-after-navigation waits (the
-  // bridge arrives only after a real navigation + script injection, so
-  // 5 s races a loaded runner).
-  assert(await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 15000), 'Update bridge never appeared on the synthetic page');
+  // 60 s: the bridge arrives only after a real navigation + document-start
+  // script injection, and the old iteration loop's effective budget on a
+  // loaded runner (50 × up-to-15 s CDP round-trips) far exceeded its
+  // nominal 5 s. Still wall-clock bounded and far inside the job budget.
+  assert(await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 60000), 'Update bridge never appeared on the synthetic page');
   assert.equal(await evaluate('window.__everglowDesktopVersion'), JSON.parse(readFileSync('package.json')).version);
   assert.equal(await evaluate("window.__everglowCheckForUpdates(); 'requested'"), 'requested');
   assert.equal(await evaluate("Object.getOwnPropertyDescriptor(window, '__everglowCheckForUpdates').writable"), false);
