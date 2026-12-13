@@ -83,6 +83,12 @@ pub struct DesktopState {
     pub fullscreen_transition: std::sync::atomic::AtomicBool,
     pub fullscreen: std::sync::atomic::AtomicBool,
     pub always_show_titlebar: std::sync::atomic::AtomicBool,
+    /// Watcher's last dispatched top-edge state (audit follow-up): mirrored
+    /// here so a `sync_window` payload can reconcile a page that mounted
+    /// after the edge flip was already dispatched into the void. Paired
+    /// with `top_edge_seq` under one lock so a snapshot can never mix a
+    /// stale value with a newer sequence (or vice versa).
+    top_edge: Mutex<(bool, u64)>,
 }
 
 /// Settings are a few KB of JSON; refuse a corrupt/stray huge file instead
@@ -113,7 +119,33 @@ impl DesktopState {
             fullscreen_transition: false.into(),
             fullscreen: false.into(),
             always_show_titlebar: always_show_titlebar.into(),
+            top_edge: Mutex::new((false, 0)),
         }
+    }
+
+    /// Store the watcher's new top-edge state and return its sequence
+    /// (audit follow-up): the watcher calls this *before* dispatching the
+    /// `everglow-top-edge` event, so any `sync_window` payload built
+    /// mid-dispatch already carries the newer (value, sequence) pair and
+    /// can never overwrite newer watcher state on the JS side. The
+    /// sequence is monotonic per flip; the JS side ignores payloads older
+    /// than the newest top-edge state it has applied.
+    pub fn update_top_edge(&self, at_edge: bool) -> u64 {
+        let mut mirror = self
+            .top_edge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        mirror.0 = at_edge;
+        mirror.1 += 1;
+        mirror.1
+    }
+
+    /// Consistent (value, sequence) snapshot for `sync_window` payloads.
+    pub fn top_edge_snapshot(&self) -> (bool, u64) {
+        *self
+            .top_edge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn notify_edge_watcher(&self) {

@@ -712,9 +712,20 @@
     window.addEventListener('everglow-settings-error', event => { root.querySelector('.feedback').textContent = event.detail; });
 
     host.addEventListener('pointerenter', open);
-    window.addEventListener('everglow-top-edge', event => {
-      atEdge = event.detail;
+    // Audit follow-up: every top-edge state carries a monotonic sequence
+    // (native watcher events and sync payloads alike) so a stale sync
+    // snapshot built just before a flip can never overwrite the newer
+    // watcher event already applied here.
+    let topEdgeSeqApplied = -1;
+    const applyTopEdge = (value, seq) => {
+      if (typeof seq === 'number' && seq < topEdgeSeqApplied) return; // stale
+      if (typeof seq === 'number') topEdgeSeqApplied = seq;
+      atEdge = value;
       if (atEdge) open(); else scheduleHide();
+    };
+    window.addEventListener('everglow-top-edge', event => {
+      const detail = event.detail || {};
+      applyTopEdge(detail.atEdge !== undefined ? detail.atEdge : detail, detail.seq);
     });
     host.addEventListener('pointerleave', scheduleHide);
     root.addEventListener('focusout', event => {
@@ -873,6 +884,13 @@
       status.dataset.permanent = 'true';
     });
     window.addEventListener('everglow-window-state', event => {
+      // Reconcile a top-edge flip dispatched before mount (audit
+      // follow-up): the native watcher mirrors its state in every sync,
+      // so reveal/hide the same way the everglow-top-edge listener does.
+      // applyTopEdge ignores payloads older than the newest applied state.
+      if (typeof event.detail.topEdge === 'boolean') {
+        applyTopEdge(event.detail.topEdge, event.detail.topEdgeSeq);
+      }
       host.toggleAttribute('fullscreen', event.detail.fullscreen);
       if (event.detail.fullscreen) {
         if (settings.open) settings.close();

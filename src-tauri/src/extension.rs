@@ -568,6 +568,24 @@ fn converge_enable(
             callback();
         }
     };
+    // Convergence watchdog (audit follow-up): a dropped convergence
+    // completion would otherwise leave the physical extension at the
+    // stale value while DESIRED_ENABLED and the UI claim the newest
+    // intent — the same dropped-completion case the toggle watchdog
+    // covers. On timeout, restore DESIRED_ENABLED from the confirmed
+    // state, report through the current generation's sink, and fire
+    // `on_settled` exactly once. The watchdog thread only claims the
+    // generation and hops; the `Rc` settlement cell stays on the main
+    // thread, where the hop's `on_timeout` drains it (see
+    // `spawn_converge_watchdog`).
+    {
+        let settled_for_watchdog = std::rc::Rc::clone(&settled);
+        let () = spawn_converge_watchdog(window.clone(), generation, move || {
+            if let Some(callback) = settled_for_watchdog.borrow_mut().take() {
+                callback();
+            }
+        });
+    }
     let converge_window = window.clone();
     let converge_extension = extension.clone();
     if let Err(err) = unsafe {
@@ -578,7 +596,12 @@ fn converge_enable(
                     log_error!(
                         "Toggle extension blocker: convergence Enable failed: {error} (reverting adblock state)"
                     );
-                    if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+                    // Claim settlement (audit follow-up): a terminal
+                    // convergence failure disarms its watchdog; a failed
+                    // claim means the watchdog already owns the restore.
+                    if TOGGLE_GENERATION.load(Ordering::Acquire) == generation
+                        && claim_toggle_settlement(generation)
+                    {
                         DESIRED_ENABLED.store(
                             EXTENSION_ENABLED.load(Ordering::Acquire),
                             Ordering::Release,
@@ -593,6 +616,13 @@ fn converge_enable(
                 // the newest toggle — record it like the toggle path
                 // does for its newest completion, so a later failed
                 // toggle reconciles to reality.
+                // Audit follow-up: settle the generation it converged for
+                // (identity through the current-generation gate below)
+                // so the toggle watchdog cannot roll a completed
+                // convergence back. A failed claim means the watchdog
+                // (or a newer toggle) already settled it — the physical
+                // value is still recorded, but no reload follows.
+                let settled = claim_toggle_settlement(generation);
                 EXTENSION_ENABLED.store(desired, Ordering::Release);
                 let newest = DESIRED_ENABLED.load(Ordering::Acquire);
                 if needs_convergence(desired, newest) {
@@ -611,7 +641,10 @@ fn converge_enable(
                     );
                     return Ok(());
                 }
-                if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+                // `settled` implies the claim found this generation current
+                // (the claim itself advanced it), so it replaces the old
+                // `TOGGLE_GENERATION == generation` reload gate.
+                if settled {
                     if let Err(err) = window.reload() {
                         log_error!("Reload after adblock toggle: {err}");
                     }
@@ -624,7 +657,12 @@ fn converge_enable(
         log_error!(
             "Toggle extension blocker: convergence Enable call failed: {err} (reverting adblock state)"
         );
-        if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+        // Claim settlement (audit follow-up): the call itself failed, so
+        // no completion will ever arrive — disarm the convergence watchdog
+        // this attempt just spawned.
+        if TOGGLE_GENERATION.load(Ordering::Acquire) == generation
+            && claim_toggle_settlement(generation)
+        {
             DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
             invoke_current_toggle_error();
         }
@@ -653,6 +691,182 @@ fn register_current_toggle_error(sink: ToggleErrorSink) {
 /// the toggle's own cell Arc — if a newer toggle already replaced the
 /// registry entry, its sink is left untouched (cell Arcs are unique per
 /// toggle; a cleared-or-replaced entry simply no-ops).
+/// How long a toggle's WebView2 completions may stay unsurfaced before the
+/// watchdog rolls the toggle back (audit follow-up). Mirrors the 15 s
+/// protection-handshake timeout: generous for in-process COM completion.
+const TOGGLE_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Settlement claim for one toggle generation, shared by every terminal
+/// path (success, failure, pending-install handoff) and the watchdog:
+/// whichever caller wins the generation `compare_exchange` (generation ->
+/// generation + 1, the `release_cache_latch` pattern) is the only one
+/// allowed to act on the outcome; the others stand down. The claim is
+/// atomic with the generation check, so a just-in-time terminal branch
+/// is never rolled back by a racing watchdog, and vice versa.
+fn claim_toggle_settlement(generation: u64) -> bool {
+    TOGGLE_GENERATION
+        .compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Completion watchdog for `set_enabled` (audit follow-up): if WebView2
+/// drops the `GetBrowserExtensions`/`Enable` completion without the
+/// browser process dying (`ProcessFailed` covers only full death), the
+/// toggle would otherwise stay unsettled forever — `DESIRED_ENABLED` and
+/// the UI claiming the new state while the physical extension keeps the
+/// old one until the next toggle. After [`TOGGLE_WATCHDOG`], if the
+/// generation is still current and this toggle has not settled, restore
+/// `DESIRED_ENABLED` from the confirmed state and fire the once-only
+/// error cell (which rolls the blocker/checkmark/title back to the
+/// confirmed state via the `actions::run` callback). Settlement is
+/// claimed through the same generation CAS the success path uses, so a
+/// completion landing at the same instant as the watchdog wins exactly
+/// once. Spawns a plain `std::thread` like the cache watchdog; a refused
+/// spawn degrades to no watchdog (the pre-watchdog behavior) rather than
+/// rolling back before the toggle even dispatches.
+fn spawn_toggle_watchdog(window: WebviewWindow, generation: u64, error_cell: ToggleErrorSink) {
+    let watchdog_cell = Arc::clone(&error_cell);
+    let watchdog_window = window.clone();
+    let spawn = std::thread::Builder::new()
+        .name("everglow-toggle-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(TOGGLE_WATCHDOG);
+            if claim_toggle_settlement(generation) {
+                log_error!("Toggle extension blocker: timed out (reverting adblock state)");
+                DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+                // Hop to the UI thread before invoking (audit follow-up):
+                // the callback drives menu/title/window proxies, and every
+                // sibling invokes it from a UI-thread completion handler.
+                // If the hop fails the window is gone and the callback is
+                // moot — log it rather than firing off-thread. Re-check the
+                // generation inside the hop (audit follow-up N1): the claim
+                // landed at `generation + 1`, so if a newer toggle has since
+                // turned the generation, stand down — firing the stale cell
+                // would roll the newer toggle's optimistic UI back to the
+                // old confirmed state with no re-assert on its success path.
+                if let Err(error) = watchdog_window.run_on_main_thread(move || {
+                    if TOGGLE_GENERATION.load(Ordering::Acquire) != generation + 1 {
+                        return;
+                    }
+                    let callback = watchdog_cell
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    if let Some(callback) = callback {
+                        callback();
+                    }
+                }) {
+                    crate::diagnostics::log_eval_failure("toggle watchdog callback hop", &error);
+                }
+            }
+        });
+    if let Err(err) = spawn {
+        // Fallible spawn (audit follow-up F1): a refused thread must not
+        // panic the caller. Degrade to no watchdog and let the toggle
+        // proceed optimistically (the pre-watchdog behavior) rather than
+        // rolling back here, which would fire `actions::run`'s rollback
+        // before `with_webview` even dispatches the toggle.
+        log_error!("Spawn toggle watchdog thread: {err}");
+    }
+}
+
+/// Completion watchdog for a convergence `Enable` (audit follow-up): the
+/// same dropped-completion case as the toggle watchdog, but there is no
+/// toggle-local error cell to fire — convergence reports failure through
+/// the *current* generation's sink ([`invoke_current_toggle_error`]), and
+/// the restore is identical. Claims settlement through the same
+/// generation CAS, so a just-in-time convergence completion (which claims
+/// on success) is never rolled back. `std::thread` like the toggle
+/// watchdog; a refused spawn degrades to no watchdog.
+///
+/// `on_timeout` (audit D2 merge) runs on the UI thread inside the hop —
+/// after the generation re-check passes, before the sink fires — and
+/// drains the convergence chain's settlement cell exactly once, so the
+/// install-path continuation is not stranded by a dropped completion.
+/// The callback itself is `!Send` (`Rc` cell capturing the `!Send`
+/// continuation): only a plain `FnOnce()` *trigger* crosses to the
+/// watchdog thread, and the hop closure — built on the main thread —
+/// captures `on_timeout` directly. `run_on_main_thread` requires the
+/// closure `Send`, so the raw pointer travels in a `Send` wrapper and is
+/// reconstructed on the main thread; the trigger is only ever invoked
+/// from there.
+fn spawn_converge_watchdog(
+    window: WebviewWindow,
+    generation: u64,
+    on_timeout: impl FnOnce() + 'static,
+) {
+    // SAFETY: the `Send` wrapper below only ever *reconstructs* this
+    // callback (by pointer identity) on the main thread inside the hop;
+    // the watchdog thread itself never invokes it. `spawn_converge_watchdog`
+    // is only called from `converge_enable` on the UI thread, and
+    // `run_on_main_thread` never runs the closure concurrently with the
+    // caller's stack — the callback's `Rc` cell is only ever touched from
+    // the main thread, exactly as its other drain sites already do.
+    struct TimeoutTrigger(*mut Box<dyn FnOnce()>);
+    unsafe impl Send for TimeoutTrigger {}
+    impl TimeoutTrigger {
+        /// Reclaim the boxed callback (main thread only — see the
+        /// `spawn_converge_watchdog` docs). A by-value method so the hop
+        /// closure captures the whole wrapper (`Send`), never the raw
+        /// pointer field.
+        fn take_box(self) -> Box<Box<dyn FnOnce()>> {
+            // SAFETY: pointer identity — `self.0` came from
+            // `Box::into_raw` above and is reclaimed exactly once, here,
+            // on the main thread. The watchdog thread never dereferences it.
+            unsafe { Box::from_raw(self.0) }
+        }
+    }
+    let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(on_timeout) as Box<dyn FnOnce()>);
+    let trigger = TimeoutTrigger(Box::into_raw(boxed));
+    let watchdog_window = window.clone();
+    let spawn = std::thread::Builder::new()
+        .name("everglow-converge-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(TOGGLE_WATCHDOG);
+            if claim_toggle_settlement(generation) {
+                log_error!(
+                    "Toggle extension blocker: convergence timed out (reverting adblock state)"
+                );
+                DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+                // Hop to the UI thread before invoking (audit follow-up):
+                // invoke_current_toggle_error fires the actions::run
+                // rollback callback, which every sibling invokes from a
+                // UI-thread completion handler. A failed hop means the
+                // window is gone — log it rather than firing off-thread.
+                // Re-check the generation inside the hop (audit follow-up
+                // N1): `invoke_current_toggle_error` drains *current*
+                // generation sink, so if a newer toggle landed after this
+                // claim, firing would consume the newer toggle's sink and
+                // roll its UI back — stand down instead.
+                if let Err(error) = watchdog_window.run_on_main_thread(move || {
+                    // Reclaim first (main thread, pointer identity — see
+                    // `TimeoutTrigger::take_box`): a generation mismatch
+                    // below then drops the box instead of leaking it, and
+                    // the callback never fires.
+                    let boxed = trigger.take_box();
+                    if TOGGLE_GENERATION.load(Ordering::Acquire) != generation + 1 {
+                        return;
+                    }
+                    (*boxed)();
+                    invoke_current_toggle_error();
+                }) {
+                    crate::diagnostics::log_eval_failure(
+                        "convergence watchdog callback hop",
+                        &error,
+                    );
+                }
+            }
+        });
+    if let Err(err) = spawn {
+        log_error!("Spawn convergence watchdog thread: {err}");
+    }
+}
+
 fn clear_current_toggle_error(own: &ToggleErrorSink) {
     let mut current = CURRENT_TOGGLE_ERROR
         .lock()
@@ -708,6 +922,7 @@ where
     // convergence follow-up can report failure through this toggle's
     // callback (audit follow-up F2). Replaced, not merged, per toggle.
     register_current_toggle_error(Arc::clone(&on_error));
+    spawn_toggle_watchdog(window.clone(), generation, Arc::clone(&sync_error_cell));
     // Synchronous-completion failure sink: runs when the casts or the
     // GetBrowserExtensions call itself fails, before any async completion
     // exists. Owns its copies so it can join the 'static with_webview
@@ -716,7 +931,12 @@ where
     // with_webview closure owns the Arc by move, so borrowing it after the
     // closure would be a use-after-move.)
     fn report_sync_failure(generation: u64, _enabled: bool, cell: &ToggleErrorSink) {
-        if TOGGLE_GENERATION.load(Ordering::Acquire) != generation {
+        // Claim settlement first (audit follow-up): a terminal failure
+        // must disarm the watchdog, or it would later claim the generation,
+        // restore DESIRED_ENABLED a second time, and log a bogus timeout.
+        // A failed claim means the watchdog (or a newer toggle) already
+        // settled this generation — stand down.
+        if !claim_toggle_settlement(generation) {
             return;
         }
         // Roll back to the extension's last confirmed state, not !target:
@@ -732,7 +952,10 @@ where
             callback();
         }
     }
-    window.with_webview(move |view| unsafe {
+    // The closure moves `sync_error_cell` for its synchronous-failure path;
+    // keep a separate clone for the `with_webview`-failure tail below.
+    let tail_error_cell = Arc::clone(&sync_error_cell);
+    let result = window.with_webview(move |view| unsafe {
         let result = (|| -> windows::core::Result<()> {
             let core = view.controller().CoreWebView2()?;
             let profile = core
@@ -771,8 +994,16 @@ where
                                                 log_error!(
                                                     "Toggle extension blocker: Enable failed: {err} (reverting adblock state)"
                                                 );
+                                                // Claim settlement (audit
+                                                // follow-up): a terminal failure
+                                                // must disarm the watchdog; a
+                                                // failed claim means the watchdog
+                                                // already owns the restore+callback.
                                                 if TOGGLE_GENERATION.load(Ordering::Acquire)
                                                     == enable_generation
+                                                    && claim_toggle_settlement(
+                                                        enable_generation,
+                                                    )
                                                 {
                                                     DESIRED_ENABLED.store(
                                                         EXTENSION_ENABLED
@@ -872,6 +1103,53 @@ where
                                                 }
                                                 return Ok(());
                                             }
+                                            // Audit follow-up: claim settlement
+                                            // before recording success so the
+                                            // toggle watchdog can never roll back
+                                            // a completed toggle. A failed claim
+                                            // means the watchdog (or a newer
+                                            // toggle) already settled this
+                                            // generation — stand down without
+                                            // touching the error sink or reload.
+                                            if !claim_toggle_settlement(generation) {
+                                                // Superseded between the generation
+                                                // check above and here (a toggle
+                                                // landed in that window), or the
+                                                // watchdog already settled this
+                                                // generation. Still record the
+                                                // physically applied value so a
+                                                // later failed toggle reconciles
+                                                // to reality (the stale-branch D2
+                                                // invariant); skip only the sink
+                                                // retirement and reload, which the
+                                                // newest toggle (or the watchdog's
+                                                // rollback) now owns. Converge back
+                                                // onto DESIRED_ENABLED (audit
+                                                // follow-up): the newest intent now
+                                                // lives there, and leaving the
+                                                // physically applied value in place
+                                                // would desync all three layers.
+                                                EXTENSION_ENABLED.store(
+                                                    target_enabled,
+                                                    Ordering::Release,
+                                                );
+                                                let newest = DESIRED_ENABLED
+                                                    .load(Ordering::Acquire);
+                                                if needs_convergence(
+                                                    target_enabled,
+                                                    newest,
+                                                ) {
+                                                    converge_enable(
+                                                        converge_extension,
+                                                        converge_window,
+                                                        newest,
+                                                        TOGGLE_GENERATION
+                                                            .load(Ordering::Acquire),
+                                                        None,
+                                                    );
+                                                }
+                                                return Ok(());
+                                            }
                                             EXTENSION_ENABLED
                                                 .store(target_enabled, Ordering::Release);
                                             // Audit follow-up D4: the newest
@@ -907,6 +1185,12 @@ where
                                 log_error!(
                                     "Toggle extension blocker: extension not found (reverting adblock state)"
                                 );
+                                // Claim settlement (audit follow-up): terminal
+                                // failure disarms the watchdog; a failed claim
+                                // means the watchdog (or a newer toggle) owns it.
+                                if !claim_toggle_settlement(generation) {
+                                    return Ok(());
+                                }
                                 DESIRED_ENABLED.store(
                                     EXTENSION_ENABLED.load(Ordering::Acquire),
                                     Ordering::Release,
@@ -925,7 +1209,12 @@ where
                                 // Extension still loading: the ID is set at
                                 // install before Enable and the install
                                 // completion path re-reads DESIRED_ENABLED,
-                                // so the intent lands then.
+                                // so the intent lands then. Claim settlement
+                                // (audit follow-up) so the watchdog does not
+                                // fire a spurious rollback at +15 s — the
+                                // intent stays in DESIRED_ENABLED for install
+                                // to apply; only the watchdog is disarmed.
+                                let _ = claim_toggle_settlement(generation);
                                 log_error!("Toggle extension blocker: extension is not loaded yet");
                             }
                         }
@@ -933,7 +1222,12 @@ where
                     })();
                     if let Err(err) = step {
                         log_error!("Toggle extension blocker: {err} (reverting adblock state)");
-                        if TOGGLE_GENERATION.load(Ordering::Acquire) == generation {
+                        // Claim settlement (audit follow-up): terminal
+                        // failure disarms the watchdog; a failed claim
+                        // means the watchdog already owns the restore.
+                        if TOGGLE_GENERATION.load(Ordering::Acquire) == generation
+                            && claim_toggle_settlement(generation)
+                        {
                             DESIRED_ENABLED.store(
                                 EXTENSION_ENABLED.load(Ordering::Acquire),
                                 Ordering::Release,
@@ -961,7 +1255,19 @@ where
             // for this path.
             report_sync_failure(generation, enabled, &sync_error_cell);
         }
-    })
+    });
+    // Audit follow-up: `with_webview` itself can fail without running the
+    // closure (webview tearing down under a toggle click) — without this
+    // the DESIRED_ENABLED intent and the registered error sink would stay
+    // desynced for the rest of the session. Fire the sync-failure rollback
+    // (which restores the confirmed state and fires the once-only callback)
+    // and report Ok so `actions::run` does not double-roll-back to its
+    // cruder `!enabled` target.
+    if result.is_err() {
+        report_sync_failure(generation, enabled, &tail_error_cell);
+        return Ok(());
+    }
+    result
 }
 
 #[cfg(test)]
@@ -990,6 +1296,32 @@ mod tests {
             !extension_matches(&other, Some(id)),
             "foreign extension rejected"
         );
+    }
+
+    #[test]
+    fn claim_toggle_settlement_is_exactly_once() {
+        // Audit follow-up: the settlement CAS is the single-winner claim
+        // shared by every terminal branch and the watchdog. Claiming the
+        // current generation succeeds exactly once (and advances it);
+        // re-claiming the same generation and claiming a stale one fail.
+        use std::sync::atomic::Ordering;
+        let generation = super::TOGGLE_GENERATION.load(Ordering::Acquire);
+        assert!(
+            super::claim_toggle_settlement(generation),
+            "first claim wins"
+        );
+        assert!(
+            !super::claim_toggle_settlement(generation),
+            "second claim on the same generation loses"
+        );
+        assert!(
+            !super::claim_toggle_settlement(generation + 7),
+            "stale-generation claim loses"
+        );
+        // Restore-adjacent cleanup: leave the generation advanced (a later
+        // test fetching the current value claims from the new base), and
+        // bump once more so no other test can accidentally claim this slot.
+        super::claim_toggle_settlement(super::TOGGLE_GENERATION.load(Ordering::Acquire));
     }
 
     #[test]
