@@ -762,18 +762,27 @@ try {
   // earlier pause/resume asserts) so the offline-recovery 204 above
   // still runs against the protected baseline (review D1).
   //
-  // CI failure 49161275842: the toggle helper found NO native menu here
-  // (GetMenu returned zero). Consistent with toggling while MAXIMIZED:
-  // maximizing the frameless window makes Windows swap the menu bar
-  // (maximize buttons merge with the system menu; the custom menu
-  // handle reads zero). The two earlier toggles in that run succeeded
-  // restored, and the identical pre-existing sequence (maximize ->
-  // close, no toggle) never exercised GetMenu maximized.
-  // Restore before toggling; re-maximize so the close still saves
-  // maximized=true for the relaunch asserts below (the restore step
-  // asserts after this block run against the restored-then-maximized
-  // window, same as before).
-  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
+  // CI failures 49161275842 + 49162254432: the toggle helper found NO
+  // native menu here (GetMenu returned zero). Toggling while MAXIMIZED
+  // is consistent with that: maximizing the frameless window makes
+  // Windows swap the menu bar (maximize buttons merge with the system
+  // menu; the custom menu handle reads zero). The two earlier toggles
+  // in those runs succeeded restored, and the identical pre-existing
+  // sequence (maximize -> close, no toggle) never exercised GetMenu
+  // maximized.
+  //
+  // The first fix (ShowWindow SW_RESTORE without -NativeWindowHandle)
+  // lost the race the same way: title-prefixed windows match first, and
+  // on the test runner the "Everglow Desktop — adblock paused"
+  // single-instance duplicate (spawned by the earlier duplicate-launch
+  // probe) can win FindAppWindow over the bracket's "— protected"
+  // window, so the restore landed on the duplicate while Inspect
+  // (handle-pinned) still read maximized:true. Target the bracket's
+  // own handle explicitly here — same pin the Place step above uses —
+  // then re-maximize so the close still saves maximized=true for the
+  // relaunch asserts below. (The suspended duplicate is single-instance
+  // suppressed, so it never re-attaches the menu or interferes further.)
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
   assert(await untilNative(() => windowState().maximized === false, 5000), `Window restored before adblock toggle: ${JSON.stringify(windowState())}`);
   await movePointer('Top');
   await toggle();
