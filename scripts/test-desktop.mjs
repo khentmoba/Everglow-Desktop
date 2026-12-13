@@ -871,7 +871,14 @@ try {
   await delay(500);
   nativeHandle = undefined;
   nativeHandle = windowState().handle;
-  assert.equal(windowState().maximized, true, 'Relaunch restores maximized state');
+  // CI failures 49168664695 + 49170190882: the saved layout says
+  // maximized=true (asserted on disk above) but the relaunched window
+  // reads maximized=false once here — `restore_layout` runs during
+  // startup on the UI thread, and on this loaded runner the
+  // 500 ms settle races it (the window is still at default placement
+  // when Inspect reads). Poll with the same deadline discipline as
+  // the bounds assert below instead of a single read.
+  assert(await untilNative(() => windowState().maximized, 5000), `Relaunch restores maximized state: ${JSON.stringify(windowState())}`);
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
   const boundsMatch = () => {
     const restored = windowState();
