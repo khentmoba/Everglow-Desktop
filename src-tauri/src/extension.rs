@@ -794,6 +794,89 @@ fn claim_toggle_settlement(generation: u64) -> bool {
         .is_ok()
 }
 
+/// One-shot deadline job handed to the shared watchdog dispatcher
+/// ([`watchdog_sender`]).
+type WatchdogJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Shared watchdog dispatcher (audit M-5): a single lazily-spawned thread
+/// drains a channel of `(deadline, job)` entries and runs each job at its
+/// deadline, instead of every toggle/convergence spawning its own sleeping
+/// OS thread. Rapid toggling therefore costs O(1) threads regardless of
+/// click rate. The thread lives for the process; the channel is unbounded
+/// but entries are removed as they fire, and a settled job's body still
+/// runs (harmless — the settlement claim has already moved on, exactly as
+/// the per-toggle threads behaved). A refused spawn degrades to dropping
+/// the job (the pre-watchdog behavior) rather than panicking the caller.
+fn watchdog_sender() -> Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>> {
+    use std::sync::OnceLock;
+    static SENDER: OnceLock<Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>>> =
+        OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, WatchdogJob)>();
+            let spawn = std::thread::Builder::new()
+                .name("everglow-watchdog".into())
+                .spawn(move || {
+                    let mut pending: Vec<(std::time::Instant, WatchdogJob)> = Vec::new();
+                    loop {
+                        // Block until the next entry arrives (or a deadline
+                        // comes due, whichever is sooner).
+                        let next_deadline = pending.iter().map(|(at, _)| *at).min();
+                        let entry = match next_deadline {
+                            None => rx.recv().ok(),
+                            Some(deadline) => {
+                                let wait =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                match rx.recv_timeout(wait) {
+                                    Ok(entry) => Some(entry),
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(entry) = entry {
+                            pending.push(entry);
+                        }
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        let now = std::time::Instant::now();
+                        let mut i = 0;
+                        while i < pending.len() {
+                            if pending[i].0 <= now {
+                                let (_, job) = pending.swap_remove(i);
+                                job();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                });
+            match spawn {
+                Ok(_) => Some(tx),
+                Err(err) => {
+                    log_error!("Spawn watchdog dispatcher thread: {err}");
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+/// Schedule `job` to run after [`TOGGLE_WATCHDOG`] via the shared
+/// dispatcher; returns `false` when no dispatcher could be spawned (the
+/// caller degrades to no watchdog, the pre-watchdog behavior).
+fn schedule_watchdog(job: WatchdogJob) -> bool {
+    match watchdog_sender() {
+        Some(tx) => tx
+            .send((std::time::Instant::now() + TOGGLE_WATCHDOG, job))
+            .is_ok(),
+        None => false,
+    }
+}
+
 /// Completion watchdog for `set_enabled` (audit follow-up): if WebView2
 /// drops the `GetBrowserExtensions`/`Enable` completion without the
 /// browser process dying (`ProcessFailed` covers only full death), the
@@ -806,52 +889,49 @@ fn claim_toggle_settlement(generation: u64) -> bool {
 /// confirmed state via the `actions::run` callback). Settlement is
 /// claimed through the same generation CAS the success path uses, so a
 /// completion landing at the same instant as the watchdog wins exactly
-/// once. Spawns a plain `std::thread` like the cache watchdog; a refused
-/// spawn degrades to no watchdog (the pre-watchdog behavior) rather than
-/// rolling back before the toggle even dispatches.
+/// once. Scheduled on the shared dispatcher ([`watchdog_sender`]); a
+/// refused schedule degrades to no watchdog (the pre-watchdog behavior)
+/// rather than rolling back before the toggle even dispatches.
 fn spawn_toggle_watchdog(window: WebviewWindow, generation: u64, error_cell: ToggleErrorSink) {
     let watchdog_cell = Arc::clone(&error_cell);
     let watchdog_window = window.clone();
-    let spawn = std::thread::Builder::new()
-        .name("everglow-toggle-watchdog".into())
-        .spawn(move || {
-            std::thread::sleep(TOGGLE_WATCHDOG);
-            if claim_toggle_settlement(generation) {
-                log_error!("Toggle extension blocker: timed out (reverting adblock state)");
-                DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
-                // Hop to the UI thread before invoking (audit follow-up):
-                // the callback drives menu/title/window proxies, and every
-                // sibling invokes it from a UI-thread completion handler.
-                // If the hop fails the window is gone and the callback is
-                // moot — log it rather than firing off-thread. Re-check the
-                // generation inside the hop (audit follow-up N1): the claim
-                // landed at `generation + 1`, so if a newer toggle has since
-                // turned the generation, stand down — firing the stale cell
-                // would roll the newer toggle's optimistic UI back to the
-                // old confirmed state with no re-assert on its success path.
-                if let Err(error) = watchdog_window.run_on_main_thread(move || {
-                    if TOGGLE_GENERATION.load(Ordering::Acquire) != generation + 1 {
-                        return;
-                    }
-                    let callback = watchdog_cell
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take();
-                    if let Some(callback) = callback {
-                        callback();
-                    }
-                }) {
-                    crate::diagnostics::log_eval_failure("toggle watchdog callback hop", &error);
+    let scheduled = schedule_watchdog(Box::new(move || {
+        if claim_toggle_settlement(generation) {
+            log_error!("Toggle extension blocker: timed out (reverting adblock state)");
+            DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+            // Hop to the UI thread before invoking (audit follow-up):
+            // the callback drives menu/title/window proxies, and every
+            // sibling invokes it from a UI-thread completion handler.
+            // If the hop fails the window is gone and the callback is
+            // moot — log it rather than firing off-thread. Re-check the
+            // generation inside the hop (audit follow-up N1): the claim
+            // landed at `generation + 1`, so if a newer toggle has since
+            // turned the generation, stand down — firing the stale cell
+            // would roll the newer toggle's optimistic UI back to the
+            // old confirmed state with no re-assert on its success path.
+            if let Err(error) = watchdog_window.run_on_main_thread(move || {
+                if TOGGLE_GENERATION.load(Ordering::Acquire) != generation + 1 {
+                    return;
                 }
+                let callback = watchdog_cell
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }) {
+                crate::diagnostics::log_eval_failure("toggle watchdog callback hop", &error);
             }
-        });
-    if let Err(err) = spawn {
-        // Fallible spawn (audit follow-up F1): a refused thread must not
-        // panic the caller. Degrade to no watchdog and let the toggle
+        }
+    }));
+    if !scheduled {
+        // No dispatcher (audit M-5): fallible spawn — a refused thread must
+        // not panic the caller. Degrade to no watchdog and let the toggle
         // proceed optimistically (the pre-watchdog behavior) rather than
         // rolling back here, which would fire `actions::run`'s rollback
         // before `with_webview` even dispatches the toggle.
-        log_error!("Spawn toggle watchdog thread: {err}");
+        log_error!("Schedule toggle watchdog: dispatcher unavailable");
     }
 }
 
@@ -861,8 +941,9 @@ fn spawn_toggle_watchdog(window: WebviewWindow, generation: u64, error_cell: Tog
 /// the *current* generation's sink ([`invoke_current_toggle_error`]), and
 /// the restore is identical. Claims settlement through the same
 /// generation CAS, so a just-in-time convergence completion (which claims
-/// on success) is never rolled back. `std::thread` like the toggle
-/// watchdog; a refused spawn degrades to no watchdog.
+/// on success) is never rolled back. Scheduled on the shared dispatcher
+/// ([`watchdog_sender`]) like the toggle watchdog; a refused schedule
+/// degrades to no watchdog.
 ///
 /// `on_timeout` (audit D2 merge) runs on the UI thread inside the hop,
 /// before the sink fires, and drains the convergence chain's settlement
@@ -892,33 +973,28 @@ fn spawn_converge_watchdog(
     let trigger = converge_trigger::TimeoutTrigger::new(boxed);
     let watchdog_window = window.clone();
     let trigger = Arc::new(Mutex::new(Some(trigger)));
-    let spawn = std::thread::Builder::new()
-        .name("everglow-converge-watchdog".into())
-        .spawn(move || {
-            std::thread::sleep(TOGGLE_WATCHDOG);
-            let claimed = claim_toggle_settlement(generation);
-            if claimed {
-                log_error!(
-                    "Toggle extension blocker: convergence timed out (reverting adblock state)"
-                );
-                DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
-            }
-            // Hop to the UI thread regardless of the claim outcome:
-            // losing the claim must still reclaim the trigger and drain
-            // the settlement cell, or a dropped convergence completion
-            // strands the deferred install handshake (and leaks the
-            // boxed callback). [`converge_timeout_fires_sink`] gates the
-            // sink fire on a claim win (the restore above is already
-            // claim-gated), so a normally settled convergence is a
-            // no-op (the cell is already drained — `.take()`).
-            if let Err(error) = watchdog_window.run_on_main_thread(move || {
-                invoke_converge_timeout(trigger, generation, claimed);
-            }) {
-                crate::diagnostics::log_eval_failure("convergence watchdog callback hop", &error);
-            }
-        });
-    if let Err(err) = spawn {
-        log_error!("Spawn convergence watchdog thread: {err}");
+    let scheduled = schedule_watchdog(Box::new(move || {
+        let claimed = claim_toggle_settlement(generation);
+        if claimed {
+            log_error!("Toggle extension blocker: convergence timed out (reverting adblock state)");
+            DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+        }
+        // Hop to the UI thread regardless of the claim outcome:
+        // losing the claim must still reclaim the trigger and drain
+        // the settlement cell, or a dropped convergence completion
+        // strands the deferred install handshake (and leaks the
+        // boxed callback). [`converge_timeout_fires_sink`] gates the
+        // sink fire on a claim win (the restore above is already
+        // claim-gated), so a normally settled convergence is a
+        // no-op (the cell is already drained — `.take()`).
+        if let Err(error) = watchdog_window.run_on_main_thread(move || {
+            invoke_converge_timeout(trigger, generation, claimed);
+        }) {
+            crate::diagnostics::log_eval_failure("convergence watchdog callback hop", &error);
+        }
+    }));
+    if !scheduled {
+        log_error!("Schedule convergence watchdog: dispatcher unavailable");
     }
 }
 

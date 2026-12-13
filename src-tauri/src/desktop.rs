@@ -298,8 +298,10 @@ fn query_layout(
     Ok(Layout {
         left: rect.left,
         top: rect.top,
-        width: (rect.right - rect.left).max(420) as u32,
-        height: (rect.bottom - rect.top).max(600) as u32,
+        // Audit L-7: a corrupt placement with extreme coords would panic on
+        // i32 subtraction overflow (debug); saturating keeps the query total.
+        width: rect.right.saturating_sub(rect.left).max(420) as u32,
+        height: rect.bottom.saturating_sub(rect.top).max(600) as u32,
         maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
             || placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
     })

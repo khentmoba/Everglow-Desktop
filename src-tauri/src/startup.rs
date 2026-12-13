@@ -181,10 +181,14 @@ pub(crate) fn load_crash_record_detailed(data_dir: &std::path::Path) -> (CrashRe
             return (CrashRecord { count: 0, last: 0 }, true);
         };
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            // Saturate, never wrap (audit M-3): `as u32` maps 4294967296 to
+            // 0, silently disarming the crash-loop guard
+            // (`should_stop_restarting`) for a corrupt/hand-edited record.
+            // An out-of-range count must read as "many crashes", not none.
             let count = value
                 .get("count")
                 .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u32;
+                .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
             let last = value
                 .get("last")
                 .and_then(serde_json::Value::as_u64)
@@ -249,7 +253,7 @@ pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
     if now.saturating_sub(record.last) > CRASH_WINDOW_SECS {
         record.count = 0;
     }
-    record.count += 1;
+    record.count = record.count.saturating_add(1);
     record.last = now;
     save_crash_record(&dir, &record);
     // Audit M-2: the next successful navigation must persist the clear;
@@ -753,6 +757,27 @@ mod tests {
         super::clear_crash_record(&dir);
         let healed = super::load_crash_record_detailed(&dir);
         assert_eq!((healed.0.count, healed.0.last, healed.1), (0, 0, false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_crash_count_saturates_instead_of_wrapping() {
+        // Audit M-3: `as u32` mapped 4294967296 to 0, silently disarming
+        // the crash-loop guard. An out-of-range count must saturate to
+        // u32::MAX so `should_stop_restarting` still trips.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-crash-huge-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = super::crash_path(&dir);
+        std::fs::write(&path, br#"{"count":4294967296,"last":1000}"#).unwrap();
+        let (record, corrupt) = super::load_crash_record_detailed(&dir);
+        assert_eq!(record.count, u32::MAX);
+        assert_eq!(record.last, 1000);
+        assert!(
+            !corrupt,
+            "well-shaped record with a huge count is clean but saturated"
+        );
+        assert!(should_stop_restarting(&record, 1005));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

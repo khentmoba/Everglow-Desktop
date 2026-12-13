@@ -305,7 +305,9 @@ fn load_snapshot(cache: &Path) -> Option<Engine> {
     match engine.deserialize(&bytes) {
         Ok(()) => Some(engine),
         Err(err) => {
-            log_error!("Adblock snapshot unreadable; re-parsing cache text: {err:?}");
+            // Audit D5: the caller decides the fallback (deferred path
+            // falls back to the cache text; this log must not claim it).
+            log_error!("Adblock snapshot unreadable; caller falls back: {err:?}");
             None
         }
     }
@@ -394,13 +396,22 @@ fn cache_is_fresh(cache: &Path, now: SystemTime) -> bool {
 /// Best-effort throughout, exactly like the `set_modified` calls in
 /// [`touch_cache`].
 fn expire_cache(cache: &Path) {
-    let stale = SystemTime::now() - CACHE_TTL - Duration::from_secs(60);
+    // Audit L-6: plain subtraction panics if the clock sits within TTL+60s
+    // of the epoch (clock set near 1970). `checked_sub` + epoch fallback
+    // keeps every staleness comparison intact on such a clock.
+    let stale = SystemTime::now()
+        .checked_sub(CACHE_TTL + Duration::from_secs(60))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(cache) {
         let _ = file.set_modified(stale);
     }
     let snapshot = snapshot_path(cache);
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&snapshot) {
-        let _ = file.set_modified(stale - Duration::from_secs(60));
+        let _ = file.set_modified(
+            stale
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        );
     }
     let _ = std::fs::remove_file(&snapshot);
 }
@@ -751,28 +762,32 @@ fn fetch_all_lists(
 }
 
 impl Blocker {
-    /// Audit F8 (documented, not deferred): the ~6.5 MB bundled snapshot
-    /// deserialization runs synchronously on the setup (UI) thread. The
-    /// startup window is created first (`main.rs` setup), so the cost is a
-    /// brief loading-screen delay, not an invisible hang; deferring it to
-    /// the existing background thread would need the engine `RwLock` swap
-    /// dance plus a verify-mode exemption, and navigation does not start
-    /// until the extension handshake completes anyway. Measure
-    /// `Blocker::new` duration in a debug log before restructuring — if it
-    /// exceeds ~50 ms on target hardware, defer then. (Follow-up F7:
-    /// construction is now timed into desktop.log on every launch.)
+    /// Audit F8 + M-2 (deferred): the ~6.5 MB on-disk snapshot deserialize
+    /// used to run synchronously on the setup (UI) thread, stalling first
+    /// paint on slow-disk/AV-hit machines. `Blocker::new` now starts from
+    /// the bundled engine and the snapshot thread deserializes + swaps the
+    /// on-disk snapshot in the background (same `snapshot_lock` +
+    /// generation-guarded swap the upgrade path uses). The bundled engine
+    /// deserialize itself stays inline — it is in-binary bytes with no disk
+    /// or AV scan in the path. Construction is still timed into desktop.log
+    /// (follow-up F7) so a regression in the inline half stays visible.
     pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
         let construction_started = std::time::Instant::now();
         // `deferred_cache_parse` holds the on-disk cache text when no snapshot
         // exists yet (the one-time 0.6.x -> 0.7.0 upgrade path). Parsing the
         // full ~136k-line cache inline would freeze first paint on the setup
         // thread, so start from the bundled engine and parse in the background
-        // snapshot thread below.
+        // snapshot thread below. `deferred_snapshot` (audit M-2) is the same
+        // idea for the common path: a current on-disk snapshot exists, but
+        // deserializing ~6.5 MB on the setup thread stalls first paint on
+        // slow-disk/AV-hit machines, so the thread deserializes + swaps it.
         let mut deferred_cache_parse: Option<String> = None;
+        let mut deferred_snapshot = false;
         let compiled = if verify {
             bundled_engine()
-        } else if let Some(engine) = load_snapshot(cache) {
-            engine
+        } else if snapshot_is_current(cache, &snapshot_path(cache)) {
+            deferred_snapshot = true;
+            bundled_engine()
         } else {
             match read_cached_text(cache) {
                 Some(cached) => {
@@ -814,6 +829,57 @@ impl Blocker {
                 .name("everglow-snapshot".into())
                 .spawn(move || {
                     prune_stale_snapshots(&cache_path);
+                    if deferred_snapshot {
+                        // Common path (audit M-2): deserialize the on-disk
+                        // snapshot off the setup thread and swap it in. The
+                        // generation check keeps a concurrent refresh()
+                        // (which bumps snapshot_generation) authoritative;
+                        // hold snapshot_lock across the swap for the same
+                        // reason as the upgrade path below (audit C1).
+                        //
+                        // Audit D3 (review round 1): a `None` here used to
+                        // strand the session on bundled rules — the old
+                        // synchronous path fell back to the deferred
+                        // cache-text parse, and `refresh()` cannot recover
+                        // while the cache text is fresh (TTL gate). Restore
+                        // the fallback: parse the cache text below exactly
+                        // like the upgrade path.
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        let loaded = load_snapshot(&cache_path);
+                        let _guard = writer
+                            .snapshot_lock
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        if let Some(engine) = loaded {
+                            let mut slot = writer
+                                .engine
+                                .write()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                                return;
+                            }
+                            let old = std::mem::replace(&mut *slot, engine);
+                            drop(slot);
+                            drop(old);
+                            return;
+                        }
+                        // Unreadable snapshot: fall through to the cache
+                        // text parse (the upgrade path), generation-guarded
+                        // like everything else in this thread.
+                        drop(_guard);
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        deferred_cache_parse = read_cached_text(&cache_path);
+                        if deferred_cache_parse.is_none() {
+                            return;
+                        }
+                    }
                     if let Some(cached) = deferred_cache_parse {
                         // Upgrade path: parse the cached lists off the setup thread,
                         // swap them in, and persist a snapshot for the next launch.
@@ -869,10 +935,11 @@ impl Blocker {
             }
         }
         if !verify {
-            // Audit follow-up F7: time the synchronous snapshot
-            // deserialize so a slow-disk/AV-hit regression is visible in
-            // desktop.log instead of silently lengthening the loading
-            // screen (the F8 note's own trigger: >~50 ms means defer).
+            // Audit follow-up F7: time the construction so an inline-cost
+            // regression stays visible in desktop.log instead of silently
+            // lengthening the loading screen. The on-disk snapshot
+            // deserialize itself moved to the snapshot thread (audit M-2);
+            // this now times the remaining inline half (bundled engine).
             // Info channel only — never `last_error`.
             crate::diagnostics::record_info(&format!(
                 "Blocker construction took {} ms",
@@ -994,7 +1061,10 @@ impl Blocker {
 
     /// Spawn a background thread that persists lifetime totals every 60s, so
     /// a kill/crash/power loss loses at most a minute of counts instead of the
-    /// whole session. Exits when the last `Arc` is dropped (app teardown).
+    /// whole session. Audit L-12: the `Arc::strong_count` exit check below
+    /// rarely fires in practice — long-lived COM handler closures hold the
+    /// `Blocker` for the process lifetime, so the saver effectively runs
+    /// until exit (harmless: one 60 s sleep loop, quiet disk when idle).
     /// Audit M-6: the periodic save skips the fsync write when the totals
     /// are unchanged since the last persist (idle session = quiet disk).
     pub fn spawn_stats_saver(self: &Arc<Self>) {
@@ -2279,9 +2349,9 @@ mod tests {
         // Audit D7: the 2-line fixture fails the production validity gate
         // (header + >1000 lines), so Blocker::new fell back to the bundled
         // engine and the old.example assert could never pass. Seed a valid
-        // snapshot instead: Blocker::new loads it synchronously (no
-        // deferred-parse thread), and the snapshot mtime stays >= the
-        // cache mtime through the backdate below.
+        // snapshot instead: Blocker::new loads it via the deferred snapshot
+        // thread (poll below), and the snapshot mtime stays >= the cache
+        // mtime through the backdate below.
         let old_rules = format!(
             "[Adblock Plus 2.0]\n||old.example^\n{}",
             "! filler\n".repeat(1_100)
@@ -2293,8 +2363,23 @@ mod tests {
         )
         .unwrap();
         let blocker = Blocker::new(&cache, false);
+        // Audit M-2: the seeded snapshot now deserializes on the snapshot
+        // thread (bundled engine first), so the old rules land
+        // asynchronously — poll until the swap completes.
+        let swapped = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if blocker.blocks("https://cdn.old.example/ad.js", HOME, "script") {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         assert!(
-            blocker.blocks("https://cdn.old.example/ad.js", HOME, "script"),
+            swapped,
             "seeded snapshot must load the old rules before apply_refresh runs"
         );
         let generation_before = blocker.snapshot_generation.load(Ordering::Acquire);

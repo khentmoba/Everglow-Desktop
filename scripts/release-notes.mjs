@@ -48,6 +48,10 @@ const invokedPath = process.argv[1]
 if (invokedPath && invokedPath === selfPath) {
   const args = process.argv.slice(2);
   const outIndex = args.indexOf('--out');
+  // Audit L-10: `--out` as the last argument splices `[1]` as `undefined`
+  // and the script silently printed to stdout with exit 0 — a release step
+  // could misread that as success. Fail loudly instead.
+  if (outIndex !== -1 && outIndex === args.length - 1) throw new Error('--out requires a file path argument');
   const out = outIndex === -1 ? null : args.splice(outIndex, 2)[1];
   const version = args[0] || JSON.parse(readFileSync('package.json', 'utf8')).version;
   try {

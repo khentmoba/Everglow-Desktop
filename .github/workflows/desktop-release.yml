@@ -61,11 +61,11 @@ jobs:
 
       - name: Check desktop update boundaries
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --locked
 
       - name: Lint
         run: |
-          cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
           cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: node --check ui/chrome.js
       - run: node --check ui/startup.js
@@ -75,7 +75,7 @@ jobs:
       # ship unlinted/un-audited"). Build the debug app and run the native
       # WebView2 verification here too, so a tag cannot ship E2E-unproven.
       - name: Build debug desktop app
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml
       - name: Run WebView2 verification suite
         run: npm test
         env:

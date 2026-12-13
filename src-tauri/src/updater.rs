@@ -374,11 +374,15 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
 }
 
 /// Holds the verified update slot during install. `take_ready` moves the
-/// slot out of `UpdateState`; if `install` unwinds (panic anywhere after
-/// the take) the guard puts it back so the already-downloaded,
+/// slot out of `UpdateState`; if `install` fails (error return anywhere
+/// after the take) the guard puts it back so the already-downloaded,
 /// signature-verified bytes survive and the user can retry without a
 /// re-download. On success the caller clears the slot and commits, which
-/// disables the restore.
+/// disables the restore. Audit L-11: with `panic = "abort"` (release
+/// profile) a panic aborts the process and `Drop` never runs, so the
+/// restore-on-panic reading of the original comment was inert in release —
+/// after an aborting panic the user simply re-downloads on next launch,
+/// which is acceptable; the Err-path restore is the load-bearing behavior.
 struct ReadySlotGuard<'a> {
     state: &'a UpdateState,
     slot: Option<(Update, Arc<Vec<u8>>)>,

@@ -25,8 +25,8 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       # Pinned: cargo-audit 0.21.x cannot parse CVSS 4.0 advisories in the
       # RustSec DB and fails the whole job; 0.22.0 (cvss 2.2) handles them.
@@ -85,7 +85,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - name: Build debug desktop app
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml
       - name: Run WebView2 verification suite
         run: npm test
         env:
