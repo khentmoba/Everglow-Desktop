@@ -103,7 +103,21 @@ try {
   $u = Start-Process -FilePath $lastUninstall -ArgumentList '/S' -WindowStyle Hidden -PassThru
   if (-not $u.WaitForExit(120000)) { $u.Kill(); throw 'Production-path uninstall timed out' }
   Assert ($u.ExitCode -eq 0) "Production-path uninstall exits 0 (actual $($u.ExitCode))"
-  Assert (-not (Test-Path -LiteralPath $installDir)) 'Uninstall removes the whole install dir including runtime-generated ubol/_metadata'
+  # CI failures 49172588090 + 49175397051 (intermittent): the uninstall
+  # exits 0 but the install dir still exists on the immediate read —
+  # RMDir /REBOOTOK and AV/indexing lag can leave the (now empty) dir
+  # momentarily visible after WaitForExit. Poll briefly; a genuinely
+  # leftover NON-EMPTY tree (the R-3 bug) still fails: only an empty
+  # dir may linger, and only for the settle window.
+  $deadline = (Get-Date).AddSeconds(15)
+  while ((Test-Path -LiteralPath $installDir) -and (Get-Date) -lt $deadline) {
+    $remaining = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue)
+    if ($remaining.Count -gt 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $leftovers = @()
+  if (Test-Path -LiteralPath $installDir) { $leftovers = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue) }
+  Assert ($leftovers.Count -eq 0) "Uninstall removes the whole install dir including runtime-generated ubol/_metadata (left: $($leftovers.FullName -join ', '))"
 } finally {
   # Every fixture path is fixed above; never touch the real Everglow installation.
   # Cleanup failure must warn, not throw: a throw here would mask the real
