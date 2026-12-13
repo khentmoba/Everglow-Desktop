@@ -153,6 +153,22 @@ function checkManifestCoverage() {
   const shipped = new Set();
   // Extension-relative form: drop the `ubol/` tree prefix and trailing `/`.
   const stripTree = path => path.replace(/^ubol\//, '').replace(/\/$/, '');
+  // Bundler semantics (tauri-utils `resources.rs`, `resource_from_path`):
+  // a directory source preserves the tail under the destination; a glob
+  // source lands by basename under the destination; a LITERAL FILE source
+  // treats the destination as the COMPLETE target path — the bundler does
+  // NOT append the basename. (Its own source TODO calls the directory form
+  // a confusing special case: `{ "README.md": "./folder/" }` copies to
+  // `$RESOURCE/folder`, not `$RESOURCE/folder/README.md`.) Modeling literal
+  // destinations as directories masked a real defect: six `rulesets/main/*`
+  // entries all targeted `ubol/rulesets/main/`, so NSIS placed one file
+  // named `main` and the other five never shipped. Track collisions: two
+  // entries landing on one target is the defect class, not coverage luck.
+  const collisions = [];
+  const addShipped = (target, source) => {
+    if (shipped.has(target)) collisions.push(`${target} (from ${source})`);
+    shipped.add(target);
+  };
   for (const [source, destination] of Object.entries(resources)) {
     // Keys are relative to src-tauri/: `../vendor/ubol/...` -> `...`
     // relative to vendor/ubol (the corpus root).
@@ -165,7 +181,7 @@ function checkManifestCoverage() {
       for (const path of corpus) {
         if (path.startsWith(src)) {
           const tail = path.slice(src.length);
-          shipped.add(dest ? `${dest}/${tail}` : tail);
+          addShipped(dest ? `${dest}/${tail}` : tail, src);
         }
       }
     } else if (src.includes('*')) {
@@ -173,17 +189,20 @@ function checkManifestCoverage() {
       // `ubol/rulesets/`): matched files land flat by basename.
       for (const matched of expandPattern(src, corpus)) {
         const tail = matched.split('/').pop();
-        shipped.add(dest ? `${dest}/${tail}` : tail);
+        addShipped(dest ? `${dest}/${tail}` : tail, src);
       }
     } else if (corpus.includes(src)) {
-      // Literal file: a trailing-slash destination is a directory the
-      // file lands in (`rulesets/main/easylist.json` ->
-      // `ubol/rulesets/main/`); otherwise the destination is the path.
-      const shippedPath = rawDest.endsWith('/')
-        ? `${dest}/${src.split('/').pop()}`
-        : dest;
-      shipped.add(shippedPath);
+      // Literal file: the destination IS the target path. A trailing `/`
+      // makes every sibling collide on one path — fail loudly below.
+      addShipped(dest, src);
     }
+  }
+  if (collisions.length > 0) {
+    console.error(
+      `Bundled extension resources collide on the same bundle target (audit F1): ${collisions.join(', ')}. ` +
+        'Tauri copies a literal-file resource to its destination verbatim (no basename appended), so each literal entry needs its full target path in tauri.conf.json.'
+    );
+    process.exit(1);
   }
   const required = manifestRequiredFiles();
   const missing = required.filter(path => !shipped.has(path));
