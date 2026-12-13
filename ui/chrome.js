@@ -597,7 +597,9 @@
     let updateAction = 'check';
     // Set when an update becomes `ready` while the menu is open or the
     // window is fullscreen, so the auto-open isn't permanently skipped
-    // (audit L-7); cleared as soon as the dialog opens or a newer phase arrives.
+    // (audit L-7); cleared as soon as the dialog opens or a newer phase
+    // arrives. Retried from closeMenu, the settings-close handler, and
+    // the fullscreen-exit envelope.
     let pendingReady = false;
     let menuOpen = false;
     let findOpen = false;
@@ -672,6 +674,15 @@
       menuBtn.setAttribute('aria-expanded', 'false');
       if (refocus) menuBtn.focus();
       scheduleHide();
+      // A `ready` that arrived while the menu was open was deferred by
+      // maybeOpenPendingUpdate; retry now that menuOpen has cleared, so
+      // the menu-button and Escape close paths (which only call
+      // closeMenu) surface the prompt instead of leaving it pending
+      // until an unrelated state sync. The guards inside
+      // maybeOpenPendingUpdate (fullscreen / dialog open / dismissed
+      // version) make this a no-op on the other closeMenu paths, e.g.
+      // openUpdateDialog closing the menu first.
+      maybeOpenPendingUpdate();
     };
     const toggleMenu = () => {
       if (menuOpen) closeMenu();
@@ -728,18 +739,18 @@
       applyTopEdge(detail.atEdge !== undefined ? detail.atEdge : detail, detail.seq);
     });
     host.addEventListener('pointerleave', scheduleHide);
+    // The deferred-update retry lives in closeMenu itself now, so these
+    // close paths need no extra maybeOpenPendingUpdate call.
     root.addEventListener('focusout', event => {
       scheduleHide();
       if (menuOpen && !root.contains(event.relatedTarget)) {
         closeMenu();
-        maybeOpenPendingUpdate();
       }
     });
 
     window.addEventListener('pointerdown', event => {
       if (menuOpen && !event.composedPath().includes(host)) {
         closeMenu();
-        maybeOpenPendingUpdate();
       }
     }, true);
 
