@@ -325,14 +325,24 @@ fn log_download_failure(context: &str, err: &windows::core::Error) {
 /// download handler. If either COM call fails, the download proceeds via
 /// the browser default while the page was told it was interrupted —
 /// contradictory UI. Log throttled (existing `log_download_failure`)
-/// instead of discarding the results. `unsafe` like the handler body
-/// that calls it (the COM setters are unsafe fns in this crate).
+/// instead of discarding the results. When *both* fail the download
+/// fails open to the unmanaged default path, so that double failure is
+/// escalated unthrottled — it must be diagnosable on first occurrence,
+/// not hidden behind the 1/1000 throttle. `unsafe` like the handler
+/// body that calls it (the COM setters are unsafe fns in this crate).
 unsafe fn cancel_download(args: &ICoreWebView2DownloadStartingEventArgs) {
-    if let Err(err) = args.SetCancel(true) {
-        log_download_failure("SetCancel (deny)", &err);
+    let cancel_err = args.SetCancel(true).err();
+    let handled_err = args.SetHandled(true).err();
+    if let Some(err) = &cancel_err {
+        log_download_failure("SetCancel (deny)", err);
     }
-    if let Err(err) = args.SetHandled(true) {
-        log_download_failure("SetHandled (deny)", &err);
+    if let Some(err) = &handled_err {
+        log_download_failure("SetHandled (deny)", err);
+    }
+    if let (Some(cancel_err), Some(handled_err)) = (&cancel_err, &handled_err) {
+        log_error!(
+            "Download handler failed open: SetCancel ({cancel_err}) and SetHandled ({handled_err}) both failed — download continuing unmanaged via the browser default"
+        );
     }
 }
 
@@ -448,6 +458,11 @@ pub fn install(
                     log_download_failure("SetHandled", &err);
                     if let Err(cancel_err) = args.SetCancel(true) {
                         log_download_failure("SetCancel after SetHandled failure", &cancel_err);
+                        // Both levers failed: the download continues via
+                        // the unmanaged browser default while the page is
+                        // told "interrupted". Escalate unthrottled so the
+                        // fail-open is diagnosable on first occurrence.
+                        log_error!("Download handler failed open: SetHandled ({err}) and SetCancel ({cancel_err}) both failed — download continuing unmanaged via the browser default");
                     }
                     notify(&window, "interrupted", &filename);
                     return Ok(());

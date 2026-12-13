@@ -402,6 +402,25 @@ try {
   await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.update-close').click(); true");
   await delay(200);
   await delay(500);
+  // Audit follow-up F2: a destructive-cooldown-dropped `update:install`
+  // must resync the update state — the page transitions optimistically
+  // to `installing` on a real click (ui/chrome.js), and a silent native
+  // drop would leave it wedged. A real optimistic click cannot be
+  // driven reliably in verify mode (the native side ignores installs
+  // there), so spy on the native `everglow-update-state` event instead:
+  // the first post claims the 750 ms slot (verify mode does nothing
+  // else), the second lands inside the cooldown and must resync —
+  // discriminates pre-fix (silent drop, no event) from post-fix.
+  await evaluate("window.__updateResyncs = []; window.addEventListener('everglow-update-state', event => window.__updateResyncs.push(event.detail)); true");
+  await evaluate("window.chrome.webview.postMessage('everglow-window:update:install'); true");
+  await delay(150);
+  await evaluate("window.chrome.webview.postMessage('everglow-window:update:install'); true");
+  assert(await until(() => evaluate("window.__updateResyncs.length >= 1"), 5000), 'Dropped update:install resyncs the update state instead of dropping silently');
+  assert.equal(await evaluate("window.__updateResyncs.at(-1).action"), 'check', 'Resync carries the stored default status');
+  // Restore the synthetic ready state so the dismissal flow below sees
+  // the version it expects.
+  await showUpdate({ phase: 'ready', version: '9.9.9', action: 'install', message: 'Desktop 9.9.9 is verified and ready. Restart when you’re ready.' });
+  await delay(200);
   writeFileSync(evidence('update-menu.png'), Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64'));
   results.push('Synthetic update states show a menu badge, download progress, and explicit restart action without opening dialogs');
   results.push('Menu "Restart to update" opens the confirmation dialog without installing; background available status opens no modal');

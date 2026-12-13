@@ -394,9 +394,15 @@ pub fn install(
                 }
                 let msg = take_pwstr(message);
                 // Audit F10: bound destructive actions from a compromised
-                // first-party script (see module docs). Dropped silently —
-                // a human-paced click is never inside the 750 ms window.
+                // first-party script (see module docs). Dropped — a
+                // human-paced click is never inside the 750 ms window —
+                // but resync the update dialog first: the page already
+                // transitioned optimistically on click, so a silent drop
+                // would stick it on "Installing…" with no buttons.
                 if is_destructive(&msg) && !claim_destructive_slot() {
+                    if msg.ends_with(":update:install") {
+                        crate::updater::publish_resync(window.app_handle());
+                    }
                     return Ok(());
                 }
                 let result = match msg.as_str() {

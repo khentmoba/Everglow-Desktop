@@ -96,8 +96,9 @@ fn should_publish_error_phase(action: &str) -> bool {
 /// Re-send the stored status without changing it. Used wherever an action
 /// cannot proceed (busy, nothing available, nothing ready) after the page
 /// already transitioned optimistically on click, so the dialog resyncs to
-/// the real phase instead of sticking on a spinner.
-fn publish_resync<R: Runtime>(app: &AppHandle<R>) {
+/// the real phase instead of sticking on a spinner. `pub(crate)` for the
+/// one caller outside this module (the chrome destructive-cooldown drop).
+pub(crate) fn publish_resync<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<UpdateState>();
     let status = state.status();
     eval_status(
