@@ -597,24 +597,46 @@ fn fetch_all_lists(
 ) -> Result<Option<(String, RefreshMeta)>, String> {
     // Fetches run in parallel; join errors are per-URL so one failure never
     // discards the other list's fresh text.
-    let raw: Vec<Result<FetchOutcome, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = urls
-            .iter()
-            .map(|&uri| {
-                let conditional = existing_meta.and_then(|map| map.get(uri));
-                scope.spawn(move || fetch_list(agent, uri, conditional))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| "adblock download thread panicked".to_owned())
-                    .and_then(|result| result)
-            })
-            .collect()
-    });
+    // Audit follow-up: fallible Builder spawns instead of `thread::scope` —
+    // `Scope::spawn` panics on OS thread-creation refusal, and release builds
+    // use `panic = "abort"`, so a transient refusal during the startup or
+    // refresh fetch would crash the app instead of degrading to cached rules
+    // like every sibling spawn path (F1). A refused spawn is a per-pane Err,
+    // which the pane logic below already handles by keeping the cached pane.
+    let mut handles: Vec<Option<std::thread::JoinHandle<Result<FetchOutcome, String>>>> =
+        Vec::with_capacity(urls.len());
+    let mut spawn_errors: Vec<Option<String>> = Vec::with_capacity(urls.len());
+    for &uri in urls {
+        let conditional = existing_meta.and_then(|map| map.get(uri)).cloned();
+        let agent = agent.clone();
+        let uri_owned = uri.to_owned();
+        match std::thread::Builder::new()
+            .name("everglow-list-fetch".into())
+            .spawn(move || fetch_list(&agent, &uri_owned, conditional.as_ref()))
+        {
+            Ok(handle) => {
+                handles.push(Some(handle));
+                spawn_errors.push(None);
+            }
+            Err(err) => {
+                log_error!("Spawn adblock list fetch thread for {uri}: {err}");
+                handles.push(None);
+                spawn_errors.push(Some("adblock download thread spawn failed".to_owned()));
+            }
+        }
+    }
+    let raw: Vec<Result<FetchOutcome, String>> = handles
+        .into_iter()
+        .zip(spawn_errors)
+        .map(|(handle, spawn_error)| match (handle, spawn_error) {
+            (Some(handle), None) => handle
+                .join()
+                .map_err(|_| "adblock download thread panicked".to_owned())
+                .and_then(|result| result),
+            (None, Some(err)) => Err(err),
+            _ => Err("adblock download thread unavailable".to_owned()),
+        })
+        .collect();
     if existing_meta.is_some()
         && raw
             .iter()

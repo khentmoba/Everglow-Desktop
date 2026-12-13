@@ -226,10 +226,15 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
         "blocked": blocker.lifetime_blocked(),
         "popups": blocker.lifetime_popups(),
     });
-    let preferences = window
-        .state::<Arc<crate::desktop::DesktopState>>()
-        .preferences();
+    let desktop_state = window.state::<Arc<crate::desktop::DesktopState>>();
+    let preferences = desktop_state.preferences();
     let update = window.state::<crate::updater::UpdateState>().status();
+    // Snapshot the top-edge mirror with its sequence (audit follow-up):
+    // the snapshot is taken before the eval below, so a payload built
+    // just before a watcher flip can arrive after the newer top-edge
+    // event; the JS side ignores payloads whose sequence is older than
+    // the newest top-edge state it has applied.
+    let (top_edge, top_edge_seq) = desktop_state.top_edge_snapshot();
     let state = serde_json::json!({
         "fullscreen": fullscreen,
         "maximized": maximized,
@@ -240,6 +245,11 @@ pub fn sync_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> tauri::Resul
         "update": update,
         // Audit M-1: a session-long fail-open must survive any window sync.
         "inspectionFailed": crate::INSPECTION_FAILED.load(Ordering::Acquire),
+        // Audit follow-up: a top-edge flip dispatched before the titlebar
+        // script mounted is dropped, so the watcher mirrors its state (with
+        // a sequence) here for mount-time reconciliation.
+        "topEdge": top_edge,
+        "topEdgeSeq": top_edge_seq,
     });
     window.eval(format!(
         "window.dispatchEvent(new CustomEvent('everglow-window-state', {{detail:{state}}}))"
@@ -285,8 +295,14 @@ pub fn watch_top_edge(window: &WebviewWindow) {
             };
             if reading.at_edge != was_at_edge {
                 let at_edge = reading.at_edge;
+                // Store the mirror before the eval (audit follow-up):
+                // sync_window snapshots carry this sequence, and storing
+                // first means a payload built mid-dispatch can never carry
+                // a stale value with a newer sequence. The event detail
+                // carries the same sequence for the JS-side ordering.
+                let seq = desktop.update_top_edge(at_edge);
                 match window.eval(format!(
-                    "window.dispatchEvent(new CustomEvent('everglow-top-edge', {{detail:{at_edge}}}))"
+                    "window.dispatchEvent(new CustomEvent('everglow-top-edge', {{detail:{{atEdge:{at_edge},seq:{seq}}}}}))"
                 )) {
                     Ok(()) => {
                         was_at_edge = at_edge;
@@ -406,9 +422,9 @@ pub fn install(
                         // (write, then assign memory) is preserved inside
                         // `toggle`, and readers never queue behind it. The
                         // follow-ups (set_always_on_top, rollback toggle,
-                        // status evals) run on the same task; only the
-                        // immediate `sync_window` below stays synchronous so
-                        // the handler's Result contract is unchanged.
+                        // status evals, and the trailing `sync_window`) also
+                        // run off the UI thread; only the immediate handler
+                        // Result stays synchronous.
                         let desktop_state: Arc<crate::desktop::DesktopState> =
                             window.state::<Arc<crate::desktop::DesktopState>>().inner().clone();
                         let toggle_window = window.clone();
@@ -430,15 +446,28 @@ pub fn install(
                                             toggle_window_inner.set_always_on_top(prefs.always_on_top)
                                         {
                                             log_error!("Set always on top: {error}");
-                                            // Rollback toggle also fsyncs; this
-                                            // task is already off the UI thread.
+                                            // Rollback toggle also fsyncs — run
+                                            // it on the blocking pool like the
+                                            // primary toggle above (audit F7),
+                                            // not inline on this async worker.
                                             let rollback_state: Arc<crate::desktop::DesktopState> =
                                                 toggle_window_inner
                                                     .state::<Arc<crate::desktop::DesktopState>>()
                                                     .inner()
                                                     .clone();
-                                            if let Err(rollback_error) =
-                                                rollback_state.toggle(setting)
+                                            let rollback_setting = setting;
+                                            let rollback_result =
+                                                tauri::async_runtime::spawn_blocking(
+                                                    move || {
+                                                        rollback_state
+                                                            .toggle(rollback_setting)
+                                                            .map_err(|err| err.to_string())
+                                                    },
+                                                )
+                                                .await;
+                                            if let Err(rollback_error) = rollback_result
+                                                .map_err(|err| err.to_string())
+                                                .and_then(|result| result)
                                             {
                                                 // Prefs now lie about the window
                                                 // state (toggle is fail-atomic, so
@@ -489,8 +518,24 @@ pub fn install(
                                     log_error!("Settings toggle task failed: {error}");
                                 }
                             }
-                            if let Err(error) = sync_window(&toggle_window_inner) {
-                                log_error!("Sync window after settings toggle: {error}");
+                            // sync_window makes several main-thread round-trips
+                            // (fullscreen/maximized/title/eval) — run it on the
+                            // blocking pool so this async worker never parks on
+                            // a main-thread reply (audit follow-up).
+                            let sync_window_handle = toggle_window_inner.clone();
+                            let sync_result =
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    sync_window(&sync_window_handle)
+                                })
+                                .await;
+                            match sync_result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    log_error!("Sync window after settings toggle: {error}");
+                                }
+                                Err(error) => {
+                                    log_error!("Sync window task failed: {error}");
+                                }
                             }
                         });
                         Ok(())

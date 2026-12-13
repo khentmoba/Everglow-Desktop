@@ -114,7 +114,12 @@ async function connectTarget(target) {
   await cdp('Page.enable');
 }
 async function waitForTarget(matches) {
-  for (let n = 0; n < 200; n++) {
+  // Audit follow-up: wall-clock deadline like `until`/`untilNative` — an
+  // iteration-count bound (200 × up-to-5 s abort fetches) could burn ~17
+  // minutes on a wedged debug endpoint and eat most of the 20-minute CI
+  // job budget instead of the intended ~40 s.
+  const deadline = Date.now() + 40000;
+  while (Date.now() < deadline) {
     // Fail fast on a late spawn error / early exit instead of burning the
     // full ~40 s budget with a misleading "webview did not start" message:
     // launch()'s one-tick check can miss a slow-runner 'error' event.

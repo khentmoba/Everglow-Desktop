@@ -962,7 +962,19 @@ fn main() {
                             continue;
                         }
                         if seen != last_saved {
-                            desktop::save_layout(&debouncer_window);
+                            // save_layout fsyncs (write_bytes_atomic) — keep
+                            // the Tokio worker free on slow disks/AV (audit
+                            // F7, same treatment as the settings toggle).
+                            // A close landing during the write sets
+                            // layout_closed and saves synchronously in
+                            // teardown; the loop-top closed check then ends
+                            // the debouncer after this save (the teardown's
+                            // `exit(0)` is what guarantees ordering).
+                            let save_window = debouncer_window.clone();
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                desktop::save_layout(&save_window)
+                            })
+                            .await;
                             last_saved = seen;
                         }
                         break;

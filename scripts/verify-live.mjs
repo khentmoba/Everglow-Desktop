@@ -48,7 +48,11 @@ async function evaluate(expression) {
 }
 try {
   let target;
-  for(let n=0;n<100;n++) {
+  // Audit follow-up: wall-clock deadline like the render poll below — an
+  // iteration-count bound (100 × up-to-5 s abort fetches) could burn ~8
+  // minutes on a wedged debug endpoint instead of the intended ~20 s.
+  const targetDeadline = Date.now() + 20000;
+  while (Date.now() < targetDeadline) {
     // Audit F17: mirror test-desktop.mjs — fail fast on a late spawn error
     // instead of burning the full poll budget on a misleading timeout.
     if (spawnError) throw Error(`Cannot launch verification app: ${spawnError.message}`);
@@ -71,13 +75,18 @@ try {
   await cdp('Page.enable');
   // The live app is React (Vite): #root shows a boot splash until the bundle mounts.
   const rootRendered = "!!document.getElementById('root') && !document.querySelector('.eg-boot') && document.getElementById('root').childElementCount > 0";
-  for(let n=0;n<120;n++) {
+  // Audit follow-up: wall-clock deadline like test-desktop.mjs's `until` —
+  // counting iterations (120 × up-to-20 s CDP timeout) could burn ~40
+  // minutes on a hung page instead of the intended ~60 s.
+  const renderDeadline = Date.now() + 60000;
+  let rendered = false;
+  while (Date.now() < renderDeadline) {
     // A poll can land mid-navigation and throw (execution context destroyed);
     // keep waiting instead of failing the smoke on a transient.
-    try { if(await evaluate(rootRendered))break; }catch{}
+    try { if(await evaluate(rootRendered)){ rendered = true; break; } }catch{}
     await delay(500);
   }
-  assert(await evaluate(rootRendered),'React app must render');
+  if (!rendered) assert(await evaluate(rootRendered),'React app must render');
   await delay(500);
   // Evidence goes to a temp dir (like test-desktop.mjs), never the repo:
   // tracked evidence/ screenshots must not churn on every local run.
