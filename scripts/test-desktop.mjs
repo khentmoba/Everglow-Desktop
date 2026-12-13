@@ -758,6 +758,11 @@ try {
   assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
   await setting('titlebar');
+  // Audit follow-up (156e913): the relaunch dump showed the persisted
+  // preference itself lost, so assert both writes landed on disk before
+  // closing — the next failure then names which toggle was dropped.
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).rememberLayout === false), 'Layout preference must persist before relaunch');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === false), 'Title-bar preference must persist before relaunch');
   await delay(100);
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
@@ -775,17 +780,12 @@ try {
   assert.equal(windowState().height, defaultBounds.height);
   // Poll like lines 333-342: the mount-time `state` sync is async, and on a
   // loaded runner the checkbox still holds its HTML default when this ran
-  // immediately (the 82fa65c / 62f4ac4 / 63c504c / 4e41dc0 / 28644c5 native
-  // failures here were races, not lost preferences — the JSON assertions
-  // above passed on the same runs; the state dump showed a complete page
-  // whose sync never landed). The dump stays for the next failure.
-  //
-  // The mount-time sync is single-shot: if that one postMessage is lost
-  // (stressed runner), no later sync ever repairs the checkbox within the
-  // poll window. Retriggering the same production path the settings dialog
-  // uses (`openSettings` posts `state` on open) is the suite's own
-  // recovery — it exercises the real sync, not a stub. Only retry after
-  // the first poll expires, so the normal fast path stays untouched.
+  // immediately. The dump is the discriminator for the failure class:
+  // `persisted: true` with `titlebar: false` means the sync never landed
+  // (runner-side message loss), while `persisted: false` means the
+  // preference itself was lost — the 156e913 dump showed the latter, so
+  // the settings toggles at 752-753 below are now asserted on disk before
+  // the close, which pinpoints which write was lost.
   const titlebarChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked");
   if (!await until(titlebarChecked, 15000)) {
     await evaluate("window.chrome.webview.postMessage('everglow-window:state'); true").catch(() => {});
