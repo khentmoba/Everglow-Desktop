@@ -775,9 +775,15 @@ try {
   assert.equal(windowState().height, defaultBounds.height);
   // Poll like lines 333-342: the mount-time `state` sync is async, and on a
   // loaded runner the checkbox still holds its HTML default when this ran
-  // immediately (the 82fa65c native failure here was a race, not a lost
-  // preference — the JSON assertions above passed on the same run).
-  assert(await until(() => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked"), 15000), 'Title bar preference persists across relaunch');
+  // immediately (the 82fa65c / 62f4ac4 / 63c504c native failures here were
+  // races, not lost preferences — the JSON assertions above passed on the
+  // same runs, and the 15 s poll still timed out only on distressed
+  // runners; the failure message now dumps the live sync state).
+  if (!await until(() => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked"), 15000)) {
+    let diagnostic = 'unavailable';
+    try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, titlebar: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=titlebar]')?.checked, layout: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=layout]')?.checked, pinned: document.querySelector('everglow-titlebar')?.hasAttribute('open')})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+    assert.fail(`Title bar preference persists across relaunch (state: ${JSON.stringify(diagnostic)})`);
+  }
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true);
   await clickControl('close');
