@@ -173,8 +173,12 @@ fn is_destructive(msg: &str) -> bool {
 /// on `change` events, so a single shared slot would drop legitimate
 /// flows that arrive inside a destructive action's window. Each kind gets
 /// its own timestamp; the mechanism reuses the destructive slot logic.
-const SETTINGS_COOLDOWN: Duration = Duration::from_millis(150);
-const STATE_SYNC_COOLDOWN: Duration = Duration::from_millis(100);
+/// Bind the spam case, which is a tight message loop at sub-millisecond
+/// spacing, not human-paced clicks: 2 ms / 1 ms windows still cap the
+/// flood at ~500/s and ~1000/s while never dropping a real interaction
+/// (even a synthetic CDP click followed immediately by another).
+const SETTINGS_COOLDOWN: Duration = Duration::from_millis(2);
+const STATE_SYNC_COOLDOWN: Duration = Duration::from_millis(1);
 static LAST_SETTINGS_TOGGLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_STATE_SYNC: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
@@ -461,8 +465,9 @@ pub fn install(
                 // Audit follow-up F3: bound the fsync-each settings toggles
                 // and the full-state syncs the same way (per-kind slots, so
                 // a legitimate `state` poll right after a destructive action
-                // is never dropped). Dropped silently — a human-paced click
-                // or a frontend state poll is never inside these windows.
+                // is never dropped). The windows are milliseconds-tight on
+                // purpose (see SETTINGS_COOLDOWN) — they cap a tight spam
+                // loop, never a human or synthetic click sequence.
                 if is_settings_toggle(&msg) && !claim_settings_slot() {
                     return Ok(());
                 }
@@ -757,7 +762,7 @@ mod tests {
         ));
         assert!(!claim_cooldown_slot_at(
             &settings_last,
-            now + SETTINGS_COOLDOWN - Duration::from_millis(1),
+            now + SETTINGS_COOLDOWN / 2,
             SETTINGS_COOLDOWN
         ));
         assert!(claim_cooldown_slot_at(
@@ -773,7 +778,7 @@ mod tests {
         ));
         assert!(!claim_cooldown_slot_at(
             &state_last,
-            now + Duration::from_millis(50),
+            now + STATE_SYNC_COOLDOWN / 2,
             STATE_SYNC_COOLDOWN
         ));
         assert!(claim_cooldown_slot_at(
