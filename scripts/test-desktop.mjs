@@ -757,11 +757,13 @@ try {
   };
   assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
-  await setting('titlebar');
-  // Audit follow-up (156e913): the relaunch dump showed the persisted
-  // preference itself lost, so assert both writes landed on disk before
-  // closing — the next failure then names which toggle was dropped.
+  // Audit follow-up (b4d87d0): the pre-close disk assertions passed, yet
+  // the relaunch dump still showed `persisted: false` — the write landed
+  // and was still lost, so the loss is between the close-click and the
+  // next launch's read, not in the toggle. Dump the on-disk values after
+  // the close as well to bracket which side of the relaunch drops it.
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).rememberLayout === false), 'Layout preference must persist before relaunch');
+  await setting('titlebar');
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === false), 'Title-bar preference must persist before relaunch');
   await delay(100);
   await clickControl('close');
@@ -769,6 +771,12 @@ try {
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
   await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
+  // Bracket the loss (b4d87d0): if these are already wrong here, the
+  // close-time write path reverted them; if they are right, the loss is
+  // in the relaunch read.
+  const afterClose = JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8'));
+  assert.equal(afterClose.rememberLayout, false, `Layout preference after close: ${JSON.stringify(afterClose)}`);
+  assert.equal(afterClose.alwaysShowTitlebar, false, `Title-bar preference after close: ${JSON.stringify(afterClose)}`);
   await waitForDebuggerExit();
   child = await launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
