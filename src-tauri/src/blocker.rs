@@ -783,18 +783,29 @@ impl Blocker {
         // slow-disk/AV-hit machines, so the thread deserializes + swaps it.
         let mut deferred_cache_parse: Option<String> = None;
         let mut deferred_snapshot = false;
+        // Audit P2 follow-up: the bundled-snapshot deserialize (~3.7 MB
+        // of in-binary bytes, 100-160 ms in debug test logs) ran inline
+        // on the setup (UI) thread on every path, stalling first paint.
+        // Defer it to the snapshot thread like the on-disk snapshot and
+        // cache parse, starting from an empty engine. Navigation to the
+        // target is gated on the extension-ready handshake, which takes
+        // far longer than the swap, so there is no user-visible fail-open
+        // window; requests before the swap simply match no rules (the
+        // same degraded state a slow snapshot deserialize already
+        // produced). Verify mode keeps the inline path: tests assert
+        // real blocking immediately.
         let compiled = if verify {
             bundled_engine()
         } else if snapshot_is_current(cache, &snapshot_path(cache)) {
             deferred_snapshot = true;
-            bundled_engine()
+            Engine::default()
         } else {
             match read_cached_text(cache) {
                 Some(cached) => {
                     deferred_cache_parse = Some(cached);
-                    bundled_engine()
+                    Engine::default()
                 }
-                None => bundled_engine(),
+                None => Engine::default(),
             }
         };
         let lifetime = load_stats(cache);
@@ -815,11 +826,17 @@ impl Blocker {
             blocked: AtomicUsize::new(0),
             popups: AtomicUsize::new(0),
         });
-        if !verify
-            && cache
-                .parent()
-                .is_some_and(|p| !p.as_os_str().is_empty() && p.exists())
-        {
+        // Audit P2 follow-up (review D1): spawn whenever `!verify`.
+        // The thread's file steps already no-op safely without a
+        // parent (`prune_stale_snapshots` returns on an empty parent;
+        // snapshot/cache reads miss; writes fail-and-log), so gating on
+        // parent existence only risked stranding the empty starting
+        // engine forever on a relative cache path with a valid
+        // snapshot/cache — the pre-deferral inline deserialize ran
+        // unconditionally. A refused spawn falls back to installing
+        // the bundled engine inline below (the pre-deferral behavior)
+        // instead of degrading the whole session to no rules.
+        if !verify {
             let cache_path = cache.to_path_buf();
             let writer = Arc::clone(&blocker);
             // Fallible spawn (audit follow-up F1): bare `thread::spawn`
@@ -829,6 +846,30 @@ impl Blocker {
                 .name("everglow-snapshot".into())
                 .spawn(move || {
                     prune_stale_snapshots(&cache_path);
+                    // Audit P2 follow-up: install the bundled engine first
+                    // (generation-guarded like every other swap below) so
+                    // the empty starting engine only lives until this
+                    // deserialize finishes, whichever path follows. A
+                    // concurrent refresh() (generation != 0) stays
+                    // authoritative and skips every swap here.
+                    if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                        let bundled = bundled_engine();
+                        let _guard = writer
+                            .snapshot_lock
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                            let mut slot = writer
+                                .engine
+                                .write()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                                let old = std::mem::replace(&mut *slot, bundled);
+                                drop(slot);
+                                drop(old);
+                            }
+                        }
+                    }
                     if deferred_snapshot {
                         // Common path (audit M-2): deserialize the on-disk
                         // snapshot off the setup thread and swap it in. The
@@ -932,6 +973,30 @@ impl Blocker {
                 })
             {
                 log_error!("Spawn snapshot thread: {err}");
+                // Review D1 fallback: the snapshot thread never ran, so
+                // install the bundled engine inline (the pre-deferral
+                // behavior) rather than stranding the session on the
+                // empty starting engine. Generation-guarded like the
+                // thread's swaps so a concurrent refresh() stays
+                // authoritative.
+                if blocker.snapshot_generation.load(Ordering::Acquire) == 0 {
+                    let bundled = bundled_engine();
+                    let _guard = blocker
+                        .snapshot_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if blocker.snapshot_generation.load(Ordering::Acquire) == 0 {
+                        let mut slot = blocker
+                            .engine
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if blocker.snapshot_generation.load(Ordering::Acquire) == 0 {
+                            let old = std::mem::replace(&mut *slot, bundled);
+                            drop(slot);
+                            drop(old);
+                        }
+                    }
+                }
             }
         }
         if !verify {
@@ -1294,9 +1359,27 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    /// Wait (bounded, wall-clock) until the deferred snapshot thread has
+    /// installed its engine. Audit P2 follow-up: non-verify construction
+    /// now starts from an empty engine and the bundled/snapshot/cache
+    /// engine lands asynchronously (faster first paint); tests that
+    /// assert immediate blocking must wait for the swap instead of
+    /// assuming it is inline.
+    fn wait_for_engine(b: &Blocker) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !b.blocks("https://ad.doubleclick.net/ad.js", HOME, "script") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred engine never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn real_lists_block_ads_but_keep_everglow_and_login() {
         let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        wait_for_engine(&b);
         assert!(b.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(!b.blocks(HOME, HOME, "document"));
         assert!(!b.blocks("data:text/plain;base64,SGVsbG8=", HOME, "other"));
@@ -1399,6 +1482,7 @@ mod tests {
         // request handed to the engine compared the scheme case-sensitively,
         // so `HTTPS://…` came back unsupported and unblocked.
         let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        wait_for_engine(&b);
         assert!(b.blocks("HTTPS://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(b.blocks("HtTpS://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(b.blocks("HTTP://ad.doubleclick.net/ad.js", HOME, "script"));
@@ -1491,6 +1575,7 @@ mod tests {
         // Empty/unparseable source must not be treated as the Everglow origin:
         // it matches both party scopes, so third-party-only rules still fire.
         let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        wait_for_engine(&b);
         assert!(b.blocks("https://ad.doubleclick.net/ad.js", "", "script"));
     }
 
@@ -2197,6 +2282,7 @@ mod tests {
         std::fs::write(&cache, vec![b'x'; MAX_COMBINED_CACHE_BYTES + 1]).unwrap();
         assert!(read_cached_text(&cache).is_none());
         let blocker = Blocker::new(&cache, false);
+        wait_for_engine(&blocker);
         assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2290,6 +2376,7 @@ mod tests {
         std::fs::write(&snapshot, vec![b'x'; MAX_SNAPSHOT_BYTES as usize + 1]).unwrap();
         assert!(load_snapshot(&cache).is_none());
         let blocker = Blocker::new(&cache, false);
+        wait_for_engine(&blocker);
         assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
         std::fs::remove_dir_all(dir).unwrap();
     }

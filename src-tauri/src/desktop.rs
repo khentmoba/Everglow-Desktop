@@ -307,10 +307,16 @@ fn query_layout(
     })
 }
 
-pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
+/// Returns whether the layout is persisted (or there was nothing to
+/// persist: fullscreen, layout-remembering off, or unchanged). Only a
+/// genuine failure (HWND resolve, placement query, or settings write)
+/// returns `false`, so the debouncer can leave its generation unsaved
+/// and retry on the next quiet period instead of dropping the save
+/// silently (audit P2-2).
+pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) -> bool {
     let state = window.state::<Arc<DesktopState>>();
     if state.fullscreen.load(Ordering::Acquire) {
-        return;
+        return true;
     }
     let remember_layout = state
         .preferences
@@ -318,7 +324,7 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
         .unwrap_or_else(|error| error.into_inner())
         .remember_layout;
     if !remember_layout || window.is_fullscreen().unwrap_or(false) {
-        return;
+        return true;
     }
     // Serialize file writes (see DesktopState::write_lock): snapshot under
     // `preferences`, write unlocked, then assign under the same write lock
@@ -339,7 +345,7 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
         Ok(hwnd) => hwnd,
         Err(error) => {
             log_error!("Save window layout: {error}");
-            return;
+            return false;
         }
     };
     let _write_guard = state
@@ -350,7 +356,7 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
         Ok(layout) => layout,
         Err(error) => {
             log_error!("Save window layout: {error}");
-            return;
+            return false;
         }
     };
     let next_preferences = {
@@ -359,7 +365,7 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if !preferences.remember_layout || preferences.layout.as_ref() == Some(&next_layout) {
-            return;
+            return true;
         }
         let mut next = preferences.clone();
         next.layout = Some(next_layout);
@@ -367,7 +373,7 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     };
     if let Err(error) = state.write(&next_preferences) {
         log_error!("Save window layout: {error}");
-        return;
+        return false;
     }
     {
         let mut preferences = state
@@ -376,6 +382,7 @@ pub fn save_layout<R: tauri::Runtime>(window: &WebviewWindow<R>) {
             .unwrap_or_else(|error| error.into_inner());
         *preferences = next_preferences;
     }
+    true
 }
 
 pub fn restore_layout(window: &WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {

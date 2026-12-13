@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { spawn, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -9,6 +9,7 @@ assert(existsSync(exePath), `desktop exe is missing: ${exePath} (set DESKTOP_EXE
 // Audit L-3: --verify-live now also requires EVERGLOW_VERIFY_DATA_DIR so the
 // argv flag alone cannot expose the debug port. Use an isolated temp dir
 // (a live profile still needs a writable data dir).
+const harnessCreatedVerifyDir = !process.env.EVERGLOW_VERIFY_DATA_DIR;
 const verifyDataDir = process.env.EVERGLOW_VERIFY_DATA_DIR || mkdtempSync(resolve(tmpdir(), 'everglow-verify-live-'));
 mkdirSync(verifyDataDir, { recursive: true });
 // Same guard as test-desktop.mjs: a leftover --verify-live process from a
@@ -106,13 +107,26 @@ try {
   console.log(JSON.stringify(proof));
 } finally {
   ws?.close();
-  // Kill first so a spawn error never skips cleanup, then await a short
-  // grace period so the SIGKILL escalation cannot be skipped by an empty
-  // event loop. A spawn error is reported on stderr afterwards but never
-  // rethrown here: throwing inside `finally` would replace (mask) any
-  // in-flight assertion failure from the try block.
-  try { child.kill(); } catch {}
+  // Kill first so a spawn error never skips cleanup. Audit P2 follow-up:
+  // tree-kill the whole WebView2 process tree (like test-desktop.mjs)
+  // instead of killing only the parent — grandchildren used to rely on
+  // parent-death cleanup and could linger. Then await a short grace
+  // period so the taskkill cannot be skipped by an empty event loop.
+  // A spawn error is reported on stderr afterwards but never rethrown
+  // here: throwing inside `finally` would replace (mask) any in-flight
+  // assertion failure from the try block.
+  try {
+    if (child.exitCode === null && child.pid !== undefined) {
+      execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 30_000 });
+    }
+  } catch {}
   await delay(500);
   try { if (child.exitCode === null) child.kill('SIGKILL'); } catch {}
+  // Audit P2 follow-up: remove the harness-created temp profile dir
+  // (an env-provided dir is the caller's to keep). Wrapped so a locked
+  // file (antivirus/module unloading) never throws inside `finally`.
+  if (harnessCreatedVerifyDir) {
+    try { rmSync(verifyDataDir, { recursive: true, force: true }); } catch (err) { console.error(`cleanup: could not remove ${verifyDataDir}: ${err.message}`); }
+  }
   if (spawnError) console.error(`verify-live: spawn failed: ${spawnError.message}`);
 }

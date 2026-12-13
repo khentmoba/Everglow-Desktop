@@ -216,10 +216,14 @@ pub(crate) fn load_crash_record_detailed(data_dir: &std::path::Path) -> (CrashRe
     (CrashRecord { count: 0, last: 0 }, false)
 }
 
-pub(crate) fn save_crash_record(data_dir: &std::path::Path, record: &CrashRecord) {
+pub(crate) fn save_crash_record(data_dir: &std::path::Path, record: &CrashRecord) -> bool {
     let bytes = serde_json::json!({ "count": record.count, "last": record.last }).to_string();
-    if let Err(err) = crate::blocker::write_bytes_atomic(&crash_path(data_dir), bytes.as_bytes()) {
-        log_error!("Save browser crash record: {err}");
+    match crate::blocker::write_bytes_atomic(&crash_path(data_dir), bytes.as_bytes()) {
+        Ok(()) => true,
+        Err(err) => {
+            log_error!("Save browser crash record: {err}");
+            false
+        }
     }
 }
 
@@ -255,7 +259,7 @@ pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
     }
     record.count = record.count.saturating_add(1);
     record.last = now;
-    save_crash_record(&dir, &record);
+    let _ = save_crash_record(&dir, &record);
     // Audit M-2: the next successful navigation must persist the clear;
     // until then `clear_browser_crash` is a no-op in a clean session.
     app.state::<StartupState>()
@@ -272,12 +276,12 @@ pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
 /// self-heals the file (and stops the unreadable-record error from
 /// repeating on every navigation). Backs `clear_browser_crash`'s
 /// dirty-gated fast path once a crash was noted this session.
-pub(crate) fn clear_crash_record(data_dir: &std::path::Path) {
+pub(crate) fn clear_crash_record(data_dir: &std::path::Path) -> bool {
     let (current, corrupt) = load_crash_record_detailed(data_dir);
     if current.count == 0 && current.last == 0 && !corrupt {
-        return;
+        return true;
     }
-    save_crash_record(data_dir, &CrashRecord { count: 0, last: 0 });
+    save_crash_record(data_dir, &CrashRecord { count: 0, last: 0 })
 }
 
 /// A successful navigation proves the app can run; clear the streak so one
@@ -292,7 +296,14 @@ pub(crate) fn clear_browser_crash(app: &AppHandle) {
     let Some(dir) = crash_dir(app) else {
         return;
     };
-    clear_crash_record(&dir);
+    // Audit P2 follow-up: `crash_dirty` was consumed before the heal
+    // write, so a failed write was never retried until the next noted
+    // crash — the on-disk streak then only expired via the 5-minute
+    // window. Re-arm the flag on failure so the next navigation
+    // retries the clear.
+    if !clear_crash_record(&dir) {
+        state.crash_dirty.store(true, Ordering::Release);
+    }
 }
 
 pub fn fail(app: &AppHandle, message: &str) {
