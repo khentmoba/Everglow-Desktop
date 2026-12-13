@@ -770,8 +770,9 @@ try {
   // in those runs succeeded restored, and the identical pre-existing
   // sequence (maximize -> close, no toggle) never exercised GetMenu
   // maximized. Run 49162990478 then showed the command sending fine
-  // restored — but the cosmetic ad stayed hidden (see the diagnostic
-  // poll after the toggle below).
+  // restored — but the cosmetic ad stayed hidden (diagnosed in
+  // 49164760897: no cosmetic-ad element on the churned page — see the
+  // fixture reconnect after the toggle below).
   //
   // The first fix (ShowWindow SW_RESTORE without -NativeWindowHandle)
   // lost the race the same way: title-prefixed windows match first, and
@@ -787,25 +788,32 @@ try {
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
   assert(await untilNative(() => windowState().maximized === false, 5000), `Window restored before adblock toggle: ${JSON.stringify(windowState())}`);
   await movePointer('Top');
-  let pausedDiagnostic = 'unavailable';
-  try { pausedDiagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: getComputedStyle(document.getElementById('cosmetic-ad')).display, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked')})"); } catch (error) { pausedDiagnostic = `before-toggle: ${error.message}`; }
   await toggle();
   await movePointer('Content');
-  // CI failures 49162990478 + 49163911058: the command sent (index=7)
-  // but the cosmetic ad stayed hidden through the full poll, including
-  // 3x CDP reload retries (49163911058). The early pause above
-  // (:609) passes with a single 15 s poll in every run, so the bracket
-  // toggle differs only by landing after the startup-recovery churn
-  // (the WebView2 load errors in those logs) — during recovery the
-  // extension Enable/reload race leaves the cosmetic layer applied,
-  // and a forced reload lands on the same churned page. Mirror the
-  // early shape exactly (single poll, no forced reload) and, on
-  // failure, dump the live layer state so the next run names the
-  // stuck layer instead of guessing.
-  if (!await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000)) {
+  // CI failures 49162990478 / 49163911058 / 49164760897: the command sent
+  // (index=7) and `adblockEnabled:false` persisted, but the cosmetic-ad
+  // assert never observed the ad — the diagnostic dump in 49164760897
+  // shows `getElementById('cosmetic-ad')` is NULL before and after the
+  // toggle: the page at this bracket is not the fixture page (the
+  // startup-recovery churn above — WebView2 load errors — left the
+  // main target on a recovery/blank page with no cosmetic-ad element,
+  // so the pause itself was never the problem). Reconnect to the
+  // fixture target (Retry if the recovery page is up, same shape as
+  // the offline-recovery asserts) and only then poll the ad.
+  const cosmeticDisplay = () => evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()");
+  if ((await cosmeticDisplay()) === null) {
+    const heading = await evaluate('document.getElementById("heading")?.textContent').catch(() => null);
+    if (heading) {
+      await connectTarget(startupTarget);
+      await evaluate('document.getElementById("retry").click(); true');
+    }
+    await connectTarget(await waitForTarget(t => t.id === target.id && t.url === `http://127.0.0.1:${port}/`));
+    assert(await untilNative(() => windowState().visible), 'Fixture page visible before paused-ad assert');
+  }
+  if (!await until(async () => (await cosmeticDisplay()) !== 'none' && (await cosmeticDisplay()) !== null, 15000)) {
     let diagnostic = 'unavailable';
-    try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: getComputedStyle(document.getElementById('cosmetic-ad')).display, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked'), title: document.title})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
-    assert.fail(`Paused before first close shows the ad (before: ${JSON.stringify(pausedDiagnostic)}, after: ${JSON.stringify(diagnostic)}, persisted: ${JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled})`);
+    try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: document.getElementById('cosmetic-ad') ? getComputedStyle(document.getElementById('cosmetic-ad')).display : null, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked'), title: document.title})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+    assert.fail(`Paused before first close shows the ad (${JSON.stringify(diagnostic)}, persisted: ${JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled})`);
   }
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === false), 'Adblock pause must persist before first close');
   results.push('Adblock pause persists before first close');
