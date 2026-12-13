@@ -173,7 +173,18 @@ fn wait_for_protection(
                     return Ok(());
                 }
                 let mut message = PWSTR::null();
-                if args.TryGetWebMessageAsString(&mut message).is_ok() {
+                if let Err(err) = args.TryGetWebMessageAsString(&mut message) {
+                    // The ready protocol is string-only by design, but a
+                    // page change sending objects would otherwise fail
+                    // invisibly (the handshake would just time out).
+                    // Throttled like every other best-effort eval failure.
+                    crate::diagnostics::log_eval_failure(
+                        "extension ready non-string message",
+                        &err,
+                    );
+                    return Ok(());
+                }
+                {
                     let message = take_pwstr(message);
                     if message == "everglow-desktop-protection-ready" {
                         if settled_handler.swap(true, Ordering::AcqRel) {
@@ -812,11 +823,13 @@ type WatchdogJob = Box<dyn FnOnce() + Send + 'static>;
 /// silently losing every watchdog for the session after one refused
 /// spawn). The spawn itself runs under the mutex, so concurrent first
 /// callers cannot race into two dispatchers.
+static WATCHDOG_SENDER: Mutex<Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>>> =
+    Mutex::new(None);
+
 fn watchdog_sender() -> Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>> {
-    use std::sync::Mutex;
-    static SENDER: Mutex<Option<std::sync::mpsc::Sender<(std::time::Instant, WatchdogJob)>>> =
-        Mutex::new(None);
-    let mut slot = SENDER.lock().unwrap_or_else(|error| error.into_inner());
+    let mut slot = WATCHDOG_SENDER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if let Some(tx) = slot.as_ref() {
         return Some(tx.clone());
     }
@@ -874,14 +887,39 @@ fn watchdog_sender() -> Option<std::sync::mpsc::Sender<(std::time::Instant, Watc
     }
 }
 
+/// Drop the cached dispatcher sender when its thread has exited (every
+/// `send` now returns `Disconnected`), so the next schedule respawns the
+/// dispatcher instead of silently losing every watchdog for the session.
+/// Only called from [`schedule_watchdog`] on a failed send; the spawn in
+/// [`watchdog_sender`] runs under the same mutex, so this cannot race a
+/// replacement spawn into two dispatchers.
+fn clear_dead_watchdog_sender() {
+    let mut slot = WATCHDOG_SENDER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = None;
+}
+
 /// Schedule `job` to run after [`TOGGLE_WATCHDOG`] via the shared
 /// dispatcher; returns `false` when no dispatcher could be spawned (the
 /// caller degrades to no watchdog, the pre-watchdog behavior).
 fn schedule_watchdog(job: WatchdogJob) -> bool {
     match watchdog_sender() {
-        Some(tx) => tx
-            .send((std::time::Instant::now() + TOGGLE_WATCHDOG, job))
-            .is_ok(),
+        Some(tx) => {
+            match tx.send((std::time::Instant::now() + TOGGLE_WATCHDOG, job)) {
+                Ok(()) => true,
+                Err(_) => {
+                    // The dispatcher thread is gone (release uses
+                    // `panic = "abort"`, so in practice this is a
+                    // debug-build unwind or a future non-panicking
+                    // exit). Clearing the cached sender lets the next
+                    // schedule respawn instead of losing every watchdog
+                    // for the session.
+                    clear_dead_watchdog_sender();
+                    false
+                }
+            }
+        }
         None => false,
     }
 }

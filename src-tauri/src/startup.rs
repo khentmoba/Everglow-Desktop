@@ -450,7 +450,11 @@ fn create_window(app: &AppHandle, profile: &std::path::Path, verify: bool) -> ta
                         return Ok(());
                     }
                     let mut message = PWSTR::null();
-                    if args.TryGetWebMessageAsString(&mut message).is_err() {
+                    if let Err(err) = args.TryGetWebMessageAsString(&mut message) {
+                        // String-only protocol (see chrome.rs): log
+                        // throttled instead of dropping non-string
+                        // messages invisibly.
+                        crate::diagnostics::log_eval_failure("startup non-string message", &err);
                         return Ok(());
                     }
                     match take_pwstr(message).as_str() {

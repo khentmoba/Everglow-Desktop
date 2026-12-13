@@ -339,6 +339,44 @@ fn prune_stale_snapshots(cache: &Path) {
     }
 }
 
+/// Best-effort sweep of `write_bytes_atomic` temp litter: a process
+/// killed mid-write leaves `.tmp<pid>-<n>` files that are never renamed
+/// away, and only `*.dat` snapshots are pruned at startup. Sweeps every
+/// stem in the cache's directory (the settings and crash-record writers
+/// share the data dir) whose embedded pid is not alive — this process's
+/// own id counts as alive, so a concurrent verify process sharing the
+/// directory never loses a live temp mid-write (review D3).
+fn sweep_stale_temps(cache: &Path) {
+    let Some(parent) = cache.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(pid) = temp_pid(name) else {
+            continue;
+        };
+        if pid != std::process::id() && !crate::process_is_alive(pid) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Extract the pid from a `write_bytes_atomic` temp file name
+/// (`<stem>.tmp<pid>-<n>`). Returns `None` for non-temp names, so the
+/// sweep never touches real state files. Pure so the parse rule is
+/// unit-testable.
+fn temp_pid(name: &str) -> Option<u32> {
+    let rest = name.split(".tmp").nth(1)?;
+    let pid_str = rest.split('-').next()?;
+    pid_str.parse::<u32>().ok()
+}
+
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -353,7 +391,12 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     // temp entirely: each rename publishes exactly its own bytes.
     static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = path.with_extension(format!("tmp{unique}"));
+    // The pid separates writers across processes: production is
+    // single-instance, but verify mode shares one settings dir across
+    // concurrent `--verify` processes, each starting its counter at 0 —
+    // without the pid, simultaneous writes could interleave
+    // create/write/rename on the same `.tmp0`.
+    let temporary = path.with_extension(format!("tmp{}-{unique}", std::process::id()));
     // Flush before the rename so a power loss cannot leave a zero-length or
     // stale cache/snapshot behind. Writes here are infrequent (settings,
     // stats, the daily list cache), so the sync cost is negligible.
@@ -704,7 +747,18 @@ fn fetch_all_lists(
     // partial round and writing it back would duplicate the other list each
     // round until the cache blew the validity cap and protection froze on
     // the bundled lists.
-    let cached_panes: Vec<&str> = cached_style.map(split_cached_panes).unwrap_or_default();
+    //
+    // A pane-count mismatch means the split cannot be trusted: a list whose
+    // text contains a line-start `[Adblock Plus` inside a rule/comment
+    // yields extra panes, and index-slicing them would hand each list the
+    // wrong text — which, with `any_fresh` still true, would be persisted
+    // as the new cache. Drop to no-cache so uncovered panes fail the round
+    // safely instead. (Too few panes is already covered by the `get`
+    // fallthroughs below; this rejects the too-many case explicitly.)
+    let cached_panes: Vec<&str> = match cached_style.map(split_cached_panes) {
+        Some(panes) if panes.len() <= urls.len() => panes,
+        _ => Vec::new(),
+    };
     for (index, (&uri, outcome)) in urls.iter().zip(raw).enumerate() {
         let source = match outcome {
             Ok(FetchOutcome::Updated { text, meta }) => {
@@ -859,6 +913,10 @@ impl Blocker {
                 .name("everglow-snapshot".into())
                 .spawn(move || {
                     prune_stale_snapshots(&cache_path);
+                    // Killed-mid-write temp litter from an earlier
+                    // same-pid process (pid reuse); live temps of a
+                    // concurrent process carry a different pid.
+                    sweep_stale_temps(&cache_path);
                     // Audit P2 follow-up: install the bundled engine first
                     // (generation-guarded like every other swap below) so
                     // the empty starting engine only lives until this
@@ -1086,6 +1144,14 @@ impl Blocker {
         third_party: bool,
         kind: &str,
     ) -> bool {
+        // Localize the pause invariant here instead of relying on every
+        // caller gating first (`should_inspect` already checks too, but a
+        // future caller must not be able to block while paused by
+        // forgetting). This load orders before the verify probe below so
+        // a paused blocker never counts a probe hit.
+        if !self.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
         if self.verify && uri.contains("/desktop-ad-probe") {
             self.blocked.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -1607,6 +1673,115 @@ mod tests {
     }
 
     #[test]
+    fn blocks_inspected_honors_the_pause_without_should_inspect() {
+        // The pause invariant lives in `blocks_inspected` itself, not only
+        // in `should_inspect`: a future caller that skips the gate must
+        // still not block (or count) while paused.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        wait_for_engine(&b);
+        let url = Url::parse("https://ad.doubleclick.net/ad.js").unwrap();
+        assert!(b.blocks_inspected(
+            "https://ad.doubleclick.net/ad.js",
+            &url,
+            "everglow-1c6db.web.app",
+            true,
+            "script"
+        ));
+        b.enabled.store(false, Ordering::Relaxed);
+        assert!(!b.blocks_inspected(
+            "https://ad.doubleclick.net/ad.js",
+            &url,
+            "everglow-1c6db.web.app",
+            true,
+            "script"
+        ));
+    }
+
+    #[test]
+    fn split_pane_count_mismatch_is_treated_as_no_cache() {
+        // Regression for the pane-misalignment guard in `fetch_all_lists`:
+        // a cached text that splits into more panes than lists (a stray
+        // line-start `[Adblock Plus` inside a rule/comment) must not be
+        // index-sliced — the mismatch drops to no-cache so uncovered
+        // panes fail the round instead of persisting the wrong text.
+        //
+        // Review D5: drive `fetch_all_lists` itself, not just the split —
+        // asserting pane counts alone stays green even if the guard in
+        // `fetch_all_lists` is deleted. One list is fresh, the other
+        // dead; the 3-pane cache for 2 lists must fail the round rather
+        // than reuse a misaligned slice.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||fresh{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        // Three panes for two lists: a stray line-start header inside
+        // pane 1 splits an extra pane, so index 1 would slice the wrong
+        // text for pane 2 without the guard.
+        let mismatched_cache = format!(
+            "[Adblock Plus 2.0]\n{}\n[Adblock Plus stray]\n{}\n[Adblock Plus 2.0]\n{}",
+            (0..1002)
+                .map(|i| format!("||a{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..1002)
+                .map(|i| format!("||b{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..1002)
+                .map(|i| format!("||c{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert_eq!(
+            split_cached_panes(&mismatched_cache).len(),
+            3,
+            "stray header splits an extra pane"
+        );
+        let body_clone = fresh_body.clone();
+        // Exactly one request reaches this listener (the good URL; the
+        // dead URL is 127.0.0.1:1 and never connects), so accept once —
+        // a second accept() would block forever and hang server.join()
+        // (review D6).
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let good_url = format!("http://{addr}/list.txt");
+        let dead_url = "http://127.0.0.1:1/dead.txt".to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let result = fetch_all_lists(
+            &agent,
+            &[good_url.as_str(), dead_url.as_str()],
+            None,
+            Some(&mismatched_cache),
+        );
+        assert!(
+            result.is_err(),
+            "panes.len() > urls.len() must drop the cache and fail the round, not slice misaligned text: {result:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn navigation_is_exact_origin_not_lookalike() {
         for uri in [
             HOME,
@@ -1711,6 +1886,40 @@ mod tests {
         assert!(cache.exists());
         assert!(current.exists());
         assert!(!stale.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_temps_are_swept_for_dead_pids_across_all_stems() {
+        // Review D3: the common killed-mid-write case is a *previous*
+        // process (different, now-dead pid), and the settings /
+        // crash-record writers share the data dir under their own stems.
+        // The sweep must reclaim dead-pid temps for every stem, keep live
+        // pids' temps (a concurrent verify process), and never touch
+        // real state files.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-tempsweep-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        write_cache(&cache, "rules").unwrap();
+        let dead_cache_temp = dir.join("adblock-lists.txt.tmp999999-3");
+        let dead_settings_temp = dir.join("desktop-settings.json.tmp999999-1");
+        let live_temp = dir.join(format!("adblock-lists.txt.tmp{}-3", std::process::id()));
+        std::fs::write(&dead_cache_temp, b"stale").unwrap();
+        std::fs::write(&dead_settings_temp, b"stale").unwrap();
+        std::fs::write(&live_temp, b"live").unwrap();
+        sweep_stale_temps(&cache);
+        assert!(!dead_cache_temp.exists(), "dead-pid cache temp swept");
+        assert!(
+            !dead_settings_temp.exists(),
+            "dead-pid temp for another writer's stem swept"
+        );
+        assert!(live_temp.exists(), "live pid's temp untouched");
+        assert!(cache.exists(), "real cache untouched");
+        // The pid parse rule itself: temp-shaped names only.
+        assert_eq!(temp_pid("adblock-lists.txt.tmp1234-7"), Some(1234));
+        assert_eq!(temp_pid("desktop-settings.json.tmp42-1"), Some(42));
+        assert_eq!(temp_pid("adblock-lists.txt"), None);
+        assert_eq!(temp_pid("adblock-lists.0.7.0.dat"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2656,7 +2865,7 @@ mod tests {
         let blocker = Blocker::new(&cache, false);
         let generation_before = blocker.snapshot_generation.load(Ordering::Acquire);
         // Force every snapshot write to fail: `write_bytes_atomic` renames
-        // a unique `<snapshot>.tmp<N>` temp over the snapshot, so a
+        // a unique `<snapshot>.tmp<pid>-<N>` temp over the snapshot, so a
         // read-only directory at the temp path makes the create fail —
         // while the snapshot itself stays a regular file whose mtime this
         // test controls (a directory's creation mtime cannot model the
@@ -2666,7 +2875,10 @@ mod tests {
         // leftover guards are cleaned with the tree below).
         let snap_tmp = snapshot_path(&cache).with_extension("tmp");
         for suffix in 0..4096 {
-            std::fs::create_dir(snap_tmp.with_extension(format!("tmp{suffix}"))).unwrap();
+            std::fs::create_dir(
+                snap_tmp.with_extension(format!("tmp{}-{suffix}", std::process::id())),
+            )
+            .unwrap();
         }
         // Backdate the cache past the TTL and the snapshot below it, so
         // both invariants are observable: `cache_is_fresh` false (TTL
