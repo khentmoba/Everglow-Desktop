@@ -378,6 +378,33 @@ fn cache_is_fresh(cache: &Path, now: SystemTime) -> bool {
     }
 }
 
+/// Expire the cache AND its snapshot so the next launch re-fetches /
+/// re-parses instead of treating a stale snapshot as current. Called
+/// from the deferred-upgrade thread when its snapshot write fails (the
+/// `apply_refresh` path needs no expiry — it writes the snapshot first
+/// and propagates the error before persisting anything).
+///
+/// Both halves matter (audit D1): backdating only the cache to
+/// `now − TTL − 60s` would make any valid snapshot younger than that
+/// stamp satisfy `snapshot_is_current` (`snap_time >= cache_time`),
+/// loading stale rules next launch and letting a 304 `touch_cache`
+/// round stamp them fresh forever. So the snapshot is backdated
+/// *below* the cache stamp and then removed best-effort; either step
+/// alone suffices, together they also cover a removal that fails.
+/// Best-effort throughout, exactly like the `set_modified` calls in
+/// [`touch_cache`].
+fn expire_cache(cache: &Path) {
+    let stale = SystemTime::now() - CACHE_TTL - Duration::from_secs(60);
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(cache) {
+        let _ = file.set_modified(stale);
+    }
+    let snapshot = snapshot_path(cache);
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&snapshot) {
+        let _ = file.set_modified(stale - Duration::from_secs(60));
+    }
+    let _ = std::fs::remove_file(&snapshot);
+}
+
 fn touch_cache(cache: &Path) {
     let now = SystemTime::now();
     // Touch the snapshot FIRST (only when it already matches the cache):
@@ -808,6 +835,10 @@ impl Blocker {
                         }
                         if let Err(err) = write_bytes_atomic(&snapshot_path(&cache_path), &bytes) {
                             log_error!("Adblock snapshot write: {err}");
+                            // Audit F3: expire the cache so the next launch
+                            // re-fetches/re-parses instead of blessing the
+                            // stale snapshot via a 304 `touch_cache` round.
+                            expire_cache(&cache_path);
                         }
                     }
                 })
@@ -1113,6 +1144,16 @@ fn write_cache(cache: &Path, text: &str) -> std::io::Result<()> {
 /// downloads/parsing never stall the player; the old engine is dropped
 /// after releasing the write lock so UI-thread request callbacks never
 /// stall on the drop of ~136k rules.
+///
+/// Write order (audit F3): snapshot first, then cache text, then
+/// validators. A snapshot-write failure returns `Err` before anything
+/// else is persisted — the old cache text and old validators stay in
+/// place, so the refresh loop's retry refetches with the old validators
+/// (never an all-304 round that would `touch_cache` a stale snapshot
+/// fresh) and re-attempts the whole persist. A cache-write failure after
+/// the snapshot landed leaves a *newer* snapshot that
+/// `snapshot_is_current` accepts, while the stale cache re-triggers the
+/// refresh on the next attempt/launch.
 fn apply_refresh(
     blocker: &Blocker,
     cache: &Path,
@@ -1125,10 +1166,8 @@ fn apply_refresh(
         .snapshot_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    write_bytes_atomic(&snapshot_path(cache), &snapshot_bytes)?;
     write_cache(cache, text)?;
-    if let Err(err) = write_bytes_atomic(&snapshot_path(cache), &snapshot_bytes) {
-        log_error!("Adblock snapshot write: {err}");
-    }
     save_meta(cache, next_meta);
     prune_stale_snapshots(cache);
     {
@@ -2273,6 +2312,90 @@ mod tests {
         // actually rolled back).
         assert!(blocker.blocks("https://cdn.old.example/ad.js", HOME, "script"));
         assert!(!blocker.blocks("https://cdn.new.example/ad.js", HOME, "script"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_failure_in_apply_refresh_persists_nothing() {
+        // Audit F3/D1: `apply_refresh` writes the snapshot FIRST and
+        // propagates its failure before touching cache text, validators,
+        // or the engine — so the refresh loop's retry refetches with the
+        // OLD validators instead of an all-304 round that would
+        // `touch_cache` a stale snapshot fresh (locking in divergence).
+        // A directory at the snapshot path makes the atomic rename fail.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-snapfail-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("adblock-lists.txt");
+        let old_rules = format!("[Adblock Plus 2.0]\n{}", "! filler\n".repeat(1_100));
+        write_cache(&cache, &old_rules).unwrap();
+        write_bytes_atomic(
+            &snapshot_path(&cache),
+            &engine_from_lines(old_rules.lines()).serialize(),
+        )
+        .unwrap();
+        save_meta(&cache, &RefreshMeta::default());
+        let blocker = Blocker::new(&cache, false);
+        let generation_before = blocker.snapshot_generation.load(Ordering::Acquire);
+        // Force every snapshot write to fail: `write_bytes_atomic`
+        // renames `<snapshot>.tmp` over the snapshot, so a read-only
+        // directory at the `.tmp` path makes the create fail — while
+        // the snapshot itself stays a regular file whose mtime this
+        // test controls (a directory's creation mtime cannot model the
+        // stale-snapshot invariant). The guard is removed before the
+        // assertions below so cleanup can delete the temp tree.
+        let snap_tmp = snapshot_path(&cache).with_extension("tmp");
+        std::fs::create_dir(&snap_tmp).unwrap();
+        // Backdate the cache past the TTL and the snapshot below it, so
+        // both invariants are observable: `cache_is_fresh` false (TTL
+        // expiry) and `snapshot_is_current` false (stale snapshot).
+        let stale = SystemTime::now() - CACHE_TTL - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(snapshot_path(&cache))
+            .unwrap()
+            .set_modified(stale - Duration::from_secs(60))
+            .unwrap();
+        assert!(!cache_is_fresh(&cache, SystemTime::now()));
+        let updated = engine_from_lines("[Adblock Plus 2.0]\n||new.example^\n".lines());
+        let result = apply_refresh(
+            &blocker,
+            &cache,
+            "brand new rules",
+            updated,
+            &RefreshMeta::default(),
+        );
+        assert!(result.is_err(), "snapshot write failure must propagate");
+        assert_eq!(
+            blocker.snapshot_generation.load(Ordering::Acquire),
+            generation_before,
+            "failed snapshot persist must not bump the generation"
+        );
+        assert!(
+            !cache_is_fresh(&cache, SystemTime::now()),
+            "cache must stay stale so the retry loop refetches"
+        );
+        // Cache text, meta, and engine all still describe the OLD set —
+        // nothing was partially persisted (and no expiry wrote a trap).
+        assert_eq!(
+            read_cached_text(&cache).as_deref(),
+            Some(old_rules.as_str())
+        );
+        assert!(
+            !snapshot_is_current(&cache, &snapshot_path(&cache)),
+            "stale snapshot must stay non-current after a failed persist"
+        );
+        assert!(
+            !blocker.blocks("https://cdn.new.example/ad.js", HOME, "script"),
+            "new rules must not be live"
+        );
+        std::fs::remove_dir_all(&snap_tmp).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

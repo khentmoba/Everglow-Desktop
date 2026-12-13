@@ -391,7 +391,17 @@ pub fn install(
                 let filename = download_filename(&suggested, &uri);
                 let destination = if verify {
                     let dir = verify_downloads_dir(&fallback_dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                    // Audit F6: a failed directory creation used to be
+                    // discarded, leaving `unique_path` to hand back an
+                    // unwritable candidate and the download to fail
+                    // invisibly (a generic E2E timeout). Fail visibly like
+                    // the `SavePath::Failed` branch instead.
+                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                        log_error!("Create verify downloads directory {dir:?}: {err}");
+                        notify(&window, "interrupted", &filename);
+                        cancel_download(&args);
+                        return Ok(());
+                    }
                     unique_path(&dir, &filename)
                 } else {
                     // Audit L-5 (accepted tradeoff, documented): the COM

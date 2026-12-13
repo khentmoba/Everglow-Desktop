@@ -114,9 +114,15 @@ async function connectTarget(target) {
   await cdp('Page.enable');
 }
 async function waitForTarget(matches) {
-  for (let n = 0; n < 200; n++) {
+  // Audit F2: wall-clock deadline like `until` / `waitForDebuggerExit` —
+  // the old 200-iteration count could burn ~17 minutes (each fetch up to
+  // its 5 s abort) against a wedged-but-accepting endpoint, exhausting
+  // the job budget with the least diagnostics. ~40 s nominal budget,
+  // unchanged in the healthy case: 200 polls × 200 ms pacing.
+  const deadline = Date.now() + 40000;
+  do {
     // Fail fast on a late spawn error / early exit instead of burning the
-    // full ~40 s budget with a misleading "webview did not start" message:
+    // full budget with a misleading "webview did not start" message:
     // launch()'s one-tick check can miss a slow-runner 'error' event.
     if (spawnError) throw new Error(`Cannot launch verification app: ${spawnError.message}`);
     if (child && child.exitCode !== null) throw new Error(`Verification app exited early with code ${child.exitCode}`);
@@ -127,8 +133,9 @@ async function waitForTarget(matches) {
       const target = targets.find(t => t.type === 'page' && matches(t));
       if (target) return target;
     } catch {}
+    if (Date.now() >= deadline) break;
     await delay(200);
-  }
+  } while (Date.now() < deadline);
   assert.fail('Expected verification webview did not start');
 }
 async function waitForDebuggerExit() {
@@ -212,10 +219,12 @@ try {
     execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-Pointer', position], { windowsHide: true, timeout: 30_000 });
     const state = await chromeState();
     const visible = !state.fullscreen && (state.pinned || position === 'Top' || position === 'Bar');
-    for (let n = 0; n < 20; n++) {
-      if ((await chromeState()).captionVisible === visible) break;
-      await delay(100);
-    }
+    // Audit F2: deadline poll via `until` — the old 20-iteration count ×
+    // up-to-15 s CDP timeouts could hold the job for minutes on a wedged
+    // page. Same condition as before (`chromeState().captionVisible`),
+    // same 100 ms pacing (inside `until`); the result was advisory (the
+    // fixed 300 ms settle below and later asserts carry the check).
+    await until(async () => (await chromeState()).captionVisible === visible, 5000);
     await delay(300);
   };
   const chromeState = () => evaluate(`(() => {
@@ -339,10 +348,9 @@ try {
   await evaluate("fetch('/cache-probe').then(r=>r.text())");
   assert.equal(cacheHits, 1, 'Fixture is cached before clearing');
   await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.clear-cache').click(); true");
-  for (let n = 0; n < 50; n++) {
-    if (await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent.startsWith('Cached files cleared')")) break;
-    await delay(100);
-  }
+  // Audit F2: deadline poll via `until` (wall-clock) instead of 50
+  // iterations × up-to-15 s CDP timeouts on a wedged page.
+  assert(await until(() => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent.startsWith('Cached files cleared')"), 5000), 'Clear-cache feedback never appeared');
   assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent"), 'Cached files cleared. You’re still signed in.');
   assert.equal(await evaluate("document.cookie.includes('session_probe=preserved') && localStorage.getItem('session_probe') === 'preserved'"), true);
   await evaluate("fetch('/cache-probe').then(r=>r.text())");
@@ -619,10 +627,8 @@ try {
   });
   await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://everglow-1c6db.web.app/*', resourceType: 'Document' }] });
   await cdp('Page.navigate', { url: 'https://everglow-1c6db.web.app/desktop-bridge-demo' });
-  for (let n = 0; n < 50; n++) {
-    if (await evaluate('typeof window.__everglowCheckForUpdates') === 'function') break;
-    await delay(100);
-  }
+  // Audit F2: deadline poll via `until` — see the clear-cache poll above.
+  assert(await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 5000), 'Update bridge never appeared on the synthetic page');
   assert.equal(await evaluate('window.__everglowDesktopVersion'), JSON.parse(readFileSync('package.json')).version);
   assert.equal(await evaluate("window.__everglowCheckForUpdates(); 'requested'"), 'requested');
   assert.equal(await evaluate("Object.getOwnPropertyDescriptor(window, '__everglowCheckForUpdates').writable"), false);
@@ -687,7 +693,9 @@ try {
   const maximizedBeforeClose = await untilNative(() => windowState().maximized, 5000);
   assert(maximizedBeforeClose, `Window maximized before close: ${JSON.stringify(windowState())}`);
   await clickControl('close');
-  for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
+  // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
+  // 100 ms pacing and tolerates throws, then the exit-code assert carries.
+  await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0, 'Close button exits the native app');
   results.push('Custom close button exits the native app');
   const saved = JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json')));
@@ -709,7 +717,9 @@ try {
   await setting('titlebar');
   await delay(100);
   await clickControl('close');
-  for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
+  // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
+  // 100 ms pacing and tolerates throws, then the exit-code assert carries.
+  await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
   await waitForDebuggerExit();
   child = await launch();
@@ -724,7 +734,9 @@ try {
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true);
   await clickControl('close');
-  for (let n = 0; n < 50 && child.exitCode === null; n++) await delay(100);
+  // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
+  // 100 ms pacing and tolerates throws, then the exit-code assert carries.
+  await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
   results.push('Relaunch restores maximized state and normal bounds; disabling layout uses defaults; pinned-titlebar preference survives relaunch');
 

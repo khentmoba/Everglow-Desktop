@@ -351,7 +351,23 @@ pub fn restore_layout(window: &WebviewWindow) -> Result<(), Box<dyn std::error::
     }
     let mut monitors = window.available_monitors()?;
     let mut primary_offset = (0, 0);
-    if let Some(primary) = window.primary_monitor()? {
+    // Audit F5: a failed primary-monitor query no longer aborts the whole
+    // restore — the monitor list above is still usable. With no primary
+    // reported the offset stays (0, 0) and the layout is treated as
+    // already in workspace coordinates (the `WINDOWPLACEMENT` basis).
+    // Audit D3: log the error (per-launch, plain `log_error!`) instead of
+    // silently conflating `Err` with `None` — a degraded restore must be
+    // visible in diagnostics, like every sibling failure in this file.
+    let primary_monitor = match window.primary_monitor() {
+        Ok(primary) => primary,
+        Err(err) => {
+            log_error!(
+                "Primary monitor query failed; restoring layout with workspace offset (0,0): {err}"
+            );
+            None
+        }
+    };
+    if let Some(primary) = primary_monitor {
         let pos = primary.position();
         let work = primary.work_area().position;
         primary_offset = (work.x.saturating_sub(pos.x), work.y.saturating_sub(pos.y));

@@ -500,7 +500,7 @@ mod tests {
         // silent background checks resync the stored status; interactive
         // flows publish the error phase. Extracted here so the policy is
         // unit-testable without a COM/network stack.
-        assert!(should_publish_error_phase("check-silent") == false);
+        assert!(!should_publish_error_phase("check-silent"));
         assert!(should_publish_error_phase("check"));
         assert!(should_publish_error_phase("download"));
         assert!(should_publish_error_phase("install"));

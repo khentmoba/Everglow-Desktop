@@ -48,13 +48,19 @@ async function evaluate(expression) {
 }
 try {
   let target;
-  for(let n=0;n<100;n++) {
+  // Audit F2: wall-clock deadline like `waitForDebuggerExit` above — the
+  // old 100-iteration count could burn ~12 minutes against a wedged
+  // endpoint. ~20 s nominal budget (100 × 200 ms pacing), unchanged when
+  // healthy.
+  const targetDeadline = Date.now() + 20000;
+  do {
     // Audit F17: mirror test-desktop.mjs — fail fast on a late spawn error
     // instead of burning the full poll budget on a misleading timeout.
     if (spawnError) throw Error(`Cannot launch verification app: ${spawnError.message}`);
     try { target=(await (await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(5000) })).json()).find(t=>t.type==='page'&&t.url.startsWith('https://everglow-1c6db.web.app/')); if(target)break; }catch{}
+    if (Date.now() >= targetDeadline) break;
     await delay(200);
-  }
+  } while (Date.now() < targetDeadline);
   assert(target,'live Everglow must open');
   ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((r,j)=>{
@@ -71,12 +77,18 @@ try {
   await cdp('Page.enable');
   // The live app is React (Vite): #root shows a boot splash until the bundle mounts.
   const rootRendered = "!!document.getElementById('root') && !document.querySelector('.eg-boot') && document.getElementById('root').childElementCount > 0";
-  for(let n=0;n<120;n++) {
+  // Audit F2: wall-clock deadline — the old 120-iteration count could burn
+  // ~41 minutes (120 × up-to-20 s CDP timeouts), exceeding the 20-minute
+  // `desktop-live` job timeout. ~60 s nominal budget (120 × 500 ms pacing),
+  // unchanged when healthy.
+  const renderDeadline = Date.now() + 60000;
+  do {
     // A poll can land mid-navigation and throw (execution context destroyed);
     // keep waiting instead of failing the smoke on a transient.
     try { if(await evaluate(rootRendered))break; }catch{}
+    if (Date.now() >= renderDeadline) break;
     await delay(500);
-  }
+  } while (Date.now() < renderDeadline);
   assert(await evaluate(rootRendered),'React app must render');
   await delay(500);
   // Evidence goes to a temp dir (like test-desktop.mjs), never the repo:
