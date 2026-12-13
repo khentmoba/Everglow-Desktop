@@ -845,7 +845,17 @@ try {
   results.push('Adblock pause persists before first close');
   // Re-maximize so the close still saves maximized=true (the relaunch
   // asserts below expect it), now that the native-menu toggle is done.
-  await clickControl('maximize');
+  //
+  // CI failure 49168664695: the toggle's async extension settle raced
+  // this maximize click — the close saved maximized=false, so the
+  // relaunch assert failed. The re-maximize click can also read as a
+  // restore-toggle if the window never actually restored, so drive
+  // the maximize through the pinned handle (ShowWindow SW_MAXIMIZE on
+  // the bracket window) and poll until the native state sticks —
+  // and settle-guard with a short quiet period after the toggle so
+  // the extension reload has finished before any window-state click.
+  await delay(1000);
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
   assert(await untilNative(() => windowState().maximized, 5000), `Window re-maximized before close after adblock toggle: ${JSON.stringify(windowState())}`);
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
