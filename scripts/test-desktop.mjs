@@ -790,24 +790,32 @@ try {
   await movePointer('Top');
   await toggle();
   await movePointer('Content');
-  // CI failures 49162990478 / 49163911058 / 49164760897: the command sent
-  // (index=7) and `adblockEnabled:false` persisted, but the cosmetic-ad
-  // assert never observed the ad — the diagnostic dump in 49164760897
-  // shows `getElementById('cosmetic-ad')` is NULL before and after the
-  // toggle: the page at this bracket is not the fixture page (the
-  // startup-recovery churn above — WebView2 load errors — left the
-  // main target on a recovery/blank page with no cosmetic-ad element,
-  // so the pause itself was never the problem). Reconnect to the
-  // fixture target (Retry if the recovery page is up, same shape as
-  // the offline-recovery asserts) and only then poll the ad.
+  // CI failures 49162990478 / 49163911058 / 49164760897 / 49165701804:
+  // the command sent (index=7) and `adblockEnabled:false` persisted,
+  // but the cosmetic-ad assert never observed the ad — the diagnostic
+  // dump in 49164760897 shows `getElementById('cosmetic-ad')` is NULL
+  // before and after the toggle: the page at this bracket is not the
+  // fixture page (the startup-recovery churn above — WebView2 load
+  // errors — left the main target on a recovery/blank page with no
+  // cosmetic-ad element, so the pause itself was never the problem).
+  //
+  // The first reconnect attempt (49165701804) waited for the ORIGINAL
+  // target id at the fixture URL — but that id's page is the wedged
+  // one: it never re-navigates to the fixture URL (the recovery page
+  // lives on the startup target), so `waitForTarget` burned its full
+  // 40 s budget ("Expected verification webview did not start"). The
+  // main webview's CDP target id also changes across its internal
+  // navigations. Match by URL prefix (the relaunch path at :830 does
+  // exactly this) — possibly a fresh target — then drive the recovery
+  // Retry if the page that came up is the recovery screen.
   const cosmeticDisplay = () => evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()");
   if ((await cosmeticDisplay()) === null) {
-    const heading = await evaluate('document.getElementById("heading")?.textContent').catch(() => null);
-    if (heading) {
+    await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
+    if ((await cosmeticDisplay()) === null && await evaluate('!!document.getElementById("retry")').catch(() => false)) {
       await connectTarget(startupTarget);
       await evaluate('document.getElementById("retry").click(); true');
+      await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
     }
-    await connectTarget(await waitForTarget(t => t.id === target.id && t.url === `http://127.0.0.1:${port}/`));
     assert(await untilNative(() => windowState().visible), 'Fixture page visible before paused-ad assert');
   }
   if (!await until(async () => (await cosmeticDisplay()) !== 'none' && (await cosmeticDisplay()) !== null, 15000)) {
