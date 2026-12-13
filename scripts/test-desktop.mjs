@@ -761,12 +761,30 @@ try {
   // then resumed at the end of the bracket. Placed here (not beside the
   // earlier pause/resume asserts) so the offline-recovery 204 above
   // still runs against the protected baseline (review D1).
+  //
+  // CI failure 49161275842: the toggle helper found NO native menu here
+  // (GetMenu returned zero). Consistent with toggling while MAXIMIZED:
+  // maximizing the frameless window makes Windows swap the menu bar
+  // (maximize buttons merge with the system menu; the custom menu
+  // handle reads zero). The two earlier toggles in that run succeeded
+  // restored, and the identical pre-existing sequence (maximize ->
+  // close, no toggle) never exercised GetMenu maximized.
+  // Restore before toggling; re-maximize so the close still saves
+  // maximized=true for the relaunch asserts below (the restore step
+  // asserts after this block run against the restored-then-maximized
+  // window, same as before).
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
+  assert(await untilNative(() => windowState().maximized === false, 5000), `Window restored before adblock toggle: ${JSON.stringify(windowState())}`);
   await movePointer('Top');
   await toggle();
   await movePointer('Content');
   assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000), 'Paused before first close shows the ad');
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === false), 'Adblock pause must persist before first close');
   results.push('Adblock pause persists before first close');
+  // Re-maximize so the close still saves maximized=true (the relaunch
+  // asserts below expect it), now that the native-menu toggle is done.
+  await clickControl('maximize');
+  assert(await untilNative(() => windowState().maximized, 5000), `Window re-maximized before close after adblock toggle: ${JSON.stringify(windowState())}`);
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
