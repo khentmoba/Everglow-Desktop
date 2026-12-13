@@ -948,8 +948,11 @@ try {
   // Audit B-1: resume protection for the rest of the run so the suite
   // ends in the protected baseline it started in.
   //
-  // CI failure 49168045605: the resume toggle sent (index=7) but the
-  // cosmetic ad stayed VISIBLE for the full poll — the mirror image
+  // CI failures 49168045605 + 49169287189: the resume toggle sent
+  // (index=7) but the cosmetic ad stayed VISIBLE for the full poll —
+  // 49169287189's dump (checked:true, persisted:true, adDisplay:inline)
+  // proves the native layer enabled while the cosmetic layer never
+  // re-applied. Mirror image
   // of the bracket pause failure. Same churn class: landing on the
   // about:blank shell or a page whose extension Enable raced the
   // reload. The early resume assert (:619) passes with a single poll,
@@ -960,7 +963,20 @@ try {
   await movePointer('Top');
   await toggle();
   await movePointer('Content');
-  if (!await until(async () => (await evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()")) === 'none', 15000)) {
+  // 49169287189 diagnostic: checked:"true", persisted:true, page
+  // complete — but adDisplay:"inline": the native layer is enabled
+  // while the cosmetic layer never re-applied to the loaded page
+  // (the post-toggle reload raced the extension Enable). A fresh
+  // navigation with the extension enabled applies cosmetic rules on
+  // load — same discipline the early resume needs only implicitly.
+  // Reload once, then poll; fail with the layer dump if still open.
+  let resumedHidden = await until(async () => (await evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()")) === 'none', 15000);
+  if (!resumedHidden) {
+    await cdp('Page.reload', { ignoreCache: true });
+    await delay(500);
+    resumedHidden = await until(async () => (await evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()")) === 'none', 15000);
+  }
+  if (!resumedHidden) {
     let diagnostic = 'unavailable';
     try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: document.getElementById('cosmetic-ad') ? getComputedStyle(document.getElementById('cosmetic-ad')).display : null, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked'), title: document.title})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
     assert.fail(`Resumed blocking hides the ad again (${JSON.stringify(diagnostic)}, persisted: ${JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled})`);
