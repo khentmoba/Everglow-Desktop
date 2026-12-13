@@ -168,6 +168,42 @@ fn is_destructive(msg: &str) -> bool {
     )
 }
 
+/// Audit follow-up (F1): `menu:adblock` and `settings:open-logs` get their
+/// own cooldown slot, separate from `LAST_DESTRUCTIVE`. They are
+/// heavyweight page dispatches — an accepted `menu:adblock` flips every
+/// layer and reloads the page (extension `set_enabled` success path),
+/// an accepted `open-logs` spawns a thread and launches Explorer — so a
+/// compromised or XSS'd first-party script looping either must be
+/// bounded like install/close. Sharing the destructive slot instead
+/// would let an adblock click suppress a close (or an install) landing
+/// inside the same 750 ms — the exact cross-action starvation the
+/// settings slot was split to avoid (see `SETTINGS_COOLDOWN`). A dropped
+/// toggle leaves the checkbox honest (aria-checked is only ever set
+/// from the native state sync), and drops are now throttled-logged
+/// instead of silent. Same 750 ms
+/// window; the E2E Ctrl+Shift+B restore sequence is paced beyond it
+/// (`scripts/test-desktop.mjs`).
+const HEAVY_COOLDOWN: Duration = Duration::from_millis(750);
+static LAST_HEAVY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn claim_heavy_slot() -> bool {
+    claim_cooldown_slot_at(
+        LAST_HEAVY.get_or_init(|| Mutex::new(None)),
+        Instant::now(),
+        HEAVY_COOLDOWN,
+    )
+}
+
+/// Whether a message is a heavyweight page dispatch that needs the
+/// heavy slot (audit follow-up F1): the adblock toggle and the
+/// log-folder open. Pure so the classification is unit-testable.
+fn is_heavyweight(msg: &str) -> bool {
+    matches!(
+        msg,
+        "everglow-window:menu:adblock" | "everglow-window:settings:open-logs"
+    )
+}
+
 /// Audit follow-up F3: settings toggles carry a cooldown. The 750 ms
 /// destructive cooldown cannot gate them: the frontend fires settings on
 /// `change` events, so a shared slot would drop legitimate flows that
@@ -340,6 +376,11 @@ pub fn watch_top_edge(window: &WebviewWindow) {
         let mut stationary_since = std::time::Instant::now();
         loop {
             let desktop = window.state::<Arc<crate::desktop::DesktopState>>();
+            // Capture the watcher generation before the pointer read:
+            // a notify landing between the read and the wait below
+            // bumps it past this value, and the wait short-circuits
+            // instead of sleeping the full computed wait (audit F5).
+            let watcher_seq = desktop.edge_watcher_seq();
             let suppressed = desktop.fullscreen.load(Ordering::Acquire)
                 || desktop.always_show_titlebar.load(Ordering::Acquire);
             let Ok(handle) = window.hwnd() else {
@@ -411,7 +452,7 @@ pub fn watch_top_edge(window: &WebviewWindow) {
             // Audit L-4: cap the total wait before the backoff multiplier
             // can park the watcher (~34 min at PARKED_POLL × 1024).
             let wait = (base_wait * backoff as u32).min(std::time::Duration::from_secs(5));
-            desktop.wait_edge_watcher(wait);
+            desktop.wait_edge_watcher(wait, watcher_seq);
         }
         })
     {
@@ -455,9 +496,24 @@ pub fn install(
                 // transitioned optimistically on click, so a silent drop
                 // would stick it on "Installing…" with no buttons.
                 if is_destructive(&msg) && !claim_destructive_slot() {
+                    // Audit D3: a dropped destructive message is otherwise
+                    // silent — record it (throttled, so even a spam loop
+                    // writes at most a handful of lines) before resyncing
+                    // the update dialog.
+                    crate::diagnostics::log_cooldown_drop(&msg);
                     if msg.ends_with(":update:install") {
                         crate::updater::publish_resync(window.app_handle());
                     }
+                    return Ok(());
+                }
+                // Audit follow-up F1 (D3): heavyweight page dispatches
+                // (adblock toggle, open-logs) bound on their own slot so
+                // they can neither suppress nor be suppressed by a
+                // destructive action. Drops are throttled-logged like
+                // the destructive path above instead of silently
+                // swallowing the click.
+                if is_heavyweight(&msg) && !claim_heavy_slot() {
+                    crate::diagnostics::log_cooldown_drop(&msg);
                     return Ok(());
                 }
                 // Audit follow-up F3: bound the fsync-each settings toggles
@@ -660,8 +716,9 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_cooldown_slot_at, claim_destructive_slot_at, is_destructive, is_settings_toggle,
-        next_zoom, script, trusted, SETTINGS_COOLDOWN,
+        claim_cooldown_slot_at, claim_destructive_slot, claim_destructive_slot_at,
+        claim_heavy_slot, is_destructive, is_heavyweight, is_settings_toggle, next_zoom, script,
+        trusted, HEAVY_COOLDOWN, SETTINGS_COOLDOWN,
     };
     use std::{
         sync::Mutex,
@@ -729,10 +786,15 @@ mod tests {
             &last,
             now + Duration::from_millis(800)
         ));
-        // Classification: only install + the two close spellings.
+        // Classification: only install + the two close spellings. The
+        // heavyweight page dispatches (`menu:adblock`, `open-logs`) are
+        // deliberately NOT here — they ride their own slot (D1 below) so
+        // an adblock click can never suppress a following close/install.
         assert!(is_destructive("everglow-window:update:install"));
         assert!(is_destructive("everglow-window:close"));
         assert!(is_destructive("everglow-window:menu:close"));
+        assert!(!is_destructive("everglow-window:menu:adblock"));
+        assert!(!is_destructive("everglow-window:settings:open-logs"));
         assert!(!is_destructive("everglow-window:update:download"));
         assert!(!is_destructive("everglow-window:minimize"));
         assert!(!is_destructive(
@@ -781,5 +843,59 @@ mod tests {
         assert!(!is_settings_toggle("everglow-window:settings:open-logs"));
         assert!(!is_settings_toggle("everglow-window:state"));
         assert!(!is_settings_toggle("everglow-window:close"));
+    }
+
+    #[test]
+    fn heavyweight_dispatches_have_their_own_slot() {
+        // Audit D1: the heavyweight slot is independent of
+        // LAST_DESTRUCTIVE, so an adblock claim never suppresses a
+        // close/install inside the window (and vice versa) — while two
+        // heavyweight claims inside the 750 ms window still drop.
+        let heavy_last = Mutex::new(None);
+        let destructive_last = Mutex::new(None);
+        let now = Instant::now();
+        assert!(claim_cooldown_slot_at(&heavy_last, now, HEAVY_COOLDOWN));
+        // A heavy claim does not touch the destructive slot.
+        assert!(claim_destructive_slot_at(&destructive_last, now));
+        // Second heavy claim inside the window drops.
+        assert!(!claim_cooldown_slot_at(
+            &heavy_last,
+            now + Duration::from_millis(500),
+            HEAVY_COOLDOWN
+        ));
+        // ...but the destructive slot is unaffected by the heavy spam:
+        // a close at +500 ms is still blocked by its *own* claim above,
+        // never by the heavy one. At the boundary both open again.
+        assert!(claim_cooldown_slot_at(
+            &heavy_last,
+            now + HEAVY_COOLDOWN,
+            HEAVY_COOLDOWN
+        ));
+        // Classification: exactly the two heavyweight spellings.
+        assert!(is_heavyweight("everglow-window:menu:adblock"));
+        assert!(is_heavyweight("everglow-window:settings:open-logs"));
+        assert!(!is_heavyweight("everglow-window:close"));
+        assert!(!is_heavyweight("everglow-window:update:install"));
+        assert!(!is_heavyweight("everglow-window:settings:clear-cache"));
+        assert!(!is_heavyweight("everglow-window:state"));
+        // No overlap between the two classifications.
+        for msg in [
+            "everglow-window:update:install",
+            "everglow-window:close",
+            "everglow-window:menu:close",
+            "everglow-window:menu:adblock",
+            "everglow-window:settings:open-logs",
+        ] {
+            assert!(
+                is_destructive(msg) != is_heavyweight(msg),
+                "{msg} must be in exactly one slot"
+            );
+        }
+        // The production wrappers must point at distinct statics (D7):
+        // claiming through either must not consume the other. These
+        // statics are process-wide, but no other test claims them, so a
+        // first claim here succeeds wherever the suite runs.
+        assert!(claim_heavy_slot());
+        assert!(claim_destructive_slot());
     }
 }

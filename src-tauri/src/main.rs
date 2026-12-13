@@ -51,7 +51,11 @@ fn with_referer_classification<R>(referer: &str, f: impl FnOnce(&str, &str) -> R
         // alternating referers (top frame vs. embedded player) stop
         // thrashing the PSL lookup; hits still borrow, still allocate
         // nothing, and are still UI-thread-only.
-        if let Some(pos) = entries.iter().position(|(key, _, _)| key == referer) {
+        // Lookup key: strip query/fragment so rotating query strings
+        // still hit (see the push below). Allocation-free on the hit
+        // path — the compare borrows the stored key.
+        let lookup_key = &referer[..referer.find(['?', '#']).unwrap_or(referer.len())];
+        if let Some(pos) = entries.iter().position(|(key, _, _)| key == lookup_key) {
             let entry = entries.remove(pos);
             let result = f(&entry.1, &entry.2);
             entries.push(entry);
@@ -71,7 +75,13 @@ fn with_referer_classification<R>(referer: &str, f: impl FnOnce(&str, &str) -> R
                 .to_owned(),
         };
         let domain = blocker::registered_domain_slice(&host).to_owned();
-        entries.push((referer.to_owned(), host.clone(), domain.clone()));
+        // Key on the query/fragment-stripped prefix (see `lookup_key`
+        // above): classification only depends on (host, domain), so a
+        // Referer with a rotating query string (signed player URLs,
+        // cache-busters) otherwise misses on every subresource and
+        // re-parses + re-resolves against the PSL on the UI thread, the
+        // exact cost this cache exists to avoid.
+        entries.push((lookup_key.to_owned(), host.clone(), domain.clone()));
         if entries.len() > 4 {
             entries.remove(0);
         }
@@ -339,12 +349,19 @@ fn install_blocking(
         let core = view.controller().CoreWebView2()?;
         let environment = view.environment();
         // Include child frames, service workers and shared workers, not only the top page.
-        // Only http/https requests need inspection; skip data:, blob:, and extension URIs in WebView2.
+        // Only http(s) and ws(s) requests need inspection; skip data:,
+        // blob:, and extension URIs in WebView2. Audit F2: the ws/wss
+        // patterns matter — without them the WEBSOCKET arm of
+        // `request_kind` was unreachable, `$websocket`-scoped rules
+        // never applied, and tracker sockets bypassed native inspection
+        // entirely (the uBOL layer alone decided). `Request::preparsed`
+        // already supports ws/wss (forces `RequestType::Websocket`), so
+        // admission is the only gate that needed widening.
         // Older runtimes predate `_22` (source-kind filters): degrade to the
         // base filter (document/subresources only) instead of failing startup.
         match core.cast::<ICoreWebView2_22>() {
             Ok(core_22) => {
-                for pattern in [w!("http://*"), w!("https://*")] {
+                for pattern in [w!("http://*"), w!("https://*"), w!("ws://*"), w!("wss://*")] {
                     core_22.AddWebResourceRequestedFilterWithRequestSourceKinds(
                         pattern,
                         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
@@ -356,7 +373,7 @@ fn install_blocking(
                 log_error!(
                     "ICoreWebView2_22 unavailable ({err}); falling back to base request filter"
                 );
-                for pattern in [w!("http://*"), w!("https://*")] {
+                for pattern in [w!("http://*"), w!("https://*"), w!("ws://*"), w!("wss://*")] {
                     core.AddWebResourceRequestedFilter(
                         pattern,
                         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
@@ -1347,6 +1364,11 @@ mod tests {
         // A different page replaces the cache entry.
         let other = classify("https://other.example.org/").unwrap();
         assert_eq!(other.0, "other.example.org");
+        // Audit F4: a rotating query string on the same page URL still
+        // classifies identically (the key strips `?`/`#`, and the result
+        // only depends on host/domain).
+        let rotated = classify("https://video.example.test/watch?token=rotated-2").unwrap();
+        assert_eq!(rotated, first);
         // Unparseable referers stay unparseable (third-party fallback).
         assert!(classify("not a url").is_none());
         assert!(classify("").is_none());
