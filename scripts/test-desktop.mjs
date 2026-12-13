@@ -757,11 +757,11 @@ try {
   };
   assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
-  // Audit follow-up (b4d87d0): the pre-close disk assertions passed, yet
-  // the relaunch dump still showed `persisted: false` — the write landed
-  // and was still lost, so the loss is between the close-click and the
-  // next launch's read, not in the toggle. Dump the on-disk values after
-  // the close as well to bracket which side of the relaunch drops it.
+  // Audit follow-up (b4d87d0 / 52a9da1): the writes land on disk, but the
+  // close-time `save_layout` re-read once reverted `alwaysShowTitlebar`
+  // to true (its in-lock re-read raced the async toggle task on distressed
+  // runners), so the after-close read below is the bracket: it proves the
+  // values survived the close, whichever side then loses them.
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).rememberLayout === false), 'Layout preference must persist before relaunch');
   await setting('titlebar');
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === false), 'Title-bar preference must persist before relaunch');
