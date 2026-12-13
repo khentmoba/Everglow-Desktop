@@ -791,7 +791,7 @@ try {
   await toggle();
   await movePointer('Content');
   // CI failures 49162990478 / 49163911058 / 49164760897 / 49165701804 /
-  // 49166749331:
+  // 49166749331 / 49167401785:
   // the command sent (index=7) and `adblockEnabled:false` persisted,
   // but the cosmetic-ad assert never observed the ad — the diagnostic
   // dump in 49164760897 shows `getElementById('cosmetic-ad')` is NULL
@@ -825,6 +825,16 @@ try {
     }
     await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
     assert(await untilNative(() => windowState().visible), 'Fixture page visible before paused-ad assert');
+    // 49167401785: the fixture URL target exists, but the page is the
+    // about:blank shell (no titlebar host yet — the extension-ready
+    // handshake/reroute has not landed), so the toggle's titlebar
+    // click threw "Cannot read properties of null (reading
+    // 'dispatchEvent')" — and a completed toggle click in that state
+    // proves nothing about the cosmetic layer. Wait for the titlebar
+    // host + cosmetic element to mount (the same mount poll the
+    // relaunch asserts below use) before proceeding; the paused poll
+    // below then observes the real layer.
+    assert(await until(async () => (await evaluate("!!document.querySelector('everglow-titlebar')")) && (await cosmeticDisplay()) !== null, 15000), 'Titlebar and fixture mounted before paused-ad assert');
   }
   if (!await until(async () => (await cosmeticDisplay()) !== 'none' && (await cosmeticDisplay()) !== null, 15000)) {
     let diagnostic = 'unavailable';
