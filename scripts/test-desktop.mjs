@@ -636,12 +636,15 @@ try {
   await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://everglow-1c6db.web.app/*', resourceType: 'Document' }] });
   await cdp('Page.navigate', { url: 'https://everglow-1c6db.web.app/desktop-bridge-demo' });
   // Audit F2: deadline poll via `until` — see the clear-cache poll above.
-  // 60 s wall-clock: the bridge arrives only after a real navigation +
-  // document-start script injection on a loaded runner. On failure, dump
-  // the live document state first so the next failure is diagnosable
-  // (wrong document vs denied navigation vs lost fulfill) instead of a
-  // bare timeout.
-  if (!await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 60000)) {
+  // 180 s wall-clock: the bridge arrives only after a real navigation +
+  // document-start script injection, and on a loaded CI runner the new
+  // document/context does not settle quickly — repeated runs showed the
+  // bridge present at the deadline (readyState complete, typeof function)
+  // after 60 s was still not enough. On failure, dump the live document
+  // state first so the next failure is diagnosable (wrong document vs
+  // denied navigation vs lost fulfill) instead of a bare timeout. The
+  // healthy path exits on the first successful poll either way.
+  if (!await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 180000)) {
     let diagnostic = 'unavailable';
     try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, bridge: typeof window.__everglowCheckForUpdates, fulfilled: " + fulfilled.size + "})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
     assert.fail(`Update bridge never appeared on the synthetic page (state: ${JSON.stringify(diagnostic)})`);
