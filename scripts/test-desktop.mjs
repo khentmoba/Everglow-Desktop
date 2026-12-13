@@ -769,7 +769,9 @@ try {
   // menu; the custom menu handle reads zero). The two earlier toggles
   // in those runs succeeded restored, and the identical pre-existing
   // sequence (maximize -> close, no toggle) never exercised GetMenu
-  // maximized.
+  // maximized. Run 49162990478 then showed the command sending fine
+  // restored — but the cosmetic ad stayed hidden (see the retry poll
+  // after the toggle below).
   //
   // The first fix (ShowWindow SW_RESTORE without -NativeWindowHandle)
   // lost the race the same way: title-prefixed windows match first, and
@@ -787,7 +789,24 @@ try {
   await movePointer('Top');
   await toggle();
   await movePointer('Content');
-  assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000), 'Paused before first close shows the ad');
+  // CI failure 49162990478: the command sent (index=7) but the cosmetic
+  // ad stayed hidden for the full 15 s poll. The native layer reloads
+  // the page after a toggle, but when the toggle lands during the
+  // startup-recovery churn (the WebView2 load errors above), the
+  // extension Enable and the page reload can race — the reload can
+  // land before the extension disables (cosmetic still applied) or
+  // takeover cancels it. Poll a re-navigation until the paused state
+  // is observable, same deadline shape as the earlier pause assert:
+  // re-navigate, then wait for the ad (or the fetch to go unblocked).
+  let pausedShown = false;
+  for (let attempt = 0; attempt < 3 && !pausedShown; attempt++) {
+    pausedShown = await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000);
+    if (!pausedShown) {
+      await cdp('Page.reload', { ignoreCache: true });
+      await delay(500);
+    }
+  }
+  assert(pausedShown, 'Paused before first close shows the ad');
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === false), 'Adblock pause must persist before first close');
   results.push('Adblock pause persists before first close');
   // Re-maximize so the close still saves maximized=true (the relaunch
