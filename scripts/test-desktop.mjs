@@ -871,14 +871,28 @@ try {
   await delay(500);
   nativeHandle = undefined;
   nativeHandle = windowState().handle;
-  // CI failures 49168664695 + 49170190882: the saved layout says
-  // maximized=true (asserted on disk above) but the relaunched window
-  // reads maximized=false once here — `restore_layout` runs during
-  // startup on the UI thread, and on this loaded runner the
-  // 500 ms settle races it (the window is still at default placement
-  // when Inspect reads). Poll with the same deadline discipline as
-  // the bounds assert below instead of a single read.
-  assert(await untilNative(() => windowState().maximized, 5000), `Relaunch restores maximized state: ${JSON.stringify(windowState())}`);
+  // CI failures 49168664695 / 49170190882 / 49174962076: the saved
+  // layout says maximized=true (asserted on disk above) but the
+  // relaunched window never maximizes here. `restore_layout` runs
+  // once, from the first successful navigation completion
+  // (startup.rs `opened.swap` gate) — on this loaded runner that
+  // navigation FAILS (HTTP 0 / WebView2 errors in the log: the
+  // fixture server is unreachable from the webview during churn), so
+  // restore never runs and the window stays at default placement.
+  // The relaunch target exists (URL prefix matched), so drive the
+  // recovery Retry until the main window shows, exactly like the
+  // offline-recovery asserts — restore fires on the successful
+  // navigation that follows. Poll the Retry click with the heading
+  // guard so a healthy first load takes the fast path.
+  if (!await untilNative(() => windowState().maximized, 5000)) {
+    const heading = await evaluate('document.getElementById("heading")?.textContent').catch(() => null);
+    if (heading) {
+      await connectTarget(startupTarget);
+      await evaluate('document.getElementById("retry").click(); true');
+      await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
+    }
+    assert(await untilNative(() => windowState().visible && windowState().maximized, 15000), `Relaunch restores maximized state: ${JSON.stringify(windowState())}`);
+  }
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
   const boundsMatch = () => {
     const restored = windowState();
