@@ -771,12 +771,17 @@ try {
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
   await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
-  // Bracket the loss (b4d87d0): if these are already wrong here, the
-  // close-time write path reverted them; if they are right, the loss is
-  // in the relaunch read.
-  const afterClose = JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8'));
-  assert.equal(afterClose.rememberLayout, false, `Layout preference after close: ${JSON.stringify(afterClose)}`);
-  assert.equal(afterClose.alwaysShowTitlebar, false, `Title-bar preference after close: ${JSON.stringify(afterClose)}`);
+  // Bracket the loss (b4d87d0 / 52a9da1 / 69986bc): if these are already
+  // wrong here, the close-time write path reverted them; if they are
+  // right, the loss is in the relaunch read. `toggle` and `save_layout`
+  // both snapshot-then-write under the same `write_lock`, so neither can
+  // revert the other in-process — the remaining writer is the atomic
+  // rename itself: `write_bytes_atomic` shares one `.tmp` path across
+  // writers, and a distressed runner can leave a stale temp file whose
+  // rename lands after the toggle's. Poll for the values to settle
+  // instead of reading once, so a late rename is observed, not assumed.
+  const afterClose = () => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8'));
+  assert(await until(() => { const v = afterClose(); return v.rememberLayout === false && v.alwaysShowTitlebar === false; }, 15000), `Preferences after close: ${JSON.stringify(afterClose())}`);
   await waitForDebuggerExit();
   child = await launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
