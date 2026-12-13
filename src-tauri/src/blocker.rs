@@ -1344,7 +1344,12 @@ fn write_cache(cache: &Path, text: &str) -> std::io::Result<()> {
 /// fresh) and re-attempts the whole persist. A cache-write failure after
 /// the snapshot landed leaves a *newer* snapshot that
 /// `snapshot_is_current` accepts, while the stale cache re-triggers the
-/// refresh on the next attempt/launch.
+/// refresh on the next attempt/launch. After BOTH writes land, the
+/// snapshot is stamped to now (the same stamp-then-compare trick
+/// `touch_cache` uses): on NTFS the cache write would otherwise carry a
+/// strictly later mtime than the snapshot, `snapshot_is_current` would
+/// reject the fresh snapshot on the next launch, and startup would pay
+/// a full ~136k-line re-parse before the background thread rewrote it.
 fn apply_refresh(
     blocker: &Blocker,
     cache: &Path,
@@ -1359,6 +1364,16 @@ fn apply_refresh(
         .unwrap_or_else(|error| error.into_inner());
     write_bytes_atomic(&snapshot_path(cache), &snapshot_bytes)?;
     write_cache(cache, text)?;
+    // Both persists landed: keep the snapshot mtime >= the cache mtime
+    // so the next launch takes the fast snapshot path (see doc comment).
+    // Best-effort like `touch_cache` — a failed stamp only costs the
+    // slow fallback parse, never correctness.
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(snapshot_path(cache))
+    {
+        let _ = file.set_modified(SystemTime::now());
+    }
     save_meta(cache, next_meta);
     prune_stale_snapshots(cache);
     {
@@ -2585,6 +2600,36 @@ mod tests {
         // actually rolled back).
         assert!(blocker.blocks("https://cdn.old.example/ad.js", HOME, "script"));
         assert!(!blocker.blocks("https://cdn.new.example/ad.js", HOME, "script"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn successful_apply_refresh_keeps_snapshot_current() {
+        // Write order is snapshot-first (audit F3), so on NTFS the cache
+        // write carries a strictly later mtime and `snapshot_is_current`
+        // would reject the fresh snapshot on the next launch — forcing a
+        // full ~136k-line re-parse before the background thread rewrites
+        // it. apply_refresh stamps the snapshot to now after both writes
+        // land; this pins that a successful persist leaves the snapshot
+        // loadable by the fast path.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-refresh-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("adblock-lists.txt");
+        let blocker = Blocker::new(&cache, false);
+        let updated = engine_from_lines("[Adblock Plus 2.0]\n||new.example^\n".lines());
+        let result = apply_refresh(
+            &blocker,
+            &cache,
+            "brand new rules",
+            updated,
+            &RefreshMeta::default(),
+        );
+        assert!(result.is_ok(), "persist to a real directory must succeed");
+        assert!(
+            snapshot_is_current(&cache, &snapshot_path(&cache)),
+            "snapshot must stay current after a successful refresh, or the next launch re-parses the full cache text"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
