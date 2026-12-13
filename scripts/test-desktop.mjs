@@ -466,6 +466,10 @@ try {
   // proves only the in-page path toggles (the native item carries no
   // accelerator — see everglow_menu — so no second handler exists on the
   // physical keyboard path either).
+  // Audit D3: `menu:adblock` now rides a 750 ms native cooldown (the
+  // heavyweight slot in chrome.rs), so the toggle/restore pair below is
+  // paced at 900 ms — a second press inside the window would be dropped
+  // (and logged as a `cooldown drop` lifecycle entry), not toggled.
   const adblockChecked = () => evaluate("document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked')");
   await movePointer('Top');
   // Null-safe read above plus a deadline poll here: on a distressed runner
@@ -476,7 +480,7 @@ try {
   const beforeShortcut = await adblockChecked();
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
-  await delay(400);
+  await delay(900);
   assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must still be mounted after the adblock shortcut');
   const afterShortcut = await adblockChecked();
   assert.notEqual(afterShortcut, beforeShortcut, 'Ctrl+Shift+B toggles adblock exactly once');
@@ -484,7 +488,7 @@ try {
   // visible initially (adblock on), so a leaked toggle would fail them.
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
-  await delay(400);
+  await delay(900);
   assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must still be mounted after restoring the adblock state');
   assert.equal(await adblockChecked(), beforeShortcut, 'Second Ctrl+Shift+B restores the pre-test adblock state');
   await delay(300);

@@ -1028,17 +1028,26 @@ impl Blocker {
     }
 
     /// Cheap pre-filter so WebView2's UI-thread callback skips COM header/context lookups for
-    /// non-HTTP(S) URIs, first-party/essential hosts, or when protection is paused.
+    /// non-HTTP(S)/WS(S) URIs, first-party/essential hosts, or when protection is paused.
     /// Returns the parsed URL once so `blocks_inspected` never re-parses it.
     pub fn should_inspect(&self, uri: &str) -> Option<Url> {
         // Case-insensitive scheme check: a non-lowercased scheme must not
-        // escape native inspection.
+        // escape native inspection. Audit F2: ws/wss are inspected too —
+        // the handler only ran for filter-matched URIs, and this gate
+        // would have rejected a `ws://` URI anyway, so tracker
+        // WebSocket handshakes bypassed native inspection entirely.
         let has_http_scheme = uri
             .get(..7)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
             || uri
                 .get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            || uri
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ws://"))
+            || uri
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("wss://"));
         if !self.enabled.load(Ordering::Relaxed) || !has_http_scheme {
             return None;
         }
@@ -1052,7 +1061,9 @@ impl Blocker {
             }
         }
         let url = Url::parse(uri).ok()?;
-        if matches!(url.scheme(), "http" | "https") && !crate::origins::is_essential_host(&url) {
+        if matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+            && !crate::origins::is_essential_host(&url)
+        {
             Some(url)
         } else {
             None
@@ -1497,6 +1508,31 @@ mod tests {
             "uppercase scheme must not escape native inspection"
         );
         assert!(b.should_inspect("data:text/plain,hello").is_none());
+    }
+
+    #[test]
+    fn should_inspect_admits_websocket_schemes() {
+        // Audit F2: the filter patterns and this pre-filter used to
+        // admit only http/https, so the `websocket` request-kind
+        // mapping was unreachable and tracker sockets bypassed native
+        // inspection entirely. Case-insensitivity must hold here too.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        assert!(b.should_inspect("ws://tracker.example/stream").is_some());
+        assert!(b.should_inspect("wss://tracker.example/stream").is_some());
+        assert!(b.should_inspect("WSS://tracker.example/stream").is_some());
+    }
+
+    #[test]
+    fn websocket_handshakes_are_actually_blocked_not_just_inspected() {
+        // Audit F2: `should_inspect` passing is not enough — the engine
+        // must decide on the request. `Request::preparsed` forces
+        // `RequestType::Websocket` for ws/wss schemes, so a generic
+        // host rule blocks the handshake like any other request.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        wait_for_engine(&b);
+        assert!(b.blocks("wss://ad.doubleclick.net/socket", HOME, "websocket"));
+        assert!(b.blocks("ws://ad.doubleclick.net/socket", HOME, "websocket"));
+        assert!(b.blocks("WSS://ad.doubleclick.net/socket", HOME, "websocket"));
     }
 
     #[test]

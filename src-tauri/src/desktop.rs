@@ -75,6 +75,16 @@ pub struct DesktopState {
     // could interleave unlocked writes and leave disk/memory diverged.
     write_lock: Mutex<()>,
     edge_wake: (Mutex<()>, Condvar),
+    /// Lost-wakeup guard for the watcher (audit): `notify_all` with no
+    /// waiter is a no-op, so a notify landing between the watcher's
+    /// pointer read and its wait would sleep the full computed wait
+    /// (up to the 5 s cap). Bumped on every notify *before* the
+    /// `notify_all`. The watcher captures the generation *before*
+    /// reading the pointer, and `wait_edge_watcher` short-circuits
+    /// when the generation has moved since that capture — the input
+    /// to the read is stale, so the next loop iteration must re-read
+    /// instead of sleeping.
+    edge_wake_seq: AtomicU64,
     pub cache_busy: std::sync::atomic::AtomicBool,
     /// Audit M-4: bumped per clear; the 30s watchdog only resets the busy
     /// flag when its generation still owns the slot (a completion that
@@ -114,6 +124,7 @@ impl DesktopState {
             preferences: Mutex::new(preferences),
             write_lock: Mutex::new(()),
             edge_wake: (Mutex::new(()), Condvar::new()),
+            edge_wake_seq: AtomicU64::new(0),
             cache_busy: false.into(),
             cache_generation: AtomicU64::new(0),
             fullscreen_transition: false.into(),
@@ -154,15 +165,36 @@ impl DesktopState {
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // Bump while holding the mutex the waiter re-checks under, so
+        // bump-vs-wait is serialized: either the bump lands before the
+        // re-check (the waiter sees the newer generation and returns
+        // immediately) or after the wait releases the mutex (the
+        // `notify_all` wakes it). No wakeup is lost.
+        self.edge_wake_seq.fetch_add(1, Ordering::AcqRel);
         self.edge_wake.1.notify_all();
     }
 
-    pub fn wait_edge_watcher(&self, timeout: Duration) {
+    /// Current watcher generation, for `wait_edge_watcher`'s
+    /// lost-wakeup guard. Callers capture this *before* reading the
+    /// pointer (see `edge_wake_seq`) and pass it to the wait.
+    pub fn edge_watcher_seq(&self) -> u64 {
+        self.edge_wake_seq.load(Ordering::Acquire)
+    }
+
+    pub fn wait_edge_watcher(&self, timeout: Duration, captured_seq: u64) {
         let guard = self
             .edge_wake
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // A notify that already landed since the caller's pointer read
+        // had no waiter to wake — and its info is worthless to this
+        // iteration: the read predates it. Return at once so the
+        // watcher re-reads the pointer on the next iteration instead
+        // of sleeping the full computed wait (up to the 5 s cap).
+        if self.edge_wake_seq.load(Ordering::Acquire) != captured_seq {
+            return;
+        }
         let _ = self.edge_wake.1.wait_timeout(guard, timeout);
     }
 
@@ -625,11 +657,18 @@ pub fn open_log_folder(verify: bool) {
     };
     if verify {
         if let Some(verify_dir) = std::env::var_os("EVERGLOW_VERIFY_DATA_DIR") {
-            let _ = OpenOptions::new()
+            // Audit F3: the production branch logs every failure (spawn
+            // and `ShellExecuteW`); this branch discarded the result
+            // with `let _ =`, so a failed marker write surfaced only as
+            // a misleading 5 s E2E timeout. Log it like the sibling.
+            if let Err(err) = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(PathBuf::from(verify_dir).join("open-log-folder.txt"))
-                .and_then(|mut file| writeln!(file, "{}", dir.display()));
+                .and_then(|mut file| writeln!(file, "{}", dir.display()))
+            {
+                log_error!("Record open-log-folder marker: {err}");
+            }
         }
         return;
     }
@@ -723,6 +762,35 @@ mod tests {
         assert!(!preferences.always_on_top);
         assert!(preferences.hardware_acceleration);
         assert!(serde_json::from_str::<Preferences>("{\"rememberLayout\":\"yes\"}").is_err());
+    }
+
+    #[test]
+    fn edge_watcher_wait_short_circuits_after_a_missed_notify() {
+        // Audit F5: a notify landing between the watcher's pointer
+        // read and its wait must not sleep the full computed wait
+        // (up to the 5 s cap). The watcher captures the generation
+        // before reading; a later notify bumps it and the wait
+        // returns at once so the next iteration re-reads.
+        let state = DesktopState::load(PathBuf::new());
+        let captured_before_read = state.edge_watcher_seq();
+        // Simulated consumer: an event lands after the capture but
+        // before the wait — the lost-wakeup window. Waiting with the
+        // pre-read capture must return immediately, not sleep.
+        state.notify_edge_watcher();
+        let started = std::time::Instant::now();
+        state.wait_edge_watcher(Duration::from_secs(5), captured_before_read);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "wait must short-circuit on a missed notify"
+        );
+        // An unchanged generation still parks for the full timeout.
+        let captured = state.edge_watcher_seq();
+        let started = std::time::Instant::now();
+        state.wait_edge_watcher(Duration::from_millis(120), captured);
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "wait must park when no notify landed"
+        );
     }
 
     #[test]

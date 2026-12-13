@@ -66,6 +66,24 @@ pub fn log_eval_failure(context: &str, error: &(dyn std::fmt::Display + Send + S
     }
 }
 
+/// Throttled counter for cooldown-dropped window-control messages
+/// (audit D3): a dropped `close`/`menu:adblock`/`open-logs` used to
+/// vanish silently, so a spam loop — or a legitimately fast second
+/// click — left no trace. Same policy as `log_eval_failure` (first,
+/// then every 100th), informational channel so a drop never
+/// masquerades as `last_error` on the recovery screen. One counter
+/// across all message kinds: the point is a bounded, diagnosable
+/// trace, not per-kind analytics.
+static COOLDOWN_DROPS: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+
+pub fn log_cooldown_drop(msg: &str) {
+    let counter = COOLDOWN_DROPS.get_or_init(|| std::sync::atomic::AtomicU64::new(0));
+    let count = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if should_log_eval_failure(count) {
+        record_info(&format!("cooldown drop {msg} (#{count})"));
+    }
+}
+
 pub fn init(path: PathBuf) {
     let bytes_written = std::fs::metadata(&path).map_or(0, |meta| meta.len());
     let _ = LOG.set(Mutex::new(Log {
