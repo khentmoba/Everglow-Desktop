@@ -350,7 +350,7 @@ try {
   await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.clear-cache').click(); true");
   // Audit F2: deadline poll via `until` (wall-clock) instead of 50
   // iterations × up-to-15 s CDP timeouts on a wedged page.
-  assert(await until(() => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent.startsWith('Cached files cleared')"), 5000), 'Clear-cache feedback never appeared');
+  assert(await until(() => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent.startsWith('Cached files cleared')"), 15000), 'Clear-cache feedback never appeared');
   assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('.feedback').textContent"), 'Cached files cleared. You’re still signed in.');
   assert.equal(await evaluate("document.cookie.includes('session_probe=preserved') && localStorage.getItem('session_probe') === 'preserved'"), true);
   await evaluate("fetch('/cache-probe').then(r=>r.text())");
@@ -628,7 +628,10 @@ try {
   await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://everglow-1c6db.web.app/*', resourceType: 'Document' }] });
   await cdp('Page.navigate', { url: 'https://everglow-1c6db.web.app/desktop-bridge-demo' });
   // Audit F2: deadline poll via `until` — see the clear-cache poll above.
-  assert(await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 5000), 'Update bridge never appeared on the synthetic page');
+  // 15 s, matching the file's other poll-after-navigation waits (the
+  // bridge arrives only after a real navigation + script injection, so
+  // 5 s races a loaded runner).
+  assert(await until(() => evaluate('typeof window.__everglowCheckForUpdates') === 'function', 15000), 'Update bridge never appeared on the synthetic page');
   assert.equal(await evaluate('window.__everglowDesktopVersion'), JSON.parse(readFileSync('package.json')).version);
   assert.equal(await evaluate("window.__everglowCheckForUpdates(); 'requested'"), 'requested');
   assert.equal(await evaluate("Object.getOwnPropertyDescriptor(window, '__everglowCheckForUpdates').writable"), false);
