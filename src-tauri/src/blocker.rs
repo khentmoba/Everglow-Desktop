@@ -142,8 +142,9 @@ pub struct Blocker {
     // the 6h loop) must not double-download and double-parse ~136k rules.
     refreshing: AtomicBool,
     // Serializes stats writes: the 60s saver thread races the exit/update
-    // saves, and concurrent writers would share write_bytes_atomic's fixed
-    // `.tmp` path and could tear stats.json.
+    // saves, so `last_saved_stats` stays consistent with what landed on
+    // disk. (Temp paths are unique per write since the F2 fix, so the
+    // rename itself no longer needs this lock to avoid tearing.)
     stats_lock: Mutex<()>,
     // Last persisted totals; guarded by stats_lock. `save_stats_if_changed`
     // skips the serialize+fsync write when nothing moved since the last save.
@@ -342,7 +343,17 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("tmp");
+    // Audit follow-up F2 (relaunch loss): the temp path must be unique per
+    // writer. `toggle` and `save_layout` both serialize struct writes under
+    // `write_lock`, but `write_bytes_atomic` is also called unlocked (stats,
+    // snapshot, cache) — and, crucially, concurrent settings writers on
+    // distressed runners can interleave create/write/rename through one
+    // shared `<path>.tmp`, landing a stale rename last and reverting the
+    // newest value on disk. A per-call unique suffix removes the shared
+    // temp entirely: each rename publishes exactly its own bytes.
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp{unique}"));
     // Flush before the rename so a power loss cannot leave a zero-length or
     // stale cache/snapshot behind. Writes here are infrequent (settings,
     // stats, the daily list cache), so the sync cost is negligible.
@@ -1610,7 +1621,15 @@ mod tests {
         write_cache(&cache, "first").unwrap();
         write_cache(&cache, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), "second");
+        // No temp residue: unique-per-call names are renamed away, so the
+        // legacy shared `.tmp` and every `tmp<N>` sibling are gone.
         assert!(!cache.with_extension("tmp").exists());
+        let residue: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(residue.is_empty(), "temp residue left behind: {residue:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2555,15 +2574,19 @@ mod tests {
         save_meta(&cache, &RefreshMeta::default());
         let blocker = Blocker::new(&cache, false);
         let generation_before = blocker.snapshot_generation.load(Ordering::Acquire);
-        // Force every snapshot write to fail: `write_bytes_atomic`
-        // renames `<snapshot>.tmp` over the snapshot, so a read-only
-        // directory at the `.tmp` path makes the create fail — while
-        // the snapshot itself stays a regular file whose mtime this
+        // Force every snapshot write to fail: `write_bytes_atomic` renames
+        // a unique `<snapshot>.tmp<N>` temp over the snapshot, so a
+        // read-only directory at the temp path makes the create fail —
+        // while the snapshot itself stays a regular file whose mtime this
         // test controls (a directory's creation mtime cannot model the
-        // stale-snapshot invariant). The guard is removed before the
-        // assertions below so cleanup can delete the temp tree.
+        // stale-snapshot invariant). Unique suffixes mean the guard must
+        // cover the counter's next values: plant directories for a
+        // generous range (the failure path removes its temp on error, so
+        // leftover guards are cleaned with the tree below).
         let snap_tmp = snapshot_path(&cache).with_extension("tmp");
-        std::fs::create_dir(&snap_tmp).unwrap();
+        for suffix in 0..4096 {
+            std::fs::create_dir(snap_tmp.with_extension(format!("tmp{suffix}"))).unwrap();
+        }
         // Backdate the cache past the TTL and the snapshot below it, so
         // both invariants are observable: `cache_is_fresh` false (TTL
         // expiry) and `snapshot_is_current` false (stale snapshot).
@@ -2613,7 +2636,6 @@ mod tests {
             !blocker.blocks("https://cdn.new.example/ad.js", HOME, "script"),
             "new rules must not be live"
         );
-        std::fs::remove_dir_all(&snap_tmp).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
