@@ -15,6 +15,9 @@
   "bundle": {
     "windows": {
       "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
       "nsis": {
         "template": "windows/installer.nsi"
       }

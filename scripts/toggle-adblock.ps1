@@ -1,4 +1,7 @@
 param([int]$AppProcessId)
+# Audit L-2: a failed Get-Process/GetMenu must abort loudly, never fall
+# through to the coordinate/command paths with a null or uninitialized handle.
+$ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -37,6 +40,9 @@ function Find-AdblockIndex([IntPtr]$m) {
   }
   return -1
 }
+# Audit L-2: initialize `$popup` — the `GetMenu`-success path never assigns
+# it, and the zero-check below compares against `[IntPtr]::Zero`, not `$null`.
+$popup = [IntPtr]::Zero
 $menu = [DesktopMenu]::GetSubMenu([DesktopMenu]::GetMenu($window), 0)
 if ($menu -eq [IntPtr]::Zero) {
   $popup = [DesktopMenu]::FindWindow('#32768', $null)

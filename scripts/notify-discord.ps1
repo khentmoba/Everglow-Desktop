@@ -170,7 +170,16 @@ function Invoke-DiscordPost {
                 $statusCode = [int]$response.StatusCode
                 $retryAfter = $null
                 if ($statusCode -eq 429 -and $response.Headers.TryGetValues('Retry-After', [ref]$retryAfter)) {
-                    $script:discordRetryAfterSeconds = [int](@($retryAfter)[0])
+                    # Clamp at parse (audit M-1 + review D4): parse via
+                    # TryParse to a long — `[int]` throws on >int32 digit
+                    # strings and HTTP-date values, and a throw here is
+                    # classified non-transient below, aborting without
+                    # retry. Unparseable/non-positive values fall back to
+                    # exponential backoff (no header captured).
+                    $parsedRetryAfter = 0L
+                    if ([long]::TryParse([string](@($retryAfter)[0]), [ref]$parsedRetryAfter) -and $parsedRetryAfter -gt 0) {
+                        $script:discordRetryAfterSeconds = [math]::Min($parsedRetryAfter, 60)
+                    }
                 }
                 throw "HTTP $statusCode`: $($response.ReasonPhrase)"
             }
@@ -209,7 +218,14 @@ function Invoke-DiscordPost {
                         if ($hasRetryAfter) {
                             $retryAfter = @($retryAfterValues) -join ','
                             if ($retryAfter -match '^\d+$') {
-                                $script:discordRetryAfterSeconds = [int]$retryAfter
+                                # Review N1: `[int]` throws on >int32 digit
+                                # strings (caught above -> header ignored,
+                                # backoff only). TryParse-to-long + clamp
+                                # honors the delay like the HttpClient path.
+                                $parsedRetryAfter = 0L
+                                if ([long]::TryParse($retryAfter, [ref]$parsedRetryAfter) -and $parsedRetryAfter -gt 0) {
+                                    $script:discordRetryAfterSeconds = [math]::Min($parsedRetryAfter, 60)
+                                }
                             }
                         }
                     } catch {}
@@ -250,7 +266,8 @@ for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             }
         }
         if (-not $isTransient -or $attempt -eq $maxAttempts) { break }
-        $delay = if ($message -match '^HTTP 429\b' -and $script:discordRetryAfterSeconds) { [int]$script:discordRetryAfterSeconds } elseif ($message -match '^HTTP (429|5\d\d)\b') { [math]::Pow(2, $attempt - 1) } else { [math]::Pow(2, $attempt - 1) }
+        # Belt-and-braces clamp at the sleep site too (audit M-1).
+        $delay = if ($message -match '^HTTP 429\b' -and $script:discordRetryAfterSeconds) { [math]::Min([int]$script:discordRetryAfterSeconds, 60) } elseif ($message -match '^HTTP (429|5\d\d)\b') { [math]::Pow(2, $attempt - 1) } else { [math]::Pow(2, $attempt - 1) }
         $script:discordRetryAfterSeconds = $null
         Start-Sleep -Seconds $delay
     }

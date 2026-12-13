@@ -202,9 +202,16 @@ try {
   await evaluate("location.href='https://navigation-test.invalid'; 'attempted'");
   // A denied navigation leaves the page in place. This is a must-not-happen
   // negative, so give a wrongly-allowed navigation a grace period to commit
-  // (fixed sleep), then assert the origin never moved — polling for
+  // (deadline poll), then assert the origin never moved — polling for
   // "unchanged" would pass vacuously at t=0 before any bad nav lands.
-  await delay(400);
+  // Audit L-9: was a fixed 400 ms sleep — a wrongly-allowed nav slower than
+  // that escaped detection. Poll the CDP target list for the bad URL up to
+  // the deadline (a real commit creates a target), then assert absence.
+  const badNavSeen = await until(async () => {
+    const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
+    return targets.some(t => t.url.includes('navigation-test.invalid'));
+  }, 1500);
+  assert.equal(badNavSeen, false, 'External navigation created a target');
   assert.equal(await evaluate('location.origin'), `http://127.0.0.1:${port}`);
   results.push('External top-level navigation denied');
 
@@ -784,7 +791,11 @@ try {
   if (child && child.exitCode === null) {
     try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 30_000 }); } catch {}
   }
-  server.close();
+  // Audit L-9: await close — lingering keep-alive sockets otherwise delay
+  // process exit. Wrap so a close error never masks the real result.
+  await new Promise(resolve => {
+    try { server.close(() => resolve()); } catch { resolve(); }
+  });
   // A still-locked profile file (antivirus/module unloading) must not throw
   // inside finally and mask the real assertion failure.
   try { rmSync(settingsDir, { recursive: true, force: true }); } catch (err) { console.error(`cleanup: could not remove ${settingsDir}: ${err.message}`); }

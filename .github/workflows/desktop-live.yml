@@ -27,7 +27,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - name: Build debug desktop app
-        run: cargo build --manifest-path src-tauri/Cargo.toml
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml
       - name: Run live Everglow startup check
         run: node scripts/verify-live.mjs
         env:

@@ -86,6 +86,34 @@ try {
 } catch {
     if ($_.Exception.Message -ne 'Missing DISCORD_WEBHOOK_URL repository secret') { throw }
 }
+# Audit M-1 setup fix: the missing-secret case above emptied the env var;
+# restore it before the clamp case below or every retry reads as missing.
+$env:DISCORD_WEBHOOK_URL = 'https://discord.invalid/api/webhooks/test/token'
+
+# Audit M-1: a 429 with an absurd Retry-After must be clamped (60 s max),
+# never slept through. The stub records every sleep; assert the schedule.
+function Start-Sleep { param($Seconds) $script:sleeps += $Seconds }
+$script:sleeps = @()
+function Invoke-RestMethod {
+    param($Uri, $Method, $ContentType, $TimeoutSec, $Body)
+    $response = [PSCustomObject]@{ StatusCode = 429; Headers = @{ 'Retry-After' = '86400' } }
+    $ex = [System.Exception]::new('HTTP 429: Too Many Requests')
+    $ex | Add-Member -NotePropertyName Response -NotePropertyValue $response
+    throw $ex
+}
+$script:deliveryRejected = $false
+try {
+    . "$PSScriptRoot/notify-discord.ps1"
+    throw 'Expected delivery failure'
+} catch {
+    if ($_.Exception.Message -notlike 'Discord notification failed.*') { throw }
+    $script:deliveryRejected = $true
+}
+if (-not $script:deliveryRejected) { throw 'Expected the 429 case to fail after retries' }
+if ($script:sleeps.Count -ne 2) { throw "Expected 2 retry sleeps, got $($script:sleeps.Count)" }
+foreach ($s in $script:sleeps) {
+    if ($s -gt 60) { throw "Retry-After not clamped: slept $s seconds (cap 60)" }
+}
 
 $env:DISCORD_WEBHOOK_URL = 'https://discord.invalid/api/webhooks/test/token'
 function Invoke-RestMethod { throw "Request failed: $env:DISCORD_WEBHOOK_URL" }

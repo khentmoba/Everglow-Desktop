@@ -851,6 +851,14 @@ fn main() {
             // dirs (<1h) and live-PID dirs.
             if let Ok(entries) = std::fs::read_dir(&data) {
                 for entry in entries.flatten() {
+                    // Audit L-8: never recurse through a planted junction —
+                    // `remove_dir_all` on a reparse point deletes the
+                    // *target's* contents. Same-user theoretical, but the
+                    // check is free. `DirEntry::file_type` does not follow
+                    // links, so a symlink/junction entry is detectable here.
+                    if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                        continue;
+                    }
                     let path = entry.path();
                     let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
                         continue;
