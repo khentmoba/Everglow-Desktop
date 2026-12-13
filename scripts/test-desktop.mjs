@@ -466,12 +466,18 @@ try {
   // proves only the in-page path toggles (the native item carries no
   // accelerator — see everglow_menu — so no second handler exists on the
   // physical keyboard path either).
-  const adblockChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]').getAttribute('aria-checked')");
+  const adblockChecked = () => evaluate("document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked')");
   await movePointer('Top');
+  // Null-safe read above plus a deadline poll here: on a distressed runner
+  // the host can be momentarily absent (reload in flight), which used to
+  // crash the suite with "Cannot read properties of null (reading
+  // 'shadowRoot')" instead of waiting for the mount to settle.
+  assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must mount before the adblock shortcut check');
   const beforeShortcut = await adblockChecked();
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
   await delay(400);
+  assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must still be mounted after the adblock shortcut');
   const afterShortcut = await adblockChecked();
   assert.notEqual(afterShortcut, beforeShortcut, 'Ctrl+Shift+B toggles adblock exactly once');
   // Restore the pre-test state: later sections assert the checkmark is
@@ -479,6 +485,7 @@ try {
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
   await delay(400);
+  assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must still be mounted after restoring the adblock state');
   assert.equal(await adblockChecked(), beforeShortcut, 'Second Ctrl+Shift+B restores the pre-test adblock state');
   await delay(300);
   results.push('Ctrl+Shift+B toggles adblock exactly once and restores state');
