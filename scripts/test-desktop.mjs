@@ -790,7 +790,8 @@ try {
   await movePointer('Top');
   await toggle();
   await movePointer('Content');
-  // CI failures 49162990478 / 49163911058 / 49164760897 / 49165701804:
+  // CI failures 49162990478 / 49163911058 / 49164760897 / 49165701804 /
+  // 49166749331:
   // the command sent (index=7) and `adblockEnabled:false` persisted,
   // but the cosmetic-ad assert never observed the ad — the diagnostic
   // dump in 49164760897 shows `getElementById('cosmetic-ad')` is NULL
@@ -810,12 +811,19 @@ try {
   // Retry if the page that came up is the recovery screen.
   const cosmeticDisplay = () => evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()");
   if ((await cosmeticDisplay()) === null) {
-    await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
-    if ((await cosmeticDisplay()) === null && await evaluate('!!document.getElementById("retry")').catch(() => false)) {
-      await connectTarget(startupTarget);
+    // 49165701804 + 49166749331: even the URL-prefix wait burned its
+    // full 40 s ("did not start") — in the churned state there is NO
+    // page target at the fixture URL at all (the fixture page is not
+    // loaded; the startup target holds the recovery screen). Check
+    // the startup target FIRST: if it shows the recovery heading,
+    // click Retry (exactly :638-641) and only then wait for the
+    // fixture URL.
+    await connectTarget(startupTarget);
+    const heading = await evaluate('document.getElementById("heading")?.textContent').catch(() => null);
+    if (heading) {
       await evaluate('document.getElementById("retry").click(); true');
-      await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
     }
+    await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
     assert(await untilNative(() => windowState().visible), 'Fixture page visible before paused-ad assert');
   }
   if (!await until(async () => (await cosmeticDisplay()) !== 'none' && (await cosmeticDisplay()) !== null, 15000)) {
