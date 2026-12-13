@@ -314,6 +314,119 @@ pub fn install(
                                     // during the flight must not rewrite what
                                     // the extension actually received).
                                     EXTENSION_ENABLED.store(applied_enabled, Ordering::Release);
+                                    // Audit F3: a toggle landing during this
+                                    // Enable's flight leaves the extension
+                                    // physically at `applied_enabled` while
+                                    // DESIRED_ENABLED already says otherwise —
+                                    // the install path must converge like
+                                    // the toggle path does ([`set_enabled`]),
+                                    // or the cosmetic/scriptlet layer stays
+                                    // enabled while the UI, native blocker,
+                                    // and title all say "paused" for the
+                                    // whole session. Convergence reports
+                                    // failure through the current toggle's
+                                    // sink (rolling DESIRED_ENABLED back to
+                                    // the just-confirmed `applied_enabled`),
+                                    // mirroring the stale toggle branch.
+                                    // Fall through to the paused-connect /
+                                    // handshake branch below, which re-reads
+                                    // the intent (post-rollback if the
+                                    // convergence call failed synchronously)
+                                    // — the convergence follow-up only
+                                    // reloads, it never connects, so
+                                    // returning here could strand the
+                                    // window on the startup screen.
+                                    //
+                                    // Audit D2: when convergence runs toward
+                                    // enabled (resume during load), defer
+                                    // the ready handshake until the converge
+                                    // `Enable` settles — navigating to the
+                                    // ready page while the extension is
+                                    // still disabled can fail and disarm the
+                                    // handler before protection lands. The
+                                    // paused direction needs no deferral:
+                                    // connecting while a converge-down is in
+                                    // flight is safe (the native layer is
+                                    // already paused, and the convergence
+                                    // failure path rolls the intent back).
+                                    let newest = DESIRED_ENABLED.load(Ordering::Acquire);
+                                    if needs_convergence(applied_enabled, newest) {
+                                        if install_handshake_defers(applied_enabled, newest) {
+                                            let deferred_core = core.clone();
+                                            let deferred_extension =
+                                                ready_extension.clone();
+                                            let deferred_window =
+                                                enable_window.clone();
+                                            converge_enable(
+                                                ready_extension.clone(),
+                                                enable_window.clone(),
+                                                newest,
+                                                TOGGLE_GENERATION
+                                                    .load(Ordering::Acquire),
+                                                Some(Box::new(move || {
+                                                    // Startup continuation: the
+                                                    // extension has physically
+                                                    // settled (or the intent
+                                                    // rolled back). Re-read the
+                                                    // intent instead of trusting
+                                                    // the values captured when
+                                                    // convergence was issued.
+                                                    if !DESIRED_ENABLED
+                                                        .load(Ordering::Acquire)
+                                                    {
+                                                        if let Err(err) =
+                                                            crate::startup::connect(
+                                                                &deferred_window,
+                                                            )
+                                                        {
+                                                            log_error!("Open Everglow (extension paused after convergence): {err}");
+                                                            crate::startup::fail(
+                                                                deferred_window
+                                                                    .app_handle(),
+                                                                "Could not connect to Everglow. Please retry.",
+                                                            );
+                                                        }
+                                                        return;
+                                                    }
+                                                    if let Err(error) = wait_for_protection(
+                                                        deferred_core,
+                                                        deferred_extension,
+                                                        deferred_window.clone(),
+                                                    ) {
+                                                        log_error!("Wait for protection: {error}");
+                                                        if DESIRED_ENABLED
+                                                            .load(Ordering::Acquire)
+                                                        {
+                                                            crate::startup::fail(
+                                                                deferred_window
+                                                                    .app_handle(),
+                                                                "Could not start protection. Please retry.",
+                                                            );
+                                                        } else if let Err(err) =
+                                                            crate::startup::connect(
+                                                                &deferred_window,
+                                                            )
+                                                        {
+                                                            log_error!("Open Everglow (extension paused, wait failed): {err}");
+                                                            crate::startup::fail(
+                                                                deferred_window
+                                                                    .app_handle(),
+                                                                "Could not connect to Everglow. Please retry.",
+                                                            );
+                                                        }
+                                                    }
+                                                })),
+                                            );
+                                            return Ok(());
+                                        }
+                                        converge_enable(
+                                            ready_extension.clone(),
+                                            enable_window.clone(),
+                                            newest,
+                                            TOGGLE_GENERATION.load(Ordering::Acquire),
+                                            None,
+                                        );
+                                    }
                                     // A disabled extension never runs its service
                                     // worker, so the ready handshake would time out.
                                     // Pausing during load only needs the native
@@ -393,6 +506,18 @@ fn needs_convergence(applied: bool, desired: bool) -> bool {
     applied != desired
 }
 
+/// Whether the install path must defer its protection-ready handshake
+/// until a convergence `Enable` settles (audit D2): exactly when
+/// convergence runs toward enabled — the ready page cannot load while
+/// the extension is still disabled, and a failed early navigation would
+/// disarm the handler before protection lands. The paused direction
+/// never defers: the native layer is already paused, so connecting
+/// while the converge-down is in flight is safe. Pure so the decision
+/// is unit-testable without COM.
+fn install_handshake_defers(applied: bool, desired: bool) -> bool {
+    needs_convergence(applied, desired) && desired
+}
+
 /// Issue one follow-up `Enable(desired)` from a stale completion whose
 /// applied value disagrees with the newest intent (audit follow-up F2).
 /// Runs on the UI thread inside the stale completion handler, with the
@@ -405,12 +530,44 @@ fn needs_convergence(applied: bool, desired: bool) -> bool {
 /// on reality instead of the newest toggle's optimistic layers.
 /// The error sink is read fresh per attempt (see
 /// [`CURRENT_TOGGLE_ERROR`]), never captured from the stale toggle.
+///
+/// `on_settled` (audit D2) runs exactly once when this convergence chain
+/// reaches a terminal state — success (after the reload decision),
+/// async failure (after the rollback), or a synchronous `Enable` call
+/// failure (after the rollback). The install path uses it to defer the
+/// protection-ready handshake until convergence has physically landed
+/// instead of navigating to the ready page while the extension is still
+/// disabled. `None` for the toggle path, which needs no continuation.
+/// The callback must stay a plain continuation: it re-reads the intent
+/// atomics itself rather than trusting this call's captured values. It
+/// is deliberately not `Send`: the continuation captures the `!Send`
+/// `ICoreWebView2` core, and it only ever runs on the UI thread inside
+/// a convergence completion, so the cell is an `Rc<RefCell<…>>` — the
+/// same UI-thread-only primitive `wait_for_protection` uses for its
+/// handler token.
+///
+/// [`CURRENT_TOGGLE_ERROR`]
 fn converge_enable(
     extension: ICoreWebView2BrowserExtension,
     window: WebviewWindow,
     desired: bool,
     generation: u64,
+    on_settled: Option<Box<dyn FnOnce()>>,
 ) {
+    // Exactly-once settlement cell: every terminal branch drains it via
+    // `.take()` under the borrow, so success, failure, and synchronous-
+    // call failure each fire the continuation at most once across the
+    // chain (a re-convergence hands the cell to the next attempt instead
+    // of firing it here).
+    type SettledCell = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+    let settled: SettledCell = std::rc::Rc::new(std::cell::RefCell::new(on_settled));
+    let settled_on_success = std::rc::Rc::clone(&settled);
+    let settled_on_failure = std::rc::Rc::clone(&settled);
+    let fire_settled = |cell: &SettledCell| {
+        if let Some(callback) = cell.borrow_mut().take() {
+            callback();
+        }
+    };
     let converge_window = window.clone();
     let converge_extension = extension.clone();
     if let Err(err) = unsafe {
@@ -428,6 +585,7 @@ fn converge_enable(
                         );
                         invoke_current_toggle_error();
                     }
+                    fire_settled(&settled_on_failure);
                     return Ok(());
                 }
                 // This convergence Enable physically applied `desired`
@@ -440,12 +598,16 @@ fn converge_enable(
                 if needs_convergence(desired, newest) {
                     // A toggle landed during the flight changed the
                     // intent again: converge once more onto it rather
-                    // than leaving the stale value in place.
+                    // than leaving the stale value in place. Hand the
+                    // settlement cell to the next attempt — the chain
+                    // has not settled yet.
+                    let next_cell = settled_on_success.borrow_mut().take();
                     converge_enable(
                         converge_extension,
                         converge_window,
                         newest,
                         TOGGLE_GENERATION.load(Ordering::Acquire),
+                        next_cell,
                     );
                     return Ok(());
                 }
@@ -454,6 +616,7 @@ fn converge_enable(
                         log_error!("Reload after adblock toggle: {err}");
                     }
                 }
+                fire_settled(&settled_on_success);
                 Ok(())
             })),
         )
@@ -465,6 +628,7 @@ fn converge_enable(
             DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
             invoke_current_toggle_error();
         }
+        fire_settled(&settled);
     }
 }
 
@@ -703,6 +867,7 @@ where
                                                         newest,
                                                         TOGGLE_GENERATION
                                                             .load(Ordering::Acquire),
+                                                        None,
                                                     );
                                                 }
                                                 return Ok(());
@@ -862,6 +1027,23 @@ mod tests {
         assert!(!needs_convergence(false, false));
         assert!(needs_convergence(true, false));
         assert!(needs_convergence(false, true));
+    }
+
+    #[test]
+    fn install_handshake_defers_only_toward_enabled() {
+        // Audit D2: on the install-completion path, convergence toward
+        // enabled (resume during load) must defer the ready handshake
+        // until the converge `Enable` settles — navigating while the
+        // extension is still disabled can fail and disarm the handler
+        // before protection lands. Convergence toward paused never
+        // defers: connecting while the converge-down is in flight is
+        // safe. Pins the deferral predicate itself (the COM plumbing
+        // around it is not unit-testable).
+        use super::install_handshake_defers;
+        assert!(install_handshake_defers(false, true));
+        assert!(!install_handshake_defers(true, false));
+        assert!(!install_handshake_defers(true, true));
+        assert!(!install_handshake_defers(false, false));
     }
 
     #[test]
