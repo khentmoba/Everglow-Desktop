@@ -758,15 +758,13 @@ try {
   assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
   // Audit follow-up (b4d87d0 / 52a9da1 / 69986bc / 9b1b4a6 / 31133cd /
-  // 535dbca / dafd2f8 / 44ad592 / 3f5a9f9): the writes land on disk, but
-  // the close-time `save_layout` re-read reverted `alwaysShowTitlebar`
-  // to true. `toggle` and `save_layout` both snapshot-then-write under
-  // the same `write_lock`, so their struct-level ordering is safe; the
-  // remaining hypothesis was the atomic rename itself —
-  // `write_bytes_atomic` shared one `.tmp` path across writers, and a
-  // distressed runner could leave a stale temp file whose rename landed
-  // after the toggle's. Temp paths are unique per write now (F2 fix in
-  // blocker.rs); the after-close read below remains the bracket.
+  // 535dbca / dafd2f8 / 44ad592 / 3f5a9f9 / 121eeb9): the writes land on
+  // disk, but the close-time `save_layout` re-read reverted
+  // `alwaysShowTitlebar` to true. `toggle` and `save_layout` both
+  // snapshot-then-write under the same `write_lock`, so their struct-level
+  // ordering is safe; the atomic-rename hypothesis (shared `.tmp` path)
+  // was fixed with unique per-write temps in blocker.rs, and the bracket
+  // below remains as the discriminator if it recurs.
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).rememberLayout === false), 'Layout preference must persist before relaunch');
   await setting('titlebar');
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === false), 'Title-bar preference must persist before relaunch');
