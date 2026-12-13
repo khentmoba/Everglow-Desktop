@@ -1507,6 +1507,7 @@ mod tests {
         // hostname — `ad.doubleclick.net.` must block like the undotted
         // spelling, mirroring the uppercase-scheme regression test above.
         let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        wait_for_engine(&b);
         assert!(b.blocks("https://ad.doubleclick.net./ad.js", HOME, "script"));
         assert!(b.blocks("http://ad.doubleclick.net./ad.js", HOME, "script"));
     }
