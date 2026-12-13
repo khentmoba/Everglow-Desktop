@@ -370,8 +370,29 @@ fn install_blocking(
                     return Ok(());
                 };
                 let mut success = BOOL::default();
-                if args.IsSuccess(&mut success).is_err() || !success.as_bool() {
-                    return Ok(());
+                match args.IsSuccess(&mut success) {
+                    Err(err) => {
+                        // Audit F4: a silent COM failure here froze document
+                        // classification for the session ($first-party/
+                        // $third-party rules misclassified on every request).
+                        // Throttle-log like the request/process-failed paths
+                        // so the failure is visible without log spam.
+                        static NAVIGATION_FAILURES: std::sync::OnceLock<
+                            std::sync::atomic::AtomicU64,
+                        > = OnceLock::new();
+                        let count = NAVIGATION_FAILURES
+                            .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        if should_log_request_failure(count) {
+                            log_error!(
+                                "NavigationCompleted IsSuccess failed (source unchanged, #{count}): {err}"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Ok(()) if !success.as_bool() => return Ok(()),
+                    Ok(()) => {}
                 }
                 let mut uri = PWSTR::null();
                 if let Err(err) = source_core.Source(&mut uri) {
