@@ -863,8 +863,12 @@ Section Uninstall
   ; files (`ubol/_metadata/generated_indexed_rulesets`); it is not a
   ; declared resource, so remove it recursively or the non-recursive
   ; `RMDir "$INSTDIR"` below leaves the install tree behind. No-op when
-  ; absent.
+  ; absent. (Audit R-3: `$INSTDIR\ubol` itself is likewise app-owned —
+  ; remove it recursively too so `$INSTDIR` can empty and be removed;
+  ; anything else a user dropped in the install dir root stays theirs
+  ; to keep.)
   RMDir /r "$INSTDIR\ubol\_metadata"
+  RmDir /r "$INSTDIR\ubol"
 
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"

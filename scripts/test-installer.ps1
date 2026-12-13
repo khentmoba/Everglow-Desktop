@@ -89,6 +89,21 @@ try {
   RunInstaller '/S /UPDATE' 1638
   Assert ((Get-ItemProperty $uninstallKey).DisplayVersion -eq '99.0.0') 'Downgrade is refused before changing registration'
   Assert ((Get-FileHash -LiteralPath (Join-Path $installDir 'everglow-desktop.exe')).Hash -eq $exeHash) 'Downgrade leaves installed files intact'
+
+  # Audit R-3: seed the runtime-generated extension cache tree the way a
+  # real first run would (WebView2 writes ubol/_metadata/generated_*),
+  # then uninstall for real and assert the install dir is fully gone —
+  # before the installer fix, the non-recursive ancestor RMDir failed on
+  # the non-empty dirs and left ubol/_metadata/… behind, which the old
+  # fixture masked by recursively removing the install dir itself.
+  $seededMetadata = Join-Path $installDir 'ubol\_metadata\generated_indexed_rulesets'
+  New-Item -ItemType Directory -Path $seededMetadata -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $seededMetadata 'seeded-cache.bin') -Value 'runtime cache'
+  $lastUninstall = Join-Path $installDir 'uninstall.exe'
+  $u = Start-Process -FilePath $lastUninstall -ArgumentList '/S' -WindowStyle Hidden -PassThru
+  if (-not $u.WaitForExit(120000)) { $u.Kill(); throw 'Production-path uninstall timed out' }
+  Assert ($u.ExitCode -eq 0) "Production-path uninstall exits 0 (actual $($u.ExitCode))"
+  Assert (-not (Test-Path -LiteralPath $installDir)) 'Uninstall removes the whole install dir including runtime-generated ubol/_metadata'
 } finally {
   # Every fixture path is fixed above; never touch the real Everglow installation.
   # Cleanup failure must warn, not throw: a throw here would mask the real

@@ -35,6 +35,14 @@ pub struct Preferences {
     pub always_on_top: bool,
     pub hardware_acceleration: bool,
     pub layout: Option<Layout>,
+    // Audit B-1: pausing adblock used to be session-only (in-memory
+    // atomics defaulted to enabled on every launch), while every other
+    // toggle in the same menu persisted immediately. A user who paused
+    // because a site was broken relaunched back to "protected" with no
+    // warning. Serde-default `true` keeps settings files written before
+    // this field existed loading as enabled (and `#{serde(default)}` on
+    // the struct + the manual Default below agree).
+    pub adblock_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -45,6 +53,7 @@ impl Default for Preferences {
             always_on_top: false,
             hardware_acceleration: true,
             layout: None,
+            adblock_enabled: true,
         }
     }
 }
@@ -55,6 +64,7 @@ pub enum Setting {
     Layout,
     AlwaysOnTop,
     HardwareAcceleration,
+    Adblock,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -234,6 +244,7 @@ impl DesktopState {
             Setting::HardwareAcceleration => {
                 next.hardware_acceleration = !next.hardware_acceleration;
             }
+            Setting::Adblock => next.adblock_enabled = !next.adblock_enabled,
         }
         self.write(&next)?;
         {
@@ -761,7 +772,14 @@ mod tests {
         assert!(!preferences.always_show_titlebar);
         assert!(!preferences.always_on_top);
         assert!(preferences.hardware_acceleration);
+        // Audit B-1: settings files written before `adblockEnabled`
+        // existed must load as enabled (the pre-field behavior), not
+        // paused — otherwise the first upgrade after the fix silently
+        // turns blocking off for every user.
+        assert!(preferences.adblock_enabled);
         assert!(serde_json::from_str::<Preferences>("{\"rememberLayout\":\"yes\"}").is_err());
+        let paused: Preferences = serde_json::from_str("{\"adblockEnabled\":false}").unwrap();
+        assert!(!paused.adblock_enabled);
     }
 
     #[test]
@@ -813,11 +831,16 @@ mod tests {
                 .unwrap()
                 .hardware_acceleration
         );
+        // Audit B-1: the adblock pause must persist like every other
+        // toggle (default enabled; one toggle pauses and survives a
+        // reload of the settings file — the relaunch case).
+        assert!(!state.toggle(Setting::Adblock).unwrap().adblock_enabled);
         let reloaded = DesktopState::load(path).preferences();
         assert!(reloaded.always_show_titlebar);
         assert!(!reloaded.remember_layout);
         assert!(reloaded.always_on_top);
         assert!(!reloaded.hardware_acceleration);
+        assert!(!reloaded.adblock_enabled);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -836,6 +859,11 @@ mod tests {
         let state = DesktopState::load(path);
         let before = state.preferences();
         assert!(state.toggle(Setting::Titlebar).is_err());
+        assert_eq!(state.preferences(), before);
+        // Audit B-1: the adblock toggle is fail-atomic the same way — a
+        // failed write must not flip the persisted pause state while the
+        // in-memory blocker layers claim the opposite.
+        assert!(state.toggle(Setting::Adblock).is_err());
         assert_eq!(state.preferences(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }

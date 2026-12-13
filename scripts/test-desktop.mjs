@@ -624,6 +624,14 @@ try {
   assert.equal((await evaluate("fetch('/desktop-ad-probe-fetch').then(r=>r.status)")), 204);
   results.push('Native menu pauses and restores BOTH blocking layers');
 
+  // Audit B-1 (review D1): the paused-relaunch proof lives just before
+  // the close bracket below, NOT here — a pause left in effect through
+  // this offline-recovery block would make the fetch below return the
+  // server's 200 instead of the asserted blocked 204 (see line 614),
+  // failing the suite deterministically. Everything between here and
+  // that bracket runs against the protected baseline this toggle just
+  // restored.
+
   await cdp('Network.enable');
   await cdp('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await cdp('Page.reload', { ignoreCache: true });
@@ -746,6 +754,19 @@ try {
   await clickControl('maximize');
   const maximizedBeforeClose = await untilNative(() => windowState().maximized, 5000);
   assert(maximizedBeforeClose, `Window maximized before close: ${JSON.stringify(windowState())}`);
+  // Audit B-1: pause adblock just before this close so the relaunch
+  // below proves the pause SURVIVES restart (persisted preference, like
+  // every other toggle in the same menu) — disk value, titlebar
+  // checkmark, and both blocking layers still open after relaunch,
+  // then resumed at the end of the bracket. Placed here (not beside the
+  // earlier pause/resume asserts) so the offline-recovery 204 above
+  // still runs against the protected baseline (review D1).
+  await movePointer('Top');
+  await toggle();
+  await movePointer('Content');
+  assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000), 'Paused before first close shows the ad');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === false), 'Adblock pause must persist before first close');
+  results.push('Adblock pause persists before first close');
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
@@ -785,6 +806,12 @@ try {
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
   await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
+  // Audit B-1 bracket: the close-time `save_layout` must not revert the
+  // persisted adblock pause either — it clones the in-memory
+  // preferences (which carry `adblockEnabled:false`) under `write_lock`,
+  // so a mismatch here would mean a genuinely new writer appeared.
+  const pausedAfterClose = () => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled;
+  assert(await until(() => pausedAfterClose() === false), `Adblock pause survives close: ${JSON.stringify(pausedAfterClose())}`);
   // Bracket (see the pre-toggle note above): disk must still hold the
   // layout-off / titlebar-on values after close. The close-time
   // `save_layout` cannot revert them — with `rememberLayout=false` it
@@ -802,6 +829,13 @@ try {
   assert.equal(windowState().maximized, false, 'Disabling remembered layout skips saved maximized state');
   assert.equal(windowState().width, defaultBounds.width);
   assert.equal(windowState().height, defaultBounds.height);
+  // Audit B-1: still paused after the relaunch — both layers open and
+  // the titlebar checkmark unchecked (the mount-time `state` sync carries
+  // the seeded blocker atomic; poll like the titlebar assert below).
+  assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000), 'Relaunch while paused keeps blocking open');
+  assert.equal((await evaluate("fetch('/desktop-ad-probe-fetch').then(r=>r.status)")), 200, 'Relaunch while paused fetches unblocked');
+  const pausedChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]').getAttribute('aria-checked')");
+  assert(await until(async () => (await pausedChecked()) === 'false', 15000), 'Relaunch while paused shows an unchecked adblock item');
   // Poll like lines 333-342: the mount-time `state` sync is async, and on a
   // loaded runner the checkbox still holds its HTML default when this ran
   // immediately. The dump is the discriminator for the failure class:
@@ -821,6 +855,14 @@ try {
   }
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true);
+  // Audit B-1: resume protection for the rest of the run so the suite
+  // ends in the protected baseline it started in.
+  await movePointer('Top');
+  await toggle();
+  await movePointer('Content');
+  assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display === 'none'"), 15000), 'Resumed blocking hides the ad again');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === true), 'Adblock resume persists before final close');
+  results.push('Relaunch while paused stays paused; resume re-enables both layers');
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
