@@ -2879,7 +2879,7 @@ mod tests {
             std::env::temp_dir().join(format!("everglow-refresh-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cache = dir.join("adblock-lists.txt");
-        let blocker = Blocker::new(&cache, false);
+        let blocker = Blocker::new(&cache, false, true);
         let updated = engine_from_lines("[Adblock Plus 2.0]\n||new.example^\n".lines());
         let result = apply_refresh(
             &blocker,
