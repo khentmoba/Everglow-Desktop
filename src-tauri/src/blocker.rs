@@ -1624,7 +1624,7 @@ mod tests {
         // admit only http/https, so the `websocket` request-kind
         // mapping was unreachable and tracker sockets bypassed native
         // inspection entirely. Case-insensitivity must hold here too.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         assert!(b.should_inspect("ws://tracker.example/stream").is_some());
         assert!(b.should_inspect("wss://tracker.example/stream").is_some());
         assert!(b.should_inspect("WSS://tracker.example/stream").is_some());
@@ -1636,7 +1636,7 @@ mod tests {
         // must decide on the request. `Request::preparsed` forces
         // `RequestType::Websocket` for ws/wss schemes, so a generic
         // host rule blocks the handshake like any other request.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         assert!(b.blocks("wss://ad.doubleclick.net/socket", HOME, "websocket"));
         assert!(b.blocks("ws://ad.doubleclick.net/socket", HOME, "websocket"));
