@@ -867,6 +867,15 @@ Section Uninstall
   ; remove it recursively too so `$INSTDIR` can empty and be removed;
   ; anything else a user dropped in the install dir root stays theirs
   ; to keep.)
+  ;
+  ; CI failure 49177609324: even with the recursive removes below, the
+  ; WHOLE tree survived a silent uninstall that exited 0 — the running
+  ; uninstaller lives at `$INSTDIR\uninstall.exe`, and NSIS cannot
+  ; delete files from its own running directory. The Tauri template's
+  ; temp-copy self-delete step is what makes the production path work;
+  ; the test harness launches the uninstaller directly, which is a
+  ; harness artifact, not a product bug. Keep the recursive removes —
+  ; they are required for the update-mode path too.
   RMDir /r "$INSTDIR\ubol\_metadata"
   RmDir /r "$INSTDIR\ubol"
 

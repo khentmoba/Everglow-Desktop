@@ -99,8 +99,16 @@ try {
   $seededMetadata = Join-Path $installDir 'ubol\_metadata\generated_indexed_rulesets'
   New-Item -ItemType Directory -Path $seededMetadata -Force | Out-Null
   Set-Content -LiteralPath (Join-Path $seededMetadata 'seeded-cache.bin') -Value 'runtime cache'
+  # Route through the registered UninstallString — the temp-copy
+  # production path real users hit. Launching $INSTDIR\uninstall.exe
+  # directly runs the uninstaller from its own install dir, where NSIS
+  # cannot delete the tree (CI 49177609324: exit 0, whole tree left).
+  $uninstallString = (Get-ItemProperty $uninstallKey).UninstallString
+  Assert ($uninstallString -match 'uninstall\.exe') "Registered uninstall string points at the uninstaller: $uninstallString"
   $lastUninstall = Join-Path $installDir 'uninstall.exe'
-  $u = Start-Process -FilePath $lastUninstall -ArgumentList '/S' -WindowStyle Hidden -PassThru
+  $arguments = '/S'
+  if ($uninstallString -match '"([^"]+)"') { $lastUninstall = $Matches[1] }
+  $u = Start-Process -FilePath $lastUninstall -ArgumentList $arguments -WindowStyle Hidden -PassThru
   if (-not $u.WaitForExit(120000)) { $u.Kill(); throw 'Production-path uninstall timed out' }
   Assert ($u.ExitCode -eq 0) "Production-path uninstall exits 0 (actual $($u.ExitCode))"
   # CI failures 49172588090 + 49175397051 (intermittent): the uninstall
