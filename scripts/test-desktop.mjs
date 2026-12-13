@@ -773,7 +773,11 @@ try {
   assert.equal(windowState().maximized, false, 'Disabling remembered layout skips saved maximized state');
   assert.equal(windowState().width, defaultBounds.width);
   assert.equal(windowState().height, defaultBounds.height);
-  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked"), true, 'Title bar preference persists across relaunch');
+  // Poll like lines 333-342: the mount-time `state` sync is async, and on a
+  // loaded runner the checkbox still holds its HTML default when this ran
+  // immediately (the 82fa65c native failure here was a race, not a lost
+  // preference — the JSON assertions above passed on the same run).
+  assert(await until(() => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked")), 'Title bar preference persists across relaunch');
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true);
   await clickControl('close');
