@@ -6,6 +6,11 @@
 //! XSS'd first-party script: destructive actions (`update:install`,
 //! `close`) are rate-limited exactly like external-link handoffs, so a
 //! runaway script cannot spam installs, restarts, or browser launches.
+//! Settings toggles carry their own (tighter) cooldown (audit follow-up
+//! F3): each toggle fsyncs the settings file, so an unbounded message
+//! loop would pile up blocking-pool tasks behind the write lock. `state`
+//! syncs are deliberately unthrottled — the mount-time sync is the only
+//! source of persisted prefs for the titlebar checkboxes.
 //! The origin gate itself is exact-match (see `origins`) and is the real
 //! boundary; everything else here is damage control.
 use crate::{
@@ -160,6 +165,56 @@ fn is_destructive(msg: &str) -> bool {
     matches!(
         msg,
         "everglow-window:update:install" | "everglow-window:close" | "everglow-window:menu:close"
+    )
+}
+
+/// Audit follow-up F3: settings toggles carry a cooldown. The 750 ms
+/// destructive cooldown cannot gate them: the frontend fires settings on
+/// `change` events, so a shared slot would drop legitimate flows that
+/// arrive inside a destructive action's window. Bind the spam case, which
+/// is a tight message loop at sub-millisecond spacing, not human-paced
+/// clicks: a 2 ms window still caps the fsync flood at ~500/s while never
+/// dropping a real interaction (even a synthetic CDP click followed
+/// immediately by another).
+///
+/// `state` syncs are deliberately NOT throttled here. The mount-time sync
+/// is load-bearing: it is the only source of persisted preferences for
+/// the titlebar checkboxes, and dropping it (even a 1 ms race against a
+/// second sync on a loaded runner) leaves the HTML default in place
+/// until the next sync — the line-750 native-suite failure. A `state`
+/// message carries no fsync and no side effect beyond one JSON build +
+/// eval, so the flood it invites is bounded by the UI thread itself;
+/// the settings fsync flood needed the gate, the sync does not.
+const SETTINGS_COOLDOWN: Duration = Duration::from_millis(2);
+static LAST_SETTINGS_TOGGLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn claim_settings_slot() -> bool {
+    claim_cooldown_slot_at(
+        LAST_SETTINGS_TOGGLE.get_or_init(|| Mutex::new(None)),
+        Instant::now(),
+        SETTINGS_COOLDOWN,
+    )
+}
+
+fn claim_cooldown_slot_at(last: &Mutex<Option<Instant>>, now: Instant, cooldown: Duration) -> bool {
+    let mut last = last.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < cooldown) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Whether a message is a settings toggle (audit follow-up F3): the four
+/// IPC spellings that reach `DesktopState::toggle` and its fsync write.
+/// Pure so the classification is unit-testable without the COM handler.
+fn is_settings_toggle(msg: &str) -> bool {
+    matches!(
+        msg,
+        "everglow-window:settings:titlebar"
+            | "everglow-window:settings:layout"
+            | "everglow-window:settings:always-on-top"
+            | "everglow-window:settings:hardware-acceleration"
     )
 }
 
@@ -405,6 +460,17 @@ pub fn install(
                     }
                     return Ok(());
                 }
+                // Audit follow-up F3: bound the fsync-each settings toggles
+                // (per-kind slot, so a legitimate flow right after a
+                // destructive action is never dropped). The window is
+                // milliseconds-tight on purpose (see SETTINGS_COOLDOWN) —
+                // it caps a tight spam loop, never a human or synthetic
+                // click sequence. `state` syncs stay unthrottled: the
+                // mount-time sync is the only source of persisted prefs
+                // for the titlebar checkboxes (see SETTINGS_COOLDOWN).
+                if is_settings_toggle(&msg) && !claim_settings_slot() {
+                    return Ok(());
+                }
                 let result = match msg.as_str() {
                     "everglow-window:drag" => window.start_dragging(),
                     "everglow-window:state" => sync_window(&window),
@@ -593,7 +659,10 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_destructive_slot_at, is_destructive, next_zoom, script, trusted};
+    use super::{
+        claim_cooldown_slot_at, claim_destructive_slot_at, is_destructive, is_settings_toggle,
+        next_zoom, script, trusted, SETTINGS_COOLDOWN,
+    };
     use std::{
         sync::Mutex,
         time::{Duration, Instant},
@@ -669,5 +738,48 @@ mod tests {
         assert!(!is_destructive(
             "everglow-window:external:https://example.test/"
         ));
+    }
+
+    #[test]
+    fn settings_toggles_have_their_own_cooldown() {
+        // Audit follow-up F3: the settings cooldown binds the fsync flood
+        // without gating `state` syncs (deliberately unthrottled — see
+        // SETTINGS_COOLDOWN) or starving the destructive slot. Boundary
+        // behaviour mirrors the F10 test.
+        let settings_last = Mutex::new(None);
+        let now = Instant::now();
+        assert!(claim_cooldown_slot_at(
+            &settings_last,
+            now,
+            SETTINGS_COOLDOWN
+        ));
+        assert!(!claim_cooldown_slot_at(
+            &settings_last,
+            now,
+            SETTINGS_COOLDOWN
+        ));
+        assert!(!claim_cooldown_slot_at(
+            &settings_last,
+            now + SETTINGS_COOLDOWN / 2,
+            SETTINGS_COOLDOWN
+        ));
+        assert!(claim_cooldown_slot_at(
+            &settings_last,
+            now + SETTINGS_COOLDOWN,
+            SETTINGS_COOLDOWN
+        ));
+        // Classification: exactly the four fsync-backed toggle spellings.
+        for toggle in [
+            "everglow-window:settings:titlebar",
+            "everglow-window:settings:layout",
+            "everglow-window:settings:always-on-top",
+            "everglow-window:settings:hardware-acceleration",
+        ] {
+            assert!(is_settings_toggle(toggle), "{toggle}");
+        }
+        assert!(!is_settings_toggle("everglow-window:settings:clear-cache"));
+        assert!(!is_settings_toggle("everglow-window:settings:open-logs"));
+        assert!(!is_settings_toggle("everglow-window:state"));
+        assert!(!is_settings_toggle("everglow-window:close"));
     }
 }

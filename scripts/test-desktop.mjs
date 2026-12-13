@@ -466,12 +466,18 @@ try {
   // proves only the in-page path toggles (the native item carries no
   // accelerator — see everglow_menu — so no second handler exists on the
   // physical keyboard path either).
-  const adblockChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]').getAttribute('aria-checked')");
+  const adblockChecked = () => evaluate("document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked')");
   await movePointer('Top');
+  // Null-safe read above plus a deadline poll here: on a distressed runner
+  // the host can be momentarily absent (reload in flight), which used to
+  // crash the suite with "Cannot read properties of null (reading
+  // 'shadowRoot')" instead of waiting for the mount to settle.
+  assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must mount before the adblock shortcut check');
   const beforeShortcut = await adblockChecked();
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
   await delay(400);
+  assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must still be mounted after the adblock shortcut');
   const afterShortcut = await adblockChecked();
   assert.notEqual(afterShortcut, beforeShortcut, 'Ctrl+Shift+B toggles adblock exactly once');
   // Restore the pre-test state: later sections assert the checkmark is
@@ -479,6 +485,7 @@ try {
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'B', code: 'KeyB', modifiers: 10 });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'B', code: 'KeyB', modifiers: 10 });
   await delay(400);
+  assert(await until(async () => (await adblockChecked()) !== undefined, 10000), 'Title bar must still be mounted after restoring the adblock state');
   assert.equal(await adblockChecked(), beforeShortcut, 'Second Ctrl+Shift+B restores the pre-test adblock state');
   await delay(300);
   results.push('Ctrl+Shift+B toggles adblock exactly once and restores state');
@@ -757,13 +764,31 @@ try {
   };
   assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
+  // Audit follow-up: this toggles the title bar back ON (line 339 turned
+  // it on, line 377 turned it off), and the relaunch below expects the
+  // pinned preference to survive — so the disk asserts compare against
+  // the post-toggle value (`true`). They previously compared against the
+  // pre-toggle value (`false`): the line-773 poll passed vacuously before
+  // the click landed, and the line-790 after-close assert could never
+  // pass, which is exactly the false "close-time revert" signature every
+  // run from b4d87d0 through 032f3c5 dumped.
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).rememberLayout === false), 'Layout preference must persist before relaunch');
   await setting('titlebar');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === true), 'Title-bar preference must persist before relaunch');
   await delay(100);
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
   await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
+  // Bracket (see the pre-toggle note above): disk must still hold the
+  // layout-off / titlebar-on values after close. The close-time
+  // `save_layout` cannot revert them — with `rememberLayout=false` it
+  // early-returns without writing — and `toggle`/`save_layout` serialize
+  // under `write_lock` with unique per-write temps, so a mismatch here
+  // would mean a genuinely new writer appeared.
+  const afterClose = () => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8'));
+  assert(await until(() => { const v = afterClose(); return v.rememberLayout === false && v.alwaysShowTitlebar === true; }, 15000), `Preferences after close: ${JSON.stringify(afterClose())}`);
   await waitForDebuggerExit();
   child = await launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
@@ -773,7 +798,23 @@ try {
   assert.equal(windowState().maximized, false, 'Disabling remembered layout skips saved maximized state');
   assert.equal(windowState().width, defaultBounds.width);
   assert.equal(windowState().height, defaultBounds.height);
-  assert.equal(await evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked"), true, 'Title bar preference persists across relaunch');
+  // Poll like lines 333-342: the mount-time `state` sync is async, and on a
+  // loaded runner the checkbox still holds its HTML default when this ran
+  // immediately. The dump is the discriminator for the failure class:
+  // `persisted: true` with `titlebar: false` means the sync never landed
+  // (runner-side message loss), while `persisted: false` means the
+  // preference itself was lost — the 156e913 dump showed the latter, so
+  // the settings toggles at 752-753 below are now asserted on disk before
+  // the close, which pinpoints which write was lost.
+  const titlebarChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[name=titlebar]').checked");
+  if (!await until(titlebarChecked, 15000)) {
+    await evaluate("window.chrome.webview.postMessage('everglow-window:state'); true").catch(() => {});
+    if (!await until(titlebarChecked, 15000)) {
+      let diagnostic = 'unavailable';
+      try { diagnostic = { ...(await evaluate("({href: location.href, readyState: document.readyState, titlebar: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=titlebar]')?.checked, layout: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[name=layout]')?.checked, pinned: document.querySelector('everglow-titlebar')?.hasAttribute('open')})")), persisted: JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).alwaysShowTitlebar }; } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+      assert.fail(`Title bar preference persists across relaunch (state: ${JSON.stringify(diagnostic)})`);
+    }
+  }
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true);
   await clickControl('close');

@@ -13,12 +13,23 @@
 // assets; never-bundle `_metadata/` (runtime-generated, gitignored).
 // Audit D2/D7: this script counts disk files, not shipped resources —
 // tauri.conf.json's `resources` allowlist decides what reaches the
-// installer, so a `--check` pass cannot prove the shipped tree is complete
-// (the allowlist must keep the 8 root HTML pages). The retained
+// installer, so the budget check alone cannot prove the shipped tree is
+// complete (the allowlist must keep the 8 root HTML pages). The retained
 // `rulesets/regex/` + `rulesets/scripting/scriptlet/` trees are inert for
 // disabled ids (scripting-manager fetches only enabled ids) and are kept
 // intentionally rather than enumerated per-file.
-import { existsSync, readdirSync, statSync } from 'node:fs';
+//
+// Audit follow-up F1: `--check` also verifies that allowlist, so a
+// re-vendor adding/renaming a manifest-referenced file fails CI instead of
+// shipping an installer whose extension cannot load. The check is rooted in
+// `manifest.json` references (declarativeNetRequest rule paths, background
+// service worker, popup/options pages, icons, managed schema,
+// web_accessible_resources), plus every `js/`/`css/`/`img/` file — they are
+// fetched by the background script by path, so one missing file breaks the
+// extension the same way. Only `_locales/en|en_GB` and the
+// `rulesets/regex`/`scripting/scriptlet` trees keep their directory-glob
+// coverage (en locale is load-critical; regional trees are inert).
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
 // Budget measured on the pruned bundle (defaults only — audit F4):
@@ -73,6 +84,138 @@ if (process.argv.includes('--json')) {
   }
 }
 
+// Audit follow-up F1: manifest-rooted coverage of the tauri.conf.json
+// `resources` allowlist. Every path the manifest references (plus every
+// js/css/img file the background fetches by path) must resolve through the
+// allowlist to a file that exists on disk — otherwise the shipped tree is
+// incomplete even when the budget above passes. Directory globs expand
+// against the paths actually on disk (the same set `files` holds), so the
+// check is exact, not an approximation of Tauri's glob semantics. The one
+// simplification: `*` matches a single path segment only, never spanning
+// `/`, which is the shape every glob here takes.
+function expandPattern(pattern, corpus) {
+  const segments = pattern.split('/');
+  const matchFrom = (pathSegments, pi) => {
+    if (pi === segments.length) return pathSegments.length === 0;
+    const head = segments[pi];
+    if (pi === segments.length - 1 && head === '**') return true;
+    if (head === '**') {
+      for (let skip = 0; skip <= pathSegments.length; skip++) {
+        if (matchFrom(pathSegments.slice(skip), pi + 1)) return true;
+      }
+      return false;
+    }
+    if (pathSegments.length === 0) return false;
+    if (!head.includes('*')) return head === pathSegments[0] && matchFrom(pathSegments.slice(1), pi + 1);
+    const regex = new RegExp('^' + head.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*') + '$');
+    return regex.test(pathSegments[0]) && matchFrom(pathSegments.slice(1), pi + 1);
+  };
+  return corpus.filter(path => matchFrom(path.split('/'), 0));
+}
+
+function manifestRequiredFiles() {
+  const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
+  const required = new Set();
+  const add = path => {
+    if (typeof path === 'string' && path) required.add(path.replace(/^\//, ''));
+  };
+  for (const rule of manifest.declarative_net_request?.rule_resources ?? []) add(rule.path);
+  add(manifest.background?.service_worker);
+  add(manifest.action?.default_popup);
+  add(manifest.options_page);
+  add(manifest.storage?.managed_schema);
+  for (const icon of Object.values(manifest.icons ?? {})) add(icon);
+  for (const icon of Object.values(manifest.action?.default_icon ?? {})) add(icon);
+  for (const entry of manifest.web_accessible_resources ?? []) {
+    for (const resource of entry.resources ?? []) add(resource);
+  }
+  // Runtime-fetched asset trees (review D3): the background loads these by
+  // path, so a missing file under them breaks the extension exactly like a
+  // missing manifest path. `lib/` is imported by `js/` by relative path
+  // (e.g. `js/static-filtering-parser.js` -> `../lib/csstree/css-tree.js`),
+  // so it is load-critical too. `desktop-ready.html`/`desktop-ready.js` are
+  // not manifest-referenced either, but the Rust protection handshake
+  // navigates to them (`extension.rs` wait_for_protection), so they are
+  // required as well.
+  add('desktop-ready.html');
+  add('desktop-ready.js');
+  for (const file of files) {
+    const [top] = file.path.split(sep);
+    if (top === 'js' || top === 'css' || top === 'img' || top === 'lib') required.add(file.path.split(sep).join('/'));
+  }
+  return [...required];
+}
+
+function checkManifestCoverage() {
+  const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+  const resources = config.bundle?.resources ?? {};
+  const corpus = files.map(file => file.path.split(sep).join('/'));
+  const shipped = new Set();
+  // Extension-relative form: drop the `ubol/` tree prefix and trailing `/`.
+  const stripTree = path => path.replace(/^ubol\//, '').replace(/\/$/, '');
+  // Bundler semantics (tauri-utils `resources.rs`, `resource_from_path`):
+  // a directory source preserves the tail under the destination; a glob
+  // source lands by basename under the destination; a LITERAL FILE source
+  // treats the destination as the COMPLETE target path — the bundler does
+  // NOT append the basename. (Its own source TODO calls the directory form
+  // a confusing special case: `{ "README.md": "./folder/" }` copies to
+  // `$RESOURCE/folder`, not `$RESOURCE/folder/README.md`.) Modeling literal
+  // destinations as directories masked a real defect: six `rulesets/main/*`
+  // entries all targeted `ubol/rulesets/main/`, so NSIS placed one file
+  // named `main` and the other five never shipped. Track collisions: two
+  // entries landing on one target is the defect class, not coverage luck.
+  const collisions = [];
+  const addShipped = (target, source) => {
+    if (shipped.has(target)) collisions.push(`${target} (from ${source})`);
+    shipped.add(target);
+  };
+  for (const [source, destination] of Object.entries(resources)) {
+    // Keys are relative to src-tauri/: `../vendor/ubol/...` -> `...`
+    // relative to vendor/ubol (the corpus root).
+    const src = source.replace(/^\.\.\//, '').replace(/^vendor\/ubol\//, '');
+    const rawDest = destination ?? '';
+    const dest = stripTree(rawDest);
+    if (src.endsWith('/')) {
+      // Directory entry: every file below it ships, tail preserved
+      // (`js/` -> `ubol/js/` keeps `js/<tail>`).
+      for (const path of corpus) {
+        if (path.startsWith(src)) {
+          const tail = path.slice(src.length);
+          addShipped(dest ? `${dest}/${tail}` : tail, src);
+        }
+      }
+    } else if (src.includes('*')) {
+      // Glob into a directory destination (`rulesets/*.json` ->
+      // `ubol/rulesets/`): matched files land flat by basename.
+      for (const matched of expandPattern(src, corpus)) {
+        const tail = matched.split('/').pop();
+        addShipped(dest ? `${dest}/${tail}` : tail, src);
+      }
+    } else if (corpus.includes(src)) {
+      // Literal file: the destination IS the target path. A trailing `/`
+      // makes every sibling collide on one path — fail loudly below.
+      addShipped(dest, src);
+    }
+  }
+  if (collisions.length > 0) {
+    console.error(
+      `Bundled extension resources collide on the same bundle target (audit F1): ${collisions.join(', ')}. ` +
+        'Tauri copies a literal-file resource to its destination verbatim (no basename appended), so each literal entry needs its full target path in tauri.conf.json.'
+    );
+    process.exit(1);
+  }
+  const required = manifestRequiredFiles();
+  const missing = required.filter(path => !shipped.has(path));
+  if (missing.length > 0) {
+    console.error(
+      `Bundled extension resources are not covered by tauri.conf.json (audit F1): ${missing.join(', ')}. ` +
+        'Add them to the `resources` allowlist in src-tauri/tauri.conf.json with the vendoring change.'
+    );
+    process.exit(1);
+  }
+  console.log(`Bundle resources cover all ${required.length} manifest-required files.`);
+}
+
 if (process.argv.includes('--check')) {
   // Review D2: the gitignored, runtime-generated
   // `_metadata/generated_indexed_rulesets` is not shipped (regenerated on
@@ -92,4 +235,5 @@ if (process.argv.includes('--check')) {
     process.exit(1);
   }
   console.log(`Bundle within budget: ${shipped.length} files, ${mb(shippedBytes)} MB.`);
+  checkManifestCoverage();
 }

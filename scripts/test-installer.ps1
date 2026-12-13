@@ -29,6 +29,42 @@ try {
   Assert ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $version) 'Fresh installation registers the version'
   Assert (Test-Path (Join-Path $installDir 'everglow-desktop.exe')) 'Fresh installation copies the app'
   Assert (Test-Path $shortcut) 'Fresh installation creates the Start menu shortcut'
+  # Audit follow-up F1: the installed resource tree, not just the exe. The
+  # release binary loads the extension from resource_dir()/ubol — the path
+  # the debug/E2E suite never exercises — so assert the tree the installer
+  # actually placed matches the vendored tree (excluding the
+  # runtime-generated `_metadata/` cache, which regenerates on first run).
+  $installedUbol = Join-Path $installDir 'ubol'
+  Assert (Test-Path (Join-Path $installedUbol 'manifest.json')) 'Fresh installation ships the bundled extension manifest'
+  # FullName comparisons are exact on the CI runner (case included, via
+  # .NET string equality), so both sides go through the same normalization:
+  # path made relative to its root, separators unified, lowercased.
+  $toRelative = {
+    param([string]$full, [string]$root)
+    $prefix = $root.TrimEnd('\') + '\'
+    if ($full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+      $full.Substring($prefix.Length).Replace('\', '/').ToLowerInvariant()
+    } else {
+      $full.Replace('\', '/').ToLowerInvariant()
+    }
+  }
+  # Resolve-Path first (review D2): Join-Path keeps a literal ..\ segment
+  # whose length does not match Get-ChildItem's normalized FullNames, which
+  # garbled the old Substring arithmetic and defeated the _metadata
+  # exclusion. Expected = shipped set, not every vendor file: LICENSE.txt
+  # and README.md at the vendored root have no tauri.conf.json resources
+  # entry and never ship, and _metadata/ is runtime-generated.
+  $vendorUbol = (Resolve-Path (Join-Path $PSScriptRoot '..\vendor\ubol')).Path
+  $installedRoot = (Resolve-Path $installedUbol).Path
+  $expected = @(Get-ChildItem -LiteralPath $vendorUbol -Recurse -File |
+    Where-Object { $_.FullName -notmatch [regex]::Escape((Join-Path $vendorUbol '_metadata')) } |
+    Where-Object { $_.FullName -notin @((Join-Path $vendorUbol 'LICENSE.txt'), (Join-Path $vendorUbol 'README.md')) } |
+    ForEach-Object { & $toRelative $_.FullName $vendorUbol })
+  $shippedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  Get-ChildItem -LiteralPath $installedRoot -Recurse -File |
+    ForEach-Object { [void]$shippedSet.Add((& $toRelative $_.FullName $installedRoot)) }
+  $missing = @($expected | Where-Object { -not $shippedSet.Contains($_) })
+  Assert ($missing.Count -eq 0) "Fresh installation ships the complete bundled extension tree (missing: $($missing -join ', '))"
   $shortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
   New-Item -ItemType Directory -Path $dataDir | Out-Null
   $marker = Join-Path $dataDir 'fake-session.txt'
