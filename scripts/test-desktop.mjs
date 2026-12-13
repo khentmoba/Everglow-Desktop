@@ -757,37 +757,31 @@ try {
   };
   assert(await untilNative(boundsMatch, 5000), `Relaunch restores bounds: saved=${JSON.stringify(savedBounds)} last=${JSON.stringify(windowState())}`);
   await setting('layout');
-  // Audit follow-up (b4d87d0 / 52a9da1 / 69986bc / 9b1b4a6 / 31133cd /
-  // 535dbca / dafd2f8 / 44ad592 / 3f5a9f9 / 121eeb9 / b0c241a / 50b76fe /
-  // 37fbefa / c00a014 / 5da396b / 39fd00b / 5458ffe / cc0736b / 8e4f691 /
-  // c6d0352 / 876368b / 8edc6cf / c027104 / 81dfca1 / 8046f62 / bc9614a /
-  // 01d893a): the writes land on disk, but the close-time `save_layout`
-  // re-read reverted `alwaysShowTitlebar` to true. `toggle` and
-  // `save_layout` both snapshot-then-write under the same `write_lock`,
-  // so their struct-level ordering is safe; the atomic-rename hypothesis
-  // (shared `.tmp` path) was fixed with unique per-write temps in
-  // blocker.rs, and the bracket below remains as the discriminator if it
-  // recurs.
+  // Audit follow-up: this toggles the title bar back ON (line 339 turned
+  // it on, line 377 turned it off), and the relaunch below expects the
+  // pinned preference to survive — so the disk asserts compare against
+  // the post-toggle value (`true`). They previously compared against the
+  // pre-toggle value (`false`): the line-773 poll passed vacuously before
+  // the click landed, and the line-790 after-close assert could never
+  // pass, which is exactly the false "close-time revert" signature every
+  // run from b4d87d0 through 032f3c5 dumped.
   assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).rememberLayout === false), 'Layout preference must persist before relaunch');
   await setting('titlebar');
-  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === false), 'Title-bar preference must persist before relaunch');
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).alwaysShowTitlebar === true), 'Title-bar preference must persist before relaunch');
   await delay(100);
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
   await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
-  // Bracket the loss (b4d87d0 / 52a9da1 / 69986bc): if these are already
-  // wrong here, the close-time write path reverted them; if they are
-  // right, the loss is in the relaunch read. `toggle` and `save_layout`
-  // both snapshot-then-write under the same `write_lock`, so neither can
-  // revert the other in-process — the remaining writer is the atomic
-  // rename itself: `write_bytes_atomic` shares one `.tmp` path across
-  // writers, and a distressed runner can leave a stale temp file whose
-  // rename lands after the toggle's. Poll for the values to settle
-  // instead of reading once, so a late rename is observed, not assumed.
+  // Bracket (see the pre-toggle note above): disk must still hold the
+  // layout-off / titlebar-on values after close. The close-time
+  // `save_layout` cannot revert them — with `rememberLayout=false` it
+  // early-returns without writing — and `toggle`/`save_layout` serialize
+  // under `write_lock` with unique per-write temps, so a mismatch here
+  // would mean a genuinely new writer appeared.
   const afterClose = () => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8'));
-  assert(await until(() => { const v = afterClose(); return v.rememberLayout === false && v.alwaysShowTitlebar === false; }, 15000), `Preferences after close: ${JSON.stringify(afterClose())}`);
+  assert(await until(() => { const v = afterClose(); return v.rememberLayout === false && v.alwaysShowTitlebar === true; }, 15000), `Preferences after close: ${JSON.stringify(afterClose())}`);
   await waitForDebuggerExit();
   child = await launch();
   await connectTarget(await waitForTarget(t => t.url === `http://127.0.0.1:${port}/`));
