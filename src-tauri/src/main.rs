@@ -277,6 +277,29 @@ pub(crate) fn set_fullscreen(window: &tauri::WebviewWindow, fullscreen: bool) ->
 /// Document, `"csp_report"` → Csp, `"media"` → Media, unknown → Other).
 ///
 /// Audit M-1: `DOCUMENT` is the main-frame document context (there is no
+/// Which window a second-instance launch should raise. `"main"` is
+/// built hidden during setup, long before first ready, so it is only
+/// the right target once it has been shown at least once (`ready` — the
+/// startup state has recorded the handoff) or when no `"startup"`
+/// window remains — `connect()` resets the phase to `"loading"` on
+/// every (re)connect after the startup window was already closed at
+/// first ready, so during a reconnect `"main"` is the only window,
+/// ready or not. Before either exists there is nothing to raise. Pure
+/// so the decision is unit-testable without windows.
+fn second_instance_label(
+    main_exists: bool,
+    main_ready: bool,
+    startup_exists: bool,
+) -> Option<&'static str> {
+    if main_exists && (main_ready || !startup_exists) {
+        Some("main")
+    } else if startup_exists {
+        Some("startup")
+    } else {
+        None
+    }
+}
+
 /// subdocument constant in WebView2), so it must be `"document"` — the old
 /// `"subdocument"` mapping meant `$document`-scoped rules never fired on
 /// real documents while `$subdocument` rules could fire on the top page.
@@ -769,8 +792,13 @@ fn main() {
     let run_layout_generation = Arc::clone(&layout_generation);
     let builder = tauri::Builder::default()
     .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-        let label = if app.try_state::<startup::StartupState>().is_some_and(|state| state.is_ready()) { "main" } else { "startup" };
-        if let Some(window) = app.get_webview_window(label) {
+        let label = second_instance_label(
+            app.get_webview_window("main").is_some(),
+            app.try_state::<startup::StartupState>()
+                .is_some_and(|state| state.is_ready()),
+            app.get_webview_window("startup").is_some(),
+        );
+        if let Some(window) = label.and_then(|label| app.get_webview_window(label)) {
             // Audit L-2: a second launch that silently fails to raise the
             // window looks like a hang; log each failed step.
             if let Err(error) = window.unminimize() {
@@ -1156,7 +1184,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{request_kind, should_log_request_failure, with_referer_classification};
+    use super::{
+        request_kind, second_instance_label, should_log_request_failure,
+        with_referer_classification,
+    };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
@@ -1168,6 +1199,27 @@ mod tests {
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     };
+
+    #[test]
+    fn second_instance_label_prefers_the_visible_ready_window() {
+        // Audit follow-up: "main" exists hidden long before first
+        // ready, so a second launch during the initial load must raise
+        // the visible "startup" window, not the blank "main". Once
+        // ready (handoff recorded) "main" wins; during a reconnect the
+        // startup window is gone and "main" is the only target even
+        // though `connect()` reset the phase to "loading".
+        // (main_exists, main_ready, startup_exists)
+        assert_eq!(second_instance_label(true, false, true), Some("startup"));
+        assert_eq!(second_instance_label(true, true, true), Some("main"));
+        assert_eq!(second_instance_label(true, false, false), Some("main"));
+        assert_eq!(second_instance_label(true, true, false), Some("main"));
+        assert_eq!(second_instance_label(false, false, true), Some("startup"));
+        assert_eq!(second_instance_label(false, false, false), None);
+        // `main_ready` without an existing main window can never name
+        // "main" — and must not suppress the startup fallback either.
+        assert_eq!(second_instance_label(false, true, false), None);
+        assert_eq!(second_instance_label(false, true, true), Some("startup"));
+    }
 
     #[test]
     fn request_kind_maps_webview2_contexts_to_adblock_types() {

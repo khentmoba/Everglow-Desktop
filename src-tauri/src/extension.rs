@@ -10,6 +10,86 @@ type ToggleErrorSink = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 use tauri::{Manager, WebviewWindow};
 static EXTENSION_ID: OnceLock<String> = OnceLock::new();
 
+mod converge_trigger {
+    //! The `!Send` convergence-timeout callback, ferried to the watchdog
+    //! thread by raw pointer identity and only ever *invoked* on the main
+    //! thread. The wrapper owns the pointer and reclaims the box in
+    //! `Drop` — but only on the creating (main) thread: dropping the box
+    //! on the watchdog thread would decref the `Rc` settlement cell (and
+    //! drop its `!Send` continuation captures) off-thread, racing the
+    //! main thread's access. Off-thread drops instead `mem::forget` the
+    //! box, leaking the callback only on the already-degraded
+    //! hop-failure path rather than racing it.
+    //!
+    //! SAFETY (all uses in this module): the pointer comes from
+    //! `Box::into_raw` in [`TimeoutTrigger::new`], is only ever moved
+    //! — never dereferenced — between threads, and is reclaimed exactly
+    //! once here or forgotten (leaked) by `Drop` on a foreign thread.
+    //! `spawn_converge_watchdog` is only called from `converge_enable` on
+    //! the UI thread, and `run_on_main_thread` never runs the hop closure
+    //! concurrently with the caller's stack, so the callback's `Rc` cell
+    //! is only ever *touched* from the main thread, exactly as its other
+    //! drain sites already do.
+    use std::{ptr, thread::ThreadId};
+
+    /// Owning `Send` wrapper around the boxed `!Send` timeout callback.
+    /// `created_on` records the thread that built the box so `Drop` can
+    /// refuse to free it anywhere else (see the module docs).
+    pub(super) struct TimeoutTrigger {
+        ptr_: *mut Box<dyn FnOnce()>,
+        created_on: ThreadId,
+    }
+
+    // SAFETY: see the module docs — pointer moves only; the box is
+    // reclaimed exactly once (or leaked) and invoked only on its
+    // creating thread.
+    unsafe impl Send for TimeoutTrigger {}
+
+    impl TimeoutTrigger {
+        pub(super) fn new(boxed: Box<Box<dyn FnOnce()>>) -> Self {
+            TimeoutTrigger {
+                ptr_: Box::into_raw(boxed),
+                created_on: std::thread::current().id(),
+            }
+        }
+
+        /// Reclaim the boxed callback (main thread only — see the module
+        /// docs). A by-value method so the hop closure captures the whole
+        /// wrapper (`Send`), never the raw pointer field. Nulls the
+        /// field first so `Drop` cannot reclaim the box a second time.
+        pub(super) fn take_box(mut self) -> Box<Box<dyn FnOnce()>> {
+            // SAFETY: see the module docs; the watchdog thread never
+            // dereferences the pointer, this method only runs on the
+            // UI thread inside the hop.
+            let reclaimed = std::mem::replace(&mut self.ptr_, ptr::null_mut());
+            unsafe { Box::from_raw(reclaimed) }
+        }
+    }
+
+    impl Drop for TimeoutTrigger {
+        fn drop(&mut self) {
+            if self.ptr_.is_null() {
+                return;
+            }
+            if self.created_on != std::thread::current().id() {
+                // Off-thread drop (e.g. `run_on_main_thread` refused and
+                // discarded the hop closure on the watchdog thread):
+                // dropping the box here would decref the `Rc` settlement
+                // cell and, if last, drop the continuation's `!Send`
+                // captures off-thread — a data race against UI-thread
+                // access. Leak the box instead; this only happens on
+                // the already-degraded hop-failure path.
+                let _ = self.ptr_;
+                return;
+            }
+            let reclaimed = std::mem::replace(&mut self.ptr_, ptr::null_mut());
+            // SAFETY: see the module docs — created on this thread,
+            // reclaimed exactly once, here.
+            drop(unsafe { Box::from_raw(reclaimed) });
+        }
+    }
+}
+
 /// Whether `url` belongs to our bundled uBOL extension. The ID is recorded
 /// once when the extension finishes loading (before `Enable` and before the
 /// ready-page navigation), so navigation is restricted to exactly this
@@ -784,86 +864,107 @@ fn spawn_toggle_watchdog(window: WebviewWindow, generation: u64, error_cell: Tog
 /// on success) is never rolled back. `std::thread` like the toggle
 /// watchdog; a refused spawn degrades to no watchdog.
 ///
-/// `on_timeout` (audit D2 merge) runs on the UI thread inside the hop —
-/// after the generation re-check passes, before the sink fires — and
-/// drains the convergence chain's settlement cell exactly once, so the
-/// install-path continuation is not stranded by a dropped completion.
-/// The callback itself is `!Send` (`Rc` cell capturing the `!Send`
-/// continuation): only a plain `FnOnce()` *trigger* crosses to the
-/// watchdog thread, and the hop closure — built on the main thread —
-/// captures `on_timeout` directly. `run_on_main_thread` requires the
-/// closure `Send`, so the raw pointer travels in a `Send` wrapper and is
-/// reconstructed on the main thread; the trigger is only ever invoked
-/// from there.
+/// `on_timeout` (audit D2 merge) runs on the UI thread inside the hop,
+/// before the sink fires, and drains the convergence chain's settlement
+/// cell exactly once, so the install-path continuation is not stranded
+/// by a dropped completion. The callback itself is `!Send` (`Rc` cell
+/// capturing the `!Send` continuation): only a plain `FnOnce()` *trigger*
+/// crosses to the watchdog thread, and the hop closure — built on the
+/// main thread — captures `on_timeout` directly. `run_on_main_thread`
+/// requires the closure `Send`, so the raw pointer travels in a `Send`
+/// wrapper and is reconstructed on the main thread; the trigger is only
+/// ever invoked from there.
+///
+/// The hop happens regardless of the settlement claim (audit
+/// follow-up): a convergence whose completion was dropped must still
+/// drain its `Rc` settlement cell even when the toggle watchdog wins
+/// the claim first — otherwise the deferred install handshake hangs
+/// until the generic startup watchdog errors.
+/// [`converge_timeout_fires_sink`] decides whether the hop may also
+/// fire the current generation's error sink (the DESIRED restore is
+/// done claim-gated on the watchdog thread before the hop).
 fn spawn_converge_watchdog(
     window: WebviewWindow,
     generation: u64,
     on_timeout: impl FnOnce() + 'static,
 ) {
-    // SAFETY: the `Send` wrapper below only ever *reconstructs* this
-    // callback (by pointer identity) on the main thread inside the hop;
-    // the watchdog thread itself never invokes it. `spawn_converge_watchdog`
-    // is only called from `converge_enable` on the UI thread, and
-    // `run_on_main_thread` never runs the closure concurrently with the
-    // caller's stack — the callback's `Rc` cell is only ever touched from
-    // the main thread, exactly as its other drain sites already do.
-    struct TimeoutTrigger(*mut Box<dyn FnOnce()>);
-    unsafe impl Send for TimeoutTrigger {}
-    impl TimeoutTrigger {
-        /// Reclaim the boxed callback (main thread only — see the
-        /// `spawn_converge_watchdog` docs). A by-value method so the hop
-        /// closure captures the whole wrapper (`Send`), never the raw
-        /// pointer field.
-        fn take_box(self) -> Box<Box<dyn FnOnce()>> {
-            // SAFETY: pointer identity — `self.0` came from
-            // `Box::into_raw` above and is reclaimed exactly once, here,
-            // on the main thread. The watchdog thread never dereferences it.
-            unsafe { Box::from_raw(self.0) }
-        }
-    }
     let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(on_timeout) as Box<dyn FnOnce()>);
-    let trigger = TimeoutTrigger(Box::into_raw(boxed));
+    let trigger = converge_trigger::TimeoutTrigger::new(boxed);
     let watchdog_window = window.clone();
+    let trigger = Arc::new(Mutex::new(Some(trigger)));
     let spawn = std::thread::Builder::new()
         .name("everglow-converge-watchdog".into())
         .spawn(move || {
             std::thread::sleep(TOGGLE_WATCHDOG);
-            if claim_toggle_settlement(generation) {
+            let claimed = claim_toggle_settlement(generation);
+            if claimed {
                 log_error!(
                     "Toggle extension blocker: convergence timed out (reverting adblock state)"
                 );
                 DESIRED_ENABLED.store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
-                // Hop to the UI thread before invoking (audit follow-up):
-                // invoke_current_toggle_error fires the actions::run
-                // rollback callback, which every sibling invokes from a
-                // UI-thread completion handler. A failed hop means the
-                // window is gone — log it rather than firing off-thread.
-                // Re-check the generation inside the hop (audit follow-up
-                // N1): `invoke_current_toggle_error` drains *current*
-                // generation sink, so if a newer toggle landed after this
-                // claim, firing would consume the newer toggle's sink and
-                // roll its UI back — stand down instead.
-                if let Err(error) = watchdog_window.run_on_main_thread(move || {
-                    // Reclaim first (main thread, pointer identity — see
-                    // `TimeoutTrigger::take_box`): a generation mismatch
-                    // below then drops the box instead of leaking it, and
-                    // the callback never fires.
-                    let boxed = trigger.take_box();
-                    if TOGGLE_GENERATION.load(Ordering::Acquire) != generation + 1 {
-                        return;
-                    }
-                    (*boxed)();
-                    invoke_current_toggle_error();
-                }) {
-                    crate::diagnostics::log_eval_failure(
-                        "convergence watchdog callback hop",
-                        &error,
-                    );
-                }
+            }
+            // Hop to the UI thread regardless of the claim outcome:
+            // losing the claim must still reclaim the trigger and drain
+            // the settlement cell, or a dropped convergence completion
+            // strands the deferred install handshake (and leaks the
+            // boxed callback). [`converge_timeout_fires_sink`] gates the
+            // sink fire on a claim win (the restore above is already
+            // claim-gated), so a normally settled convergence is a
+            // no-op (the cell is already drained — `.take()`).
+            if let Err(error) = watchdog_window.run_on_main_thread(move || {
+                invoke_converge_timeout(trigger, generation, claimed);
+            }) {
+                crate::diagnostics::log_eval_failure("convergence watchdog callback hop", &error);
             }
         });
     if let Err(err) = spawn {
         log_error!("Spawn convergence watchdog thread: {err}");
+    }
+}
+
+/// Whether a convergence-timeout hop fires the current generation's
+/// error sink, decided by the settlement claim and the generation
+/// re-check (audit follow-up): only the claim winner owns the sink, and
+/// only while its claimed generation is still current — a newer toggle
+/// landing between the claim and the hop means the sink now belongs to
+/// the newer toggle, whose optimistic UI a stale fire would roll back
+/// (N1). The settlement-cell drain is *not* gated by this: it fires
+/// unconditionally (exactly-once via `.take()`, so a normally settled
+/// convergence is a no-op), matching the sibling completion branches,
+/// so a claim loser or a late-claimed hop never strands the deferred
+/// install handshake. Pure so the decision is unit-testable without COM.
+fn converge_timeout_fires_sink(claimed: bool, generation_now: u64, generation: u64) -> bool {
+    // A claim win advanced the generation to `generation + 1`; any
+    // other value means a newer toggle has since turned it.
+    claimed && generation_now == generation + 1
+}
+
+/// Main-thread half of the convergence watchdog hop: take the trigger
+/// out of the shared cell (exactly once), reclaim the boxed callback,
+/// always drain the settlement cell, and fire the current generation's
+/// error sink only when [`converge_timeout_fires_sink`] allows. (The
+/// DESIRED restore already happened on the watchdog thread, claim-gated
+/// there.) See [`converge_timeout_fires_sink`] for the N1 rationale.
+fn invoke_converge_timeout(
+    trigger: Arc<Mutex<Option<converge_trigger::TimeoutTrigger>>>,
+    generation: u64,
+    claimed: bool,
+) {
+    let Some(handle) = trigger
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    else {
+        return;
+    };
+    let boxed = converge_trigger::TimeoutTrigger::take_box(handle);
+    (*boxed)();
+    if converge_timeout_fires_sink(
+        claimed,
+        TOGGLE_GENERATION.load(Ordering::Acquire),
+        generation,
+    ) {
+        invoke_current_toggle_error();
     }
 }
 
@@ -1376,6 +1477,121 @@ mod tests {
         assert!(!install_handshake_defers(true, false));
         assert!(!install_handshake_defers(true, true));
         assert!(!install_handshake_defers(false, false));
+    }
+
+    #[test]
+    fn converge_timeout_fires_sink_gates_on_claim_and_generation() {
+        // Audit follow-up: only the settlement-claim winner fires the
+        // current generation's sink, and only while its claimed
+        // generation is still current — a claim loser must not consume
+        // the (newer) toggle's callback, and a newer toggle landing
+        // between the claim and the hop stands the stale fire down
+        // (N1). The cell drain itself is unconditional, so neither
+        // case can strand the deferred install handshake.
+        use super::converge_timeout_fires_sink;
+        assert!(
+            converge_timeout_fires_sink(true, 8, 7),
+            "claim winner, current"
+        );
+        assert!(
+            !converge_timeout_fires_sink(false, 8, 7),
+            "claim loser never fires"
+        );
+        assert!(
+            !converge_timeout_fires_sink(true, 9, 7),
+            "newer toggle turned the generation"
+        );
+        assert!(
+            !converge_timeout_fires_sink(true, 7, 7),
+            "generation not yet advanced"
+        );
+        assert!(
+            !converge_timeout_fires_sink(false, 9, 7),
+            "claim loser, newer generation"
+        );
+    }
+
+    #[test]
+    fn converge_timeout_drains_the_settlement_cell_exactly_once() {
+        // Audit follow-up (stranded handshake): drive the real hop
+        // (`invoke_converge_timeout`) with a real `TimeoutTrigger` cell,
+        // mirroring `converge_enable`'s watchdog closure (an `Rc`
+        // settlement cell drained via `.take()`). The boxed callback
+        // must fire exactly once whether this watchdog claimed the
+        // settlement or the toggle watchdog won it first; a second hop
+        // on the drained cell is a no-op. The sink side is gated by the
+        // claim+generation (see
+        // `converge_timeout_fires_sink_gates_on_claim_and_generation`),
+        // so neither case touches the current error sink. The +1000
+        // generation also keeps the winner case below from ever
+        // matching `generation + 1`, so it cannot fire a sibling test's
+        // registered sink under parallel execution.
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        type SettledCell = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+        let make_trigger = |cell: SettledCell| {
+            let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(move || {
+                if let Some(callback) = cell.borrow_mut().take() {
+                    callback();
+                }
+            }) as Box<dyn FnOnce()>);
+            Arc::new(Mutex::new(Some(
+                super::converge_trigger::TimeoutTrigger::new(boxed),
+            )))
+        };
+        let generation = super::TOGGLE_GENERATION.load(Ordering::Acquire) + 1000;
+
+        // Claim loser (toggle watchdog won): the deferred continuation
+        // still fires exactly once.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let cell: SettledCell = Rc::new(RefCell::new(Some(Box::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce()>)));
+        let trigger = make_trigger(Rc::clone(&cell));
+        super::invoke_converge_timeout(Arc::clone(&trigger), generation, false);
+        super::invoke_converge_timeout(trigger, generation, false);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "claim loser still drains exactly once"
+        );
+
+        // Claim winner: same drain (the sink fire is gated separately
+        // and is a no-op with an empty registry).
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_cb = Arc::clone(&hits2);
+        let cell2: SettledCell = Rc::new(RefCell::new(Some(Box::new(move || {
+            hits2_cb.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce()>)));
+        let trigger2 = make_trigger(cell2);
+        super::invoke_converge_timeout(trigger2, generation, true);
+        assert_eq!(
+            hits2.load(Ordering::SeqCst),
+            1,
+            "claim winner drains exactly once"
+        );
+
+        // Normally settled: the completion branch already drained the
+        // cell, so the hop drain is a no-op.
+        let hits3 = Arc::new(AtomicUsize::new(0));
+        let hits3_cb = Arc::clone(&hits3);
+        let cell3: SettledCell = Rc::new(RefCell::new(Some(Box::new(move || {
+            hits3_cb.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce()>)));
+        if let Some(callback) = cell3.borrow_mut().take() {
+            callback();
+        } // completion branch settles first
+        let trigger3 = make_trigger(cell3);
+        super::invoke_converge_timeout(trigger3, generation, true);
+        assert_eq!(
+            hits3.load(Ordering::SeqCst),
+            1,
+            "settled cell: no double-fire"
+        );
     }
 
     #[test]
