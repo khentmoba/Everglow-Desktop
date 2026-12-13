@@ -43,13 +43,17 @@ try {
   # Expected = shipped set, not every vendor file: LICENSE.txt and README.md
   # at the vendored root have no tauri.conf.json resources entry and never
   # ship, and _metadata/ is runtime-generated (regenerates on first run).
+  # Case-insensitive compare (Windows paths): Get-ChildItem preserves the
+  # authored casing on both sides today, but a case mismatch anywhere in
+  # the chain would false-fail the whole tree.
   $expected = @(Get-ChildItem -LiteralPath $vendorUbol -Recurse -File |
     Where-Object { $_.FullName -notmatch [regex]::Escape((Join-Path $vendorUbol '_metadata')) } |
     Where-Object { $_.FullName -notin @((Join-Path $vendorUbol 'LICENSE.txt'), (Join-Path $vendorUbol 'README.md')) } |
-    ForEach-Object { $_.FullName.Substring($vendorUbol.TrimEnd('\').Length + 1) })
-  $shipped = @(Get-ChildItem -LiteralPath $installedUbol -Recurse -File |
-    ForEach-Object { $_.FullName.Substring($installedUbol.TrimEnd('\').Length + 1) })
-  $missing = @($expected | Where-Object { $_ -notin $shipped })
+    ForEach-Object { $_.FullName.Substring($vendorUbol.TrimEnd('\').Length + 1).ToLowerInvariant() })
+  $shippedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  Get-ChildItem -LiteralPath $installedUbol -Recurse -File |
+    ForEach-Object { [void]$shippedSet.Add($_.FullName.Substring($installedUbol.TrimEnd('\').Length + 1)) }
+  $missing = @($expected | Where-Object { -not $shippedSet.Contains($_) })
   Assert ($missing.Count -eq 0) "Fresh installation ships the complete bundled extension tree (missing: $($missing -join ', '))"
   $shortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
   New-Item -ItemType Directory -Path $dataDir | Out-Null

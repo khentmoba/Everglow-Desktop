@@ -6,10 +6,11 @@
 //! XSS'd first-party script: destructive actions (`update:install`,
 //! `close`) are rate-limited exactly like external-link handoffs, so a
 //! runaway script cannot spam installs, restarts, or browser launches.
-//! Settings toggles and state syncs carry their own (tighter) cooldowns
-//! (audit follow-up F3): each toggle fsyncs the settings file and each
-//! sync rebuilds + evals the full window state, so an unbounded message
-//! loop would pile up blocking-pool tasks behind the write lock.
+//! Settings toggles carry their own (tighter) cooldown (audit follow-up
+//! F3): each toggle fsyncs the settings file, so an unbounded message
+//! loop would pile up blocking-pool tasks behind the write lock. `state`
+//! syncs are deliberately unthrottled — the mount-time sync is the only
+//! source of persisted prefs for the titlebar checkboxes.
 //! The origin gate itself is exact-match (see `origins`) and is the real
 //! boundary; everything else here is damage control.
 use crate::{
@@ -167,34 +168,31 @@ fn is_destructive(msg: &str) -> bool {
     )
 }
 
-/// Audit follow-up F3: settings toggles and state syncs carry their own
-/// per-kind cooldowns. The 750 ms destructive cooldown cannot gate them:
-/// the frontend fires `state` on init/resize-adjacent paths and settings
-/// on `change` events, so a single shared slot would drop legitimate
-/// flows that arrive inside a destructive action's window. Each kind gets
-/// its own timestamp; the mechanism reuses the destructive slot logic.
-/// Bind the spam case, which is a tight message loop at sub-millisecond
-/// spacing, not human-paced clicks: 2 ms / 1 ms windows still cap the
-/// flood at ~500/s and ~1000/s while never dropping a real interaction
-/// (even a synthetic CDP click followed immediately by another).
+/// Audit follow-up F3: settings toggles carry a cooldown. The 750 ms
+/// destructive cooldown cannot gate them: the frontend fires settings on
+/// `change` events, so a shared slot would drop legitimate flows that
+/// arrive inside a destructive action's window. Bind the spam case, which
+/// is a tight message loop at sub-millisecond spacing, not human-paced
+/// clicks: a 2 ms window still caps the fsync flood at ~500/s while never
+/// dropping a real interaction (even a synthetic CDP click followed
+/// immediately by another).
+///
+/// `state` syncs are deliberately NOT throttled here. The mount-time sync
+/// is load-bearing: it is the only source of persisted preferences for
+/// the titlebar checkboxes, and dropping it (even a 1 ms race against a
+/// second sync on a loaded runner) leaves the HTML default in place
+/// until the next sync — the line-750 native-suite failure. A `state`
+/// message carries no fsync and no side effect beyond one JSON build +
+/// eval, so the flood it invites is bounded by the UI thread itself;
+/// the settings fsync flood needed the gate, the sync does not.
 const SETTINGS_COOLDOWN: Duration = Duration::from_millis(2);
-const STATE_SYNC_COOLDOWN: Duration = Duration::from_millis(1);
 static LAST_SETTINGS_TOGGLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-static LAST_STATE_SYNC: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn claim_settings_slot() -> bool {
     claim_cooldown_slot_at(
         LAST_SETTINGS_TOGGLE.get_or_init(|| Mutex::new(None)),
         Instant::now(),
         SETTINGS_COOLDOWN,
-    )
-}
-
-fn claim_state_sync_slot() -> bool {
-    claim_cooldown_slot_at(
-        LAST_STATE_SYNC.get_or_init(|| Mutex::new(None)),
-        Instant::now(),
-        STATE_SYNC_COOLDOWN,
     )
 }
 
@@ -463,15 +461,14 @@ pub fn install(
                     return Ok(());
                 }
                 // Audit follow-up F3: bound the fsync-each settings toggles
-                // and the full-state syncs the same way (per-kind slots, so
-                // a legitimate `state` poll right after a destructive action
-                // is never dropped). The windows are milliseconds-tight on
-                // purpose (see SETTINGS_COOLDOWN) — they cap a tight spam
-                // loop, never a human or synthetic click sequence.
+                // (per-kind slot, so a legitimate flow right after a
+                // destructive action is never dropped). The window is
+                // milliseconds-tight on purpose (see SETTINGS_COOLDOWN) —
+                // it caps a tight spam loop, never a human or synthetic
+                // click sequence. `state` syncs stay unthrottled: the
+                // mount-time sync is the only source of persisted prefs
+                // for the titlebar checkboxes (see SETTINGS_COOLDOWN).
                 if is_settings_toggle(&msg) && !claim_settings_slot() {
-                    return Ok(());
-                }
-                if msg == "everglow-window:state" && !claim_state_sync_slot() {
                     return Ok(());
                 }
                 let result = match msg.as_str() {
@@ -664,7 +661,7 @@ pub fn install(
 mod tests {
     use super::{
         claim_cooldown_slot_at, claim_destructive_slot_at, is_destructive, is_settings_toggle,
-        next_zoom, script, trusted, SETTINGS_COOLDOWN, STATE_SYNC_COOLDOWN,
+        next_zoom, script, trusted, SETTINGS_COOLDOWN,
     };
     use std::{
         sync::Mutex,
@@ -744,10 +741,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_toggles_and_state_syncs_have_their_own_cooldowns() {
-        // Audit follow-up F3: per-kind slots — the settings cooldown must
-        // not gate `state` syncs (or vice versa), and neither may starve
-        // the destructive slot. Boundary behaviour mirrors the F10 test.
+    fn settings_toggles_have_their_own_cooldown() {
+        // Audit follow-up F3: the settings cooldown binds the fsync flood
+        // without gating `state` syncs (deliberately unthrottled — see
+        // SETTINGS_COOLDOWN) or starving the destructive slot. Boundary
+        // behaviour mirrors the F10 test.
         let settings_last = Mutex::new(None);
         let now = Instant::now();
         assert!(claim_cooldown_slot_at(
@@ -769,22 +767,6 @@ mod tests {
             &settings_last,
             now + SETTINGS_COOLDOWN,
             SETTINGS_COOLDOWN
-        ));
-        let state_last = Mutex::new(None);
-        assert!(claim_cooldown_slot_at(
-            &state_last,
-            now,
-            STATE_SYNC_COOLDOWN
-        ));
-        assert!(!claim_cooldown_slot_at(
-            &state_last,
-            now + STATE_SYNC_COOLDOWN / 2,
-            STATE_SYNC_COOLDOWN
-        ));
-        assert!(claim_cooldown_slot_at(
-            &state_last,
-            now + STATE_SYNC_COOLDOWN,
-            STATE_SYNC_COOLDOWN
         ));
         // Classification: exactly the four fsync-backed toggle spellings.
         for toggle in [
