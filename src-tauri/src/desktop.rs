@@ -65,6 +65,11 @@ pub enum Setting {
     Layout,
     AlwaysOnTop,
     HardwareAcceleration,
+    /// Retained for the `toggle` match arm and its tests; production
+    /// adblock persistence goes through the set-valued
+    /// `set_adblock_enabled` (review D2), so no production caller
+    /// constructs this variant any more.
+    #[allow(dead_code)]
     Adblock,
 }
 
@@ -263,6 +268,38 @@ impl DesktopState {
         }
         if matches!(setting, Setting::Titlebar) {
             self.notify_edge_watcher();
+        }
+        Ok(next)
+    }
+
+    /// Set `adblock_enabled` to an explicit value (review D2): the
+    /// set-valued counterpart of [`Self::toggle`] for the adblock key,
+    /// checked and written under the same `write_lock` serialization,
+    /// so an unordered off-thread persist can never flip prefs to a
+    /// stale intent — landing the same value twice is an idempotent
+    /// no-op, and only the fail-atomic write can leave memory behind.
+    /// Returns the preferences after the write (unchanged when the
+    /// stored value already equals `enabled`).
+    pub fn set_adblock_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<Preferences, Box<dyn std::error::Error>> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut next = self.preferences();
+        if next.adblock_enabled == enabled {
+            return Ok(next);
+        }
+        next.adblock_enabled = enabled;
+        self.write(&next)?;
+        {
+            let mut current = self
+                .preferences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *current = next.clone();
         }
         Ok(next)
     }

@@ -756,21 +756,31 @@ fn fetch_all_lists(
     // Fetch those fallbacks here, still in parallel: one extra thread per
     // uncovered 304 pane, joined before the pane loop reads `raw`.
     // (Unchanged panes never reach this: a covered 304 keeps its cached
-    // slice and makes no second request.) Gated on `existing_meta`: the
-    // all-304 short-circuit below (`Ok(None)`, "nothing changed, touch the
-    // cache") is the correct answer whenever validators exist — a
-    // `cached_style` absent there means the caller holds meta but no pane
-    // text (e.g. meta-only cache), and refetching would turn a no-change
-    // round into a full download and rewrite the cache needlessly. The
-    // serial fallback this replaces only ran past that short-circuit.
+    // slice and makes no second request.)
+    //
+    // Review D1: coverage comes from the pane split itself, never from
+    // `existing_meta` presence — a 304 requires conditional validators,
+    // which requires meta, so gating on meta made this rescue dead in
+    // every production round. A split that cannot be trusted (panes >
+    // urls, dropped below in `cached_panes`) or is too short or absent
+    // leaves every 304 pane uncovered. The one round that must NOT
+    // refetch is the all-304 short-circuit below (`Ok(None)`): when
+    // every pane answered 304 nothing changed, so refetching would turn
+    // a no-change round into full downloads and rewrite the cache. Skip
+    // the rescue only in exactly that round.
     let pane_count = cached_style.map(|text| split_cached_panes(text).len());
+    let pane_count_trusted = pane_count.is_some_and(|count| count <= urls.len());
+    let all_304 = existing_meta.is_some()
+        && raw
+            .iter()
+            .all(|outcome| matches!(outcome, Ok(FetchOutcome::NotModified)));
     let mut fallback_handles: Vec<Option<std::thread::JoinHandle<Result<FetchOutcome, String>>>> =
         Vec::with_capacity(urls.len());
     let mut fallback_errors: Vec<Option<String>> = Vec::with_capacity(urls.len());
     for (index, (&uri, outcome)) in urls.iter().zip(raw.iter()).enumerate() {
-        let uncovered_304 = existing_meta.is_none()
-            && matches!(outcome, Ok(FetchOutcome::NotModified))
-            && pane_count.is_none_or(|count| index >= count);
+        let covered = pane_count_trusted && index < pane_count.unwrap_or(0);
+        let uncovered_304 =
+            !all_304 && matches!(outcome, Ok(FetchOutcome::NotModified)) && !covered;
         if !uncovered_304 {
             fallback_handles.push(None);
             fallback_errors.push(None);
@@ -807,20 +817,28 @@ fn fetch_all_lists(
             (None, Some(err)) => Err(err),
             _ => Err("adblock download thread unavailable".to_owned()),
         };
-        // Audit F4: a failed refetch used to collapse into the generic
-        // "incomplete" round error with no trace of which list or why.
-        // Log it like the sibling refresh failure below; the pane loop
-        // still treats it as `Failed` and fails the round safely.
-        if let Err(err) = &fallback {
-            log_error!("Adblock list 304-refetch failed; treating pane as failed: {err}");
+        // Audit F4 / review D1: a failed refetch used to collapse into
+        // the generic "incomplete" round error with no trace of which
+        // list or why. Log it like the sibling refresh failure below;
+        // the pane loop still treats it as `Failed` and fails the round
+        // safely. A refetch answering `NotModified` again (unconditional
+        // fetch, so the server still claims unchanged but no pane text
+        // exists to reuse) is logged too — it lands in the same failed
+        // round either way.
+        match &fallback {
+            Err(err) => {
+                log_error!("Adblock list 304-refetch failed; treating pane as failed: {err}");
+            }
+            Ok(FetchOutcome::NotModified) => {
+                log_error!(
+                    "Adblock list 304-refetch answered NotModified again; treating pane as failed"
+                );
+            }
+            Ok(FetchOutcome::Updated { .. }) => {}
         }
         *outcome = fallback;
     }
-    if existing_meta.is_some()
-        && raw
-            .iter()
-            .all(|outcome| matches!(outcome, Ok(FetchOutcome::NotModified)))
-    {
+    if all_304 {
         return Ok(None);
     }
     let mut combined = Vec::with_capacity(urls.len());
@@ -2490,6 +2508,138 @@ mod tests {
             listener304.accept().is_err(),
             "304 pane must not be refetched unconditionally"
         );
+    }
+
+    #[test]
+    fn uncovered_304_with_meta_and_mismatched_cache_is_rescued_by_refetch() {
+        // Review D1 regression: production always passes `Some(meta)` when
+        // cache text exists (conditional validators are what make a 304
+        // possible at all), so the uncovered-304 rescue must key on pane
+        // coverage — not meta presence. Setup: two lists; the conditional
+        // list answers 304, the other serves fresh 200, and the cached
+        // text splits into MORE panes than lists (stray header), so no
+        // pane index can be trusted. The round must rescue the 304 pane
+        // via an unconditional refetch (parallel phase) and land both
+        // texts exactly once — pre-fix (meta-gated) it failed the round
+        // as "incomplete".
+        let listener304 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr304 = listener304.local_addr().unwrap();
+        let listener200 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr200 = listener200.local_addr().unwrap();
+        let rescued_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||rescued{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let fresh_body = format!(
+            "[Adblock Plus 2.0]\n{}",
+            (0..1005)
+                .map(|i| format!("||fresh{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        // Two requests hit the conditional server: the conditional fetch
+        // (If-None-Match present -> 304) and the unconditional rescue
+        // refetch (no validator -> 200 with the rescued body).
+        let rescued_clone = rescued_body.clone();
+        let server304 = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener304.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let req = String::from_utf8_lossy(&buf);
+                if req.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v1-rescued\"\r\nContent-Length: {}\r\n\r\n{}",
+                        rescued_clone.len(),
+                        rescued_clone
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let fresh_clone = fresh_body.clone();
+        let server200 = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener200.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\n\r\n{}",
+                fresh_clone.len(),
+                fresh_clone
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        // Three panes for two lists: index-slicing is untrustworthy, so
+        // the 304 pane has no usable cached slice.
+        let mismatched_cache = format!(
+            "[Adblock Plus 2.0]\n{}\n[Adblock Plus stray]\n{}\n[Adblock Plus 2.0]\n{}",
+            (0..1002)
+                .map(|i| format!("||a{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..1002)
+                .map(|i| format!("||b{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..1002)
+                .map(|i| format!("||c{i}.example.test^"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert_eq!(split_cached_panes(&mismatched_cache).len(), 3);
+        let conditional_url = format!("http://{addr304}/list.txt");
+        let fresh_url = format!("http://{addr200}/list.txt");
+        let mut meta = RefreshMeta::new();
+        meta.insert(
+            conditional_url.clone(),
+            ListMeta {
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+            },
+        );
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let (text, next_meta) = fetch_all_lists(
+            &agent,
+            &[conditional_url.as_str(), fresh_url.as_str()],
+            Some(&meta),
+            Some(&mismatched_cache),
+        )
+        .expect("uncovered 304 with meta must be rescued by refetch")
+        .expect("combined text returned");
+        assert!(
+            text.contains("||rescued0.example.test^"),
+            "rescued pane kept"
+        );
+        assert!(text.contains("||fresh0.example.test^"), "fresh pane kept");
+        assert_eq!(
+            text.matches("||rescued0.example.test^").count(),
+            1,
+            "rescued pane included exactly once"
+        );
+        assert_eq!(
+            next_meta
+                .get(&conditional_url)
+                .and_then(|m| m.etag.as_deref()),
+            Some("\"v1-rescued\""),
+            "rescued pane stores its new validators"
+        );
+        server304.join().unwrap();
+        server200.join().unwrap();
     }
 
     #[test]

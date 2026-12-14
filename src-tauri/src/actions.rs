@@ -7,34 +7,77 @@ const PROTECTED: &str = "Everglow Desktop — protected";
 const PAUSED: &str = "Everglow Desktop — adblock paused";
 
 /// Persist the adblock intent to `desktop-settings.json` (audit B-1) so
-/// a pause survives relaunch like every other menu toggle. Uses the
-/// existing fail-atomic `DesktopState::toggle` write (serialized under
-/// `write_lock`, memory untouched on failure) and returns whether the
-/// persisted value now equals the intent. Callers roll every in-memory
-/// layer back when this returns `false` on the synchronous path — the
-/// same contract as a failed extension toggle.
+/// a pause survives relaunch like every other menu toggle. Synchronous
+/// set-valued write under `write_lock` (fail-atomic: memory untouched
+/// on failure) returning whether the persisted value now equals the
+/// intent. Callers roll every in-memory layer back when this returns
+/// `false` — the same contract as a failed extension toggle. The
+/// off-thread main-toggle path goes through
+/// [`persist_adblock_at_generation`] instead (generation-claimed,
+/// review D2).
 fn persist_adblock(window: &WebviewWindow, enabled: bool) -> bool {
     let state = window.app_handle().state::<Arc<desktop::DesktopState>>();
-    persist_adblock_inner(&state, enabled)
-}
-
-/// Persist the adblock intent (audit B-1/F2): the same fail-atomic
-/// bool contract as [`persist_adblock`], over a borrowed state so the
-/// off-UI-thread path can clone the `Arc` into the blocking pool like
-/// `chrome.rs`'s settings toggles (audit F7). Unit-testable without a
-/// COM window; the `toggle` fsync itself is covered by the desktop
-/// tests.
-fn persist_adblock_inner(state: &desktop::DesktopState, enabled: bool) -> bool {
-    if state.preferences().adblock_enabled == enabled {
-        return true;
-    }
-    match state.toggle(desktop::Setting::Adblock) {
+    match state.set_adblock_enabled(enabled) {
         Ok(preferences) => preferences.adblock_enabled == enabled,
         Err(error) => {
             log_error!("Persist adblock state: {error}");
             false
         }
     }
+}
+
+/// Set-valued persist over a borrowed state (audit B-1/F2, review
+/// D2): lands exactly `enabled` — never a flip — so unordered
+/// off-thread completion converges on the newest intent and a stale
+/// re-land is idempotent. Same fail-atomic bool contract as
+/// [`persist_adblock`]; the generation claim lives in
+/// [`persist_adblock_at_generation`]. Unit-testable without a COM
+/// window; the fsync itself is covered by the desktop tests.
+fn persist_adblock_inner(state: &desktop::DesktopState, enabled: bool) -> bool {
+    match state.set_adblock_enabled(enabled) {
+        Ok(preferences) => preferences.adblock_enabled == enabled,
+        Err(error) => {
+            log_error!("Persist adblock state: {error}");
+            false
+        }
+    }
+}
+
+/// Review D2: monotonic token for adblock intent. Every `Action::Adblock`
+/// bumps it, and every rollback bumps it again; the async persist
+/// carries the token it was spawned with and skips the write (reporting
+/// success, no revert) when a newer intent has superseded it. Paired
+/// with the set-valued `set_adblock_enabled` this makes unordered
+/// blocking-pool completion converge on the newest intent instead of
+/// whichever task happens to land last.
+static ADBLOCK_INTENT_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn bump_adblock_intent() -> u64 {
+    ADBLOCK_INTENT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn adblock_intent_is_current(generation: u64) -> bool {
+    ADBLOCK_INTENT_GENERATION.load(Ordering::Acquire) == generation
+}
+
+/// Set-valued persist off-thread under a generation claim (review D2):
+/// a stale generation skips the write entirely and reports success
+/// (the newer intent's own persist/revert owns the outcome); a current
+/// one lands exactly `enabled` — never a flip — so an older task
+/// finishing late can only re-land a value the newest intent already
+/// owns or supersedes via its own generation check. Same fail-atomic
+/// contract as [`persist_adblock_inner`]: `false` means the write
+/// failed and the caller must revert.
+fn persist_adblock_at_generation(
+    state: &desktop::DesktopState,
+    enabled: bool,
+    generation: u64,
+) -> bool {
+    if !adblock_intent_is_current(generation) {
+        return true;
+    }
+    persist_adblock_inner(state, enabled)
 }
 
 /// The UI half of an adblock rollback, shared by the synchronous path
@@ -48,6 +91,11 @@ fn persist_adblock_inner(state: &desktop::DesktopState, enabled: bool) -> bool {
 /// thread, the extension-failure hops are the UI thread, and the
 /// off-thread revert hops back via `run_on_main_thread` first.
 fn rollback_adblock_ui(window: &WebviewWindow, controls: &Controls, previous: bool) {
+    // Review D2: a rollback is a newer intent than any in-flight async
+    // persist for the toggle it reverts — bump so that persist's
+    // generation check fails and it stands down instead of landing its
+    // stale value over this rollback.
+    bump_adblock_intent();
     controls.blocker.enabled.store(previous, Ordering::Relaxed);
     let _ = persist_adblock(window, previous);
     if let Err(error) = controls.adblock.set_checked(previous) {
@@ -178,10 +226,14 @@ pub fn run(
                 // (`write_bytes_atomic` `sync_all`) — run it on the
                 // blocking pool like the settings toggles (F7) instead
                 // of freezing the UI thread per toggle. On failure the
-                // B-1/D2 revert (in `persist_adblock_off_thread`) hops
-                // back to the UI thread before touching any layer:
-                // `set_enabled` dispatches the COM toggle through the
-                // webview proxy and must run there.
+                // B-1/D2 revert below hops back to the UI thread before
+                // touching any layer: `set_enabled` dispatches the COM
+                // toggle through the webview proxy and must run there.
+                // Review D2: the persist carries this toggle's intent
+                // generation — a newer toggle or rollback bumps it, and
+                // a stale persist stands down (success, no revert)
+                // instead of landing its flip after the newer intent.
+                let intent_generation = bump_adblock_intent();
                 let persist_window = window.clone();
                 let persist_controls = controls.clone();
                 tauri::async_runtime::spawn(async move {
@@ -197,7 +249,7 @@ pub fn run(
                         .inner()
                         .clone();
                     let persist_result = tauri::async_runtime::spawn_blocking(move || {
-                        persist_adblock_inner(&state, enabled)
+                        persist_adblock_at_generation(&state, enabled, intent_generation)
                     })
                     .await;
                     let persisted = match persist_result {
@@ -314,7 +366,10 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::persist_adblock_inner;
+    use super::{
+        adblock_intent_is_current, bump_adblock_intent, persist_adblock_at_generation,
+        persist_adblock_inner,
+    };
     use crate::desktop::DesktopState;
     use std::path::PathBuf;
 
@@ -379,5 +434,67 @@ mod tests {
         let state = DesktopState::load(PathBuf::new());
         assert!(!persist_adblock_inner(&state, false));
         assert!(state.preferences().adblock_enabled);
+    }
+
+    /// Review D2: the generation-claimed set-valued persist converges
+    /// on the newest intent regardless of completion order, and a
+    /// stale generation never writes or reverts:
+    /// - current generation lands the exact value (idempotent re-land);
+    /// - a stale generation reports success and leaves prefs on disk
+    ///   untouched (the newer intent's persist owns the outcome);
+    /// - a current generation against a blocked path still reports
+    ///   `false` (fail-atomic) so the caller's revert fires.
+    /// The generation is process-wide; this is the only test claiming
+    /// it (bump returns fresh tokens), so ordering with itself is
+    /// deterministic.
+    #[test]
+    fn persist_at_generation_converges_on_newest_intent() {
+        let dir = std::env::temp_dir().join(format!("everglow-adblock-gen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop-settings.json");
+        let state = DesktopState::load(path.clone());
+
+        let gen_pause = bump_adblock_intent();
+        assert!(adblock_intent_is_current(gen_pause));
+        assert!(persist_adblock_at_generation(&state, false, gen_pause));
+        assert!(!state.preferences().adblock_enabled);
+
+        // A newer intent supersedes gen_pause: its persist stands down
+        // (success, no write) even when it carries the opposite value.
+        let gen_resume = bump_adblock_intent();
+        assert!(!adblock_intent_is_current(gen_pause));
+        assert!(persist_adblock_at_generation(&state, true, gen_pause));
+        assert!(
+            !state.preferences().adblock_enabled,
+            "stale persist must not write"
+        );
+        assert!(
+            !DesktopState::load(path.clone())
+                .preferences()
+                .adblock_enabled,
+            "disk must keep the newest landed intent"
+        );
+
+        // The current generation lands its value; re-landing is a no-op.
+        assert!(persist_adblock_at_generation(&state, true, gen_resume));
+        assert!(state.preferences().adblock_enabled);
+        assert!(persist_adblock_at_generation(&state, true, gen_resume));
+        assert!(state.preferences().adblock_enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persist_at_generation_failure_is_false_and_memory_untouched() {
+        let dir =
+            std::env::temp_dir().join(format!("everglow-adblock-gen-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker_file = dir.join("blocking-file");
+        std::fs::write(&blocker_file, b"x").unwrap();
+        let state = DesktopState::load(blocker_file.join("desktop-settings.json"));
+        let before = state.preferences();
+        let generation = bump_adblock_intent();
+        assert!(!persist_adblock_at_generation(&state, false, generation));
+        assert_eq!(state.preferences(), before);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
