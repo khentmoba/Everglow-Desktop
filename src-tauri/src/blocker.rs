@@ -849,7 +849,7 @@ impl Blocker {
     /// deserialize itself stays inline — it is in-binary bytes with no disk
     /// or AV scan in the path. Construction is still timed into desktop.log
     /// (follow-up F7) so a regression in the inline half stays visible.
-    pub fn new(cache: &Path, verify: bool) -> Arc<Self> {
+    pub fn new(cache: &Path, verify: bool, adblock_enabled: bool) -> Arc<Self> {
         let construction_started = std::time::Instant::now();
         // `deferred_cache_parse` holds the on-disk cache text when no snapshot
         // exists yet (the one-time 0.6.x -> 0.7.0 upgrade path). Parsing the
@@ -904,7 +904,10 @@ impl Blocker {
             blocked_base: lifetime.blocked,
             popups_base: lifetime.popups,
             verify,
-            enabled: AtomicBool::new(true),
+            // Audit B-1: seed from the persisted preference so a pause
+            // survives relaunch (defaults true; old settings files load
+            // enabled via the serde default).
+            enabled: AtomicBool::new(adblock_enabled),
             blocked: AtomicUsize::new(0),
             popups: AtomicUsize::new(0),
         });
@@ -1517,7 +1520,7 @@ mod tests {
 
     #[test]
     fn real_lists_block_ads_but_keep_everglow_and_login() {
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         assert!(b.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(!b.blocks(HOME, HOME, "document"));
@@ -1606,7 +1609,7 @@ mod tests {
 
     #[test]
     fn should_inspect_accepts_an_uppercase_scheme() {
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         assert!(
             b.should_inspect("HTTPS://ad.doubleclick.net/ad.js")
                 .is_some(),
@@ -1621,7 +1624,7 @@ mod tests {
         // admit only http/https, so the `websocket` request-kind
         // mapping was unreachable and tracker sockets bypassed native
         // inspection entirely. Case-insensitivity must hold here too.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         assert!(b.should_inspect("ws://tracker.example/stream").is_some());
         assert!(b.should_inspect("wss://tracker.example/stream").is_some());
         assert!(b.should_inspect("WSS://tracker.example/stream").is_some());
@@ -1633,7 +1636,7 @@ mod tests {
         // must decide on the request. `Request::preparsed` forces
         // `RequestType::Websocket` for ws/wss schemes, so a generic
         // host rule blocks the handshake like any other request.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         assert!(b.blocks("wss://ad.doubleclick.net/socket", HOME, "websocket"));
         assert!(b.blocks("ws://ad.doubleclick.net/socket", HOME, "websocket"));
@@ -1645,7 +1648,7 @@ mod tests {
         // Audit F1: `should_inspect` passing is not enough — the preparsed
         // request handed to the engine compared the scheme case-sensitively,
         // so `HTTPS://…` came back unsupported and unblocked.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         assert!(b.blocks("HTTPS://ad.doubleclick.net/ad.js", HOME, "script"));
         assert!(b.blocks("HtTpS://ad.doubleclick.net/ad.js", HOME, "script"));
@@ -1658,7 +1661,7 @@ mod tests {
         // `host_str`, and the engine matches suffix rules against that raw
         // hostname — `ad.doubleclick.net.` must block like the undotted
         // spelling, mirroring the uppercase-scheme regression test above.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         assert!(b.blocks("https://ad.doubleclick.net./ad.js", HOME, "script"));
         assert!(b.blocks("http://ad.doubleclick.net./ad.js", HOME, "script"));
@@ -1681,8 +1684,22 @@ mod tests {
     }
 
     #[test]
+    fn paused_seed_disables_blocking_from_construction() {
+        // Audit B-1: a persisted pause must be honored from construction,
+        // not flipped on later by the menu — the relaunch-while-paused
+        // case. Seeded `false` blocks nothing even before any toggle.
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), true, false);
+        assert!(!b.enabled.load(Ordering::Relaxed));
+        assert!(!b.blocks(
+            "http://127.0.0.1:18765/desktop-ad-probe.js?top",
+            "http://127.0.0.1:18765/",
+            "script"
+        ));
+    }
+
+    #[test]
     fn verify_mode_blocks_probe_only_when_enabled() {
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), true);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), true, true);
         assert!(b.blocks(
             "http://127.0.0.1:18765/desktop-ad-probe.js?top",
             "http://127.0.0.1:18765/",
@@ -1701,7 +1718,7 @@ mod tests {
         // The pause invariant lives in `blocks_inspected` itself, not only
         // in `should_inspect`: a future caller that skips the gate must
         // still not block (or count) while paused.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         let url = Url::parse("https://ad.doubleclick.net/ad.js").unwrap();
         assert!(b.blocks_inspected(
@@ -1859,7 +1876,7 @@ mod tests {
     fn missing_referer_source_is_third_party_by_default() {
         // Empty/unparseable source must not be treated as the Everglow origin:
         // it matches both party scopes, so third-party-only rules still fire.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         assert!(b.blocks("https://ad.doubleclick.net/ad.js", "", "script"));
     }
@@ -2614,7 +2631,7 @@ mod tests {
             file.set_len(MAX_COMBINED_CACHE_BYTES as u64 + 1).unwrap();
         }
         assert!(read_cached_text(&cache).is_none());
-        let blocker = Blocker::new(&cache, false);
+        let blocker = Blocker::new(&cache, false, true);
         wait_for_engine(&blocker);
         assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2715,7 +2732,7 @@ mod tests {
             file.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
         }
         assert!(load_snapshot(&cache).is_none());
-        let blocker = Blocker::new(&cache, false);
+        let blocker = Blocker::new(&cache, false, true);
         wait_for_engine(&blocker);
         assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2753,7 +2770,7 @@ mod tests {
         // refresh() fetches live LIST_URLS and holds the guard through a
         // 60s retry sleep on failure, which would make this test
         // network-dependent and flaky offline.
-        let blocker = Blocker::new(&PathBuf::from("missing-refresh-test-cache"), false);
+        let blocker = Blocker::new(&PathBuf::from("missing-refresh-test-cache"), false, true);
         assert!(!blocker.refreshing.swap(true, Ordering::AcqRel));
         assert!(
             blocker.refreshing.swap(true, Ordering::AcqRel),
@@ -2789,7 +2806,7 @@ mod tests {
             &engine_from_lines(old_rules.lines()).serialize(),
         )
         .unwrap();
-        let blocker = Blocker::new(&cache, false);
+        let blocker = Blocker::new(&cache, false, true);
         // Audit M-2: the seeded snapshot now deserializes on the snapshot
         // thread (bundled engine first), so the old rules land
         // asynchronously — poll until the swap completes.
@@ -2862,7 +2879,7 @@ mod tests {
             std::env::temp_dir().join(format!("everglow-refresh-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cache = dir.join("adblock-lists.txt");
-        let blocker = Blocker::new(&cache, false);
+        let blocker = Blocker::new(&cache, false, true);
         let updated = engine_from_lines("[Adblock Plus 2.0]\n||new.example^\n".lines());
         let result = apply_refresh(
             &blocker,
@@ -2899,7 +2916,7 @@ mod tests {
         )
         .unwrap();
         save_meta(&cache, &RefreshMeta::default());
-        let blocker = Blocker::new(&cache, false);
+        let blocker = Blocker::new(&cache, false, true);
         let generation_before = blocker.snapshot_generation.load(Ordering::Acquire);
         // Force every snapshot write to fail: `write_bytes_atomic` renames
         // a unique `<snapshot>.tmp<pid>-<N>` temp over the snapshot, so a
@@ -2984,20 +3001,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("everglow-stats-test-{}", std::process::id()));
         let cache = dir.join("adblock-lists.txt");
         write_cache(&cache, "rules").unwrap();
-        let first = Blocker::new(&cache, false);
+        let first = Blocker::new(&cache, false, true);
         first.blocked.store(3, Ordering::Relaxed);
         first.popups.store(2, Ordering::Relaxed);
         first.save_stats();
-        let second = Blocker::new(&cache, false);
+        let second = Blocker::new(&cache, false, true);
         assert_eq!(second.lifetime_blocked(), 3);
         assert_eq!(second.lifetime_popups(), 2);
         second.blocked.fetch_add(1, Ordering::Relaxed);
         assert_eq!(second.lifetime_blocked(), 4);
         // Verification blockers never write stats.
-        let verify_blocker = Blocker::new(&cache, true);
+        let verify_blocker = Blocker::new(&cache, true, true);
         verify_blocker.blocked.store(9, Ordering::Relaxed);
         verify_blocker.save_stats();
-        assert_eq!(Blocker::new(&cache, false).lifetime_blocked(), 3);
+        assert_eq!(Blocker::new(&cache, false, true).lifetime_blocked(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

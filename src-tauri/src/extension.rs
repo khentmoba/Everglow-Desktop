@@ -112,6 +112,18 @@ fn extension_matches(url: &url::Url, known_id: Option<&str>) -> bool {
 }
 static TOGGLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DESIRED_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Seed the process-wide intent + confirmed state from the persisted
+/// preference at startup (audit B-1), so a relaunch while paused starts
+/// paused in every layer: the install-time `Enable` reads
+/// `DESIRED_ENABLED`, and `EXTENSION_ENABLED` is the rollback target for
+/// failed toggles. Called once during setup before the extension
+/// installs; defaults to the pre-B-1 behavior (enabled) when the
+/// preference file is absent/corrupt.
+pub fn seed_enabled(enabled: bool) {
+    DESIRED_ENABLED.store(enabled, Ordering::Release);
+    EXTENSION_ENABLED.store(enabled, Ordering::Release);
+}
 /// Last confirmed extension enable state: set by the install-time `Enable`
 /// success and by every successful toggle `Enable`. Failed toggles roll
 /// back to this — never to `!target`, which desyncs after two rapid
@@ -125,6 +137,7 @@ static EXTENSION_ENABLED: AtomicBool = AtomicBool::new(true);
 pub fn desired_enabled_confirmed() -> bool {
     EXTENSION_ENABLED.load(Ordering::Acquire)
 }
+
 use webview2_com::{
     take_pwstr, BrowserExtensionEnableCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,

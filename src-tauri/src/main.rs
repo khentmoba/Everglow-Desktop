@@ -148,6 +148,57 @@ use windows::{
     },
 };
 
+/// Debounced-save retry policy (audit R-2): on a failed `save_layout`
+/// the debouncer keeps the generation unsaved and re-arms after growing
+/// quiet-period backoff, but only a bounded number of times — a
+/// permanently broken settings file must not spin fsync attempts every
+/// 500 ms for the whole session (close/exit still save synchronously).
+/// Returns the next retry's sleep duration, or `None` once the attempt
+/// budget for this generation is spent. Pure so the policy is
+/// unit-testable without the inline debouncer task.
+fn layout_retry_delay(failed_attempts_in_generation: u32) -> Option<std::time::Duration> {
+    // 500 ms base doubling per failure, capped at 30 s, budget of 6
+    // retries (500ms, 1s, 2s, 4s, 8s, 16s ≈ 31.5 s of coverage).
+    const MAX_ATTEMPTS: u32 = 6;
+    if failed_attempts_in_generation >= MAX_ATTEMPTS {
+        return None;
+    }
+    let shift = failed_attempts_in_generation.min(5);
+    let millis = 500u64.checked_shl(shift).unwrap_or(30_000).min(30_000);
+    Some(std::time::Duration::from_millis(millis))
+}
+
+/// Sweep one stale `verification-profile-<pid>` tree (audit R-1 helper,
+/// shared by the in-dir and sibling verify-* sweeps in setup): skip
+/// symlinks/junctions (audit L-8 — `remove_dir_all` on a reparse point
+/// deletes the target's contents), the current profile, anything whose
+/// PID is live, and anything modified within the last hour.
+fn sweep_stale_verification_profile(path: &std::path::Path, current_profile: &std::path::Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some(pid_str) = name.strip_prefix("verification-profile-") else {
+        return;
+    };
+    if path == current_profile {
+        return;
+    }
+    let live_pid = pid_str.parse::<u32>().is_ok_and(process_is_alive);
+    let recent = std::fs::metadata(path).is_ok_and(|meta| {
+        meta.modified().is_ok_and(|modified| {
+            modified
+                .elapsed()
+                .is_ok_and(|age| age < std::time::Duration::from_secs(3600))
+        })
+    });
+    if !live_pid && !recent {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 /// Whether `pid` names a running process (audit L-7). `OpenProcess` +
 /// `GetExitCodeProcess == 259` (STILL_ACTIVE, kept inline so the crate
 /// doesn't need the Threading feature's constant); any failure reads as
@@ -728,12 +779,16 @@ fn everglow_menu(
     app: &tauri::AppHandle,
     blocker: &Arc<Blocker>,
 ) -> tauri::Result<(Menu<tauri::Wry>, actions::Controls)> {
+    // Audit B-1: seed the checkmark from the persisted preference (the
+    // blocker atomic is seeded from the same value in setup), not a
+    // hardcoded checked=true.
+    let adblock_enabled = blocker.enabled.load(Ordering::Relaxed);
     let adblock = CheckMenuItem::with_id(
         app,
         "adblock",
         "Block ads and trackers",
         true,
-        true,
+        adblock_enabled,
         None::<&str>,
     )?;
     let controls = actions::Controls {
@@ -882,36 +937,48 @@ fn main() {
             // doesn't exclude each other); deleting a profile whose PID
             // parses to a live process corrupts the other run. Skip recent
             // dirs (<1h) and live-PID dirs.
+            //
+            // Audit R-1: the harness passes a fresh temp dir per run, which
+            // hashes to a *new* `com.everglow.desktop.verify-<hash>`
+            // identifier dir each run — so the in-dir sweep above never
+            // sees the sibling verify-* trees (each holding its own stale
+            // verification-profile-<pid>) and dev machines filled with
+            // orphaned trees without bound. Extend the sweep across the
+            // sibling verify-* dirs under `data.parent()`, skipping the
+            // current dir and any tree still containing a live/recent
+            // profile (same guards as the in-dir sweep).
             if let Ok(entries) = std::fs::read_dir(&data) {
                 for entry in entries.flatten() {
-                    // Audit L-8: never recurse through a planted junction —
-                    // `remove_dir_all` on a reparse point deletes the
-                    // *target's* contents. Same-user theoretical, but the
-                    // check is free. `DirEntry::file_type` does not follow
-                    // links, so a symlink/junction entry is detectable here.
-                    if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-                        continue;
-                    };
-                    let Some(pid_str) = name.strip_prefix("verification-profile-") else {
-                        continue;
-                    };
-                    if path == profile {
-                        continue;
-                    }
-                    let live_pid = pid_str.parse::<u32>().is_ok_and(process_is_alive);
-                    let recent = std::fs::metadata(&path).is_ok_and(|meta| {
-                        meta.modified().is_ok_and(|modified| {
-                            modified
-                                .elapsed()
-                                .is_ok_and(|age| age < std::time::Duration::from_secs(3600))
-                        })
-                    });
-                    if !live_pid && !recent {
-                        let _ = std::fs::remove_dir_all(&path);
+                    sweep_stale_verification_profile(&entry.path(), &profile);
+                }
+            }
+            if let Some(parent) = data.parent() {
+                let current = data.canonicalize().ok();
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        // Audit L-8 guard applies at this level too: never
+                        // recurse through a planted junction sibling.
+                        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                            continue;
+                        }
+                        let sibling = entry.path();
+                        let Some(name) = sibling.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if !name.starts_with("com.everglow.desktop.verify-") {
+                            continue;
+                        }
+                        if sibling == data
+                            || (current.is_some()
+                                && sibling.canonicalize().ok().as_ref() == current.as_ref())
+                        {
+                            continue;
+                        }
+                        if let Ok(children) = std::fs::read_dir(&sibling) {
+                            for child in children.flatten() {
+                                sweep_stale_verification_profile(&child.path(), &profile);
+                            }
+                        }
                     }
                 }
             }
@@ -930,7 +997,15 @@ fn main() {
             return Ok(());
         }
         let cache = data.join("adblock-lists.txt");
-        let blocker = Blocker::new(&cache, verify);
+        // Audit B-1: seed every adblock layer from the persisted
+        // preference so a relaunch while paused starts paused — the
+        // native blocker atomic, the extension intent/confirmed
+        // atomics (install `Enable` reads DESIRED_ENABLED), the menu
+        // checkmark (seeded in `everglow_menu` from the blocker), and
+        // the initial window title below.
+        let adblock_enabled = desktop_state.preferences().adblock_enabled;
+        extension::seed_enabled(adblock_enabled);
+        let blocker = Blocker::new(&cache, verify, adblock_enabled);
         app.manage(Arc::clone(&blocker));
         let (menu, controls) = match everglow_menu(app.handle(), &blocker) {
             Ok(parts) => parts,
@@ -967,7 +1042,12 @@ fn main() {
             }
         };
         let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse()?))
-            .title("Everglow Desktop — protected")
+            // Audit B-1: a relaunch while paused must not claim "protected".
+            .title(if adblock_enabled {
+                "Everglow Desktop — protected"
+            } else {
+                "Everglow Desktop — adblock paused"
+            })
             .inner_size(1280.0, 850.0).min_inner_size(420.0, 600.0)
             .background_color(tauri::webview::Color(16, 16, 17, 255))
             .menu(menu).decorations(false).visible(false).browser_extensions_enabled(true)
@@ -1034,6 +1114,16 @@ fn main() {
             let debouncer_closed = Arc::clone(&layout_closed);
             tauri::async_runtime::spawn(async move {
                 let mut last_saved = 0u64;
+                // Audit R-2: failed-save attempt count for the currently
+                // unsaved generation (reset whenever the generation
+                // changes or a save lands). The previous code left
+                // `last_saved` stale but then `break`ed unconditionally,
+                // so no retry ever re-armed until the next move/resize —
+                // contradicting the P2-2 comment above. `continue` with
+                // bounded backoff (`layout_retry_delay`) keeps the retry
+                // the comment promised without spinning fsyncs.
+                let mut failed_attempts: u32 = 0;
+                let mut failed_for_generation = 0u64;
                 'outer: loop {
                     debouncer_wake.notified().await;
                     loop {
@@ -1041,7 +1131,25 @@ fn main() {
                             break 'outer;
                         }
                         let seen = debouncer_generation.load(Ordering::Acquire);
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        // Quiet period: 500 ms normally, growing backoff
+                        // while retrying a failed save for this generation.
+                        if failed_for_generation != seen {
+                            failed_attempts = 0;
+                            failed_for_generation = seen;
+                        }
+                        let quiet = if failed_attempts == 0 {
+                            std::time::Duration::from_millis(500)
+                        } else {
+                            match layout_retry_delay(failed_attempts) {
+                                Some(delay) => delay,
+                                // Budget spent for this generation: wait
+                                // for the next move/resize notify (the
+                                // outer loop) and let close/exit save
+                                // synchronously.
+                                None => break,
+                            }
+                        };
+                        tokio::time::sleep(quiet).await;
                         if debouncer_closed.load(Ordering::Acquire) {
                             break 'outer;
                         }
@@ -1073,7 +1181,14 @@ fn main() {
                             .unwrap_or(false);
                             if saved {
                                 last_saved = seen;
+                                failed_attempts = 0;
+                                break;
                             }
+                            // Audit R-2: retry after quiet again (bounded
+                            // backoff above) instead of breaking out and
+                            // waiting for a move that may never come.
+                            failed_attempts = failed_attempts.saturating_add(1);
+                            continue;
                         }
                         break;
                     }
@@ -1234,7 +1349,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        request_kind, second_instance_label, should_log_request_failure,
+        layout_retry_delay, request_kind, second_instance_label, should_log_request_failure,
         with_referer_classification,
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -1248,6 +1363,28 @@ mod tests {
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     };
+
+    #[test]
+    fn layout_retry_delay_grows_then_gives_up() {
+        // Audit R-2: a transiently failed debounced save must retry
+        // (attempts 1..=5), but a permanently broken settings file must
+        // stop after the bounded budget instead of fsync-spinning every
+        // 500 ms for the session. Delays double from 1 s and stay capped.
+        assert_eq!(
+            layout_retry_delay(1),
+            Some(std::time::Duration::from_millis(1000))
+        );
+        assert_eq!(
+            layout_retry_delay(2),
+            Some(std::time::Duration::from_millis(2000))
+        );
+        assert_eq!(
+            layout_retry_delay(5),
+            Some(std::time::Duration::from_millis(16000))
+        );
+        assert_eq!(layout_retry_delay(6), None);
+        assert_eq!(layout_retry_delay(u32::MAX), None);
+    }
 
     #[test]
     fn second_instance_label_prefers_the_visible_ready_window() {

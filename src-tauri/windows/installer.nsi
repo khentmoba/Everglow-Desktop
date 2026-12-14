@@ -801,6 +801,14 @@ FunctionEnd
 Function un.onInit
   !insertmacro SetContext
 
+  ; Audit R-3 test (CI 49181939811): even quoted, the silent uninstall
+  ; exited 0 with NOTHING deleted — the running uninstaller is
+  ; `$INSTDIR\uninstall.exe` itself, and Windows refuses to delete
+  ; files from the running exe's directory, so every Delete/RmDir in
+  ; the section failed silently. Log the resolved context so the
+  ; harness can prove the section ran against the right $INSTDIR.
+  DetailPrint "Uninstall $INSTDIR (CMDLINE: $CMDLINE)"
+
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
   !endif
@@ -863,8 +871,21 @@ Section Uninstall
   ; files (`ubol/_metadata/generated_indexed_rulesets`); it is not a
   ; declared resource, so remove it recursively or the non-recursive
   ; `RMDir "$INSTDIR"` below leaves the install tree behind. No-op when
-  ; absent.
+  ; absent. (Audit R-3: `$INSTDIR\ubol` itself is likewise app-owned —
+  ; remove it recursively too so `$INSTDIR` can empty and be removed;
+  ; anything else a user dropped in the install dir root stays theirs
+  ; to keep.)
+  ;
+  ; CI failure 49177609324: even with the recursive removes below, the
+  ; WHOLE tree survived a silent uninstall that exited 0 — the running
+  ; uninstaller lives at `$INSTDIR\uninstall.exe`, and NSIS cannot
+  ; delete files from its own running directory. The Tauri template's
+  ; temp-copy self-delete step is what makes the production path work;
+  ; the test harness launches the uninstaller directly, which is a
+  ; harness artifact, not a product bug. Keep the recursive removes —
+  ; they are required for the update-mode path too.
   RMDir /r "$INSTDIR\ubol\_metadata"
+  RmDir /r "$INSTDIR\ubol"
 
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"

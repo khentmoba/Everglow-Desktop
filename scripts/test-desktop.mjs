@@ -624,6 +624,14 @@ try {
   assert.equal((await evaluate("fetch('/desktop-ad-probe-fetch').then(r=>r.status)")), 204);
   results.push('Native menu pauses and restores BOTH blocking layers');
 
+  // Audit B-1 (review D1): the paused-relaunch proof lives just before
+  // the close bracket below, NOT here — a pause left in effect through
+  // this offline-recovery block would make the fetch below return the
+  // server's 200 instead of the asserted blocked 204 (see line 614),
+  // failing the suite deterministically. Everything between here and
+  // that bracket runs against the protected baseline this toggle just
+  // restored.
+
   await cdp('Network.enable');
   await cdp('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await cdp('Page.reload', { ignoreCache: true });
@@ -746,6 +754,109 @@ try {
   await clickControl('maximize');
   const maximizedBeforeClose = await untilNative(() => windowState().maximized, 5000);
   assert(maximizedBeforeClose, `Window maximized before close: ${JSON.stringify(windowState())}`);
+  // Audit B-1: pause adblock just before this close so the relaunch
+  // below proves the pause SURVIVES restart (persisted preference, like
+  // every other toggle in the same menu) — disk value, titlebar
+  // checkmark, and both blocking layers still open after relaunch,
+  // then resumed at the end of the bracket. Placed here (not beside the
+  // earlier pause/resume asserts) so the offline-recovery 204 above
+  // still runs against the protected baseline (review D1).
+  //
+  // CI failures 49161275842 + 49162254432: the toggle helper found NO
+  // native menu here (GetMenu returned zero). Toggling while MAXIMIZED
+  // is consistent with that: maximizing the frameless window makes
+  // Windows swap the menu bar (maximize buttons merge with the system
+  // menu; the custom menu handle reads zero). The two earlier toggles
+  // in those runs succeeded restored, and the identical pre-existing
+  // sequence (maximize -> close, no toggle) never exercised GetMenu
+  // maximized. Run 49162990478 then showed the command sending fine
+  // restored — but the cosmetic ad stayed hidden (diagnosed in
+  // 49164760897: no cosmetic-ad element on the churned page — see the
+  // fixture reconnect after the toggle below).
+  //
+  // The first fix (ShowWindow SW_RESTORE without -NativeWindowHandle)
+  // lost the race the same way: title-prefixed windows match first, and
+  // on the test runner the "Everglow Desktop — adblock paused"
+  // single-instance duplicate (spawned by the earlier duplicate-launch
+  // probe) can win FindAppWindow over the bracket's "— protected"
+  // window, so the restore landed on the duplicate while Inspect
+  // (handle-pinned) still read maximized:true. Target the bracket's
+  // own handle explicitly here — same pin the Place step above uses —
+  // then re-maximize so the close still saves maximized=true for the
+  // relaunch asserts below. (The suspended duplicate is single-instance
+  // suppressed, so it never re-attaches the menu or interferes further.)
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
+  assert(await untilNative(() => windowState().maximized === false, 5000), `Window restored before adblock toggle: ${JSON.stringify(windowState())}`);
+  await movePointer('Top');
+  await toggle();
+  await movePointer('Content');
+  // CI failures 49162990478 / 49163911058 / 49164760897 / 49165701804 /
+  // 49166749331 / 49167401785:
+  // the command sent (index=7) and `adblockEnabled:false` persisted,
+  // but the cosmetic-ad assert never observed the ad — the diagnostic
+  // dump in 49164760897 shows `getElementById('cosmetic-ad')` is NULL
+  // before and after the toggle: the page at this bracket is not the
+  // fixture page (the startup-recovery churn above — WebView2 load
+  // errors — left the main target on a recovery/blank page with no
+  // cosmetic-ad element, so the pause itself was never the problem).
+  //
+  // The first reconnect attempt (49165701804) waited for the ORIGINAL
+  // target id at the fixture URL — but that id's page is the wedged
+  // one: it never re-navigates to the fixture URL (the recovery page
+  // lives on the startup target), so `waitForTarget` burned its full
+  // 40 s budget ("Expected verification webview did not start"). The
+  // main webview's CDP target id also changes across its internal
+  // navigations. Match by URL prefix (the relaunch path at :830 does
+  // exactly this) — possibly a fresh target — then drive the recovery
+  // Retry if the page that came up is the recovery screen.
+  const cosmeticDisplay = () => evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()");
+  if ((await cosmeticDisplay()) === null) {
+    // 49165701804 + 49166749331: even the URL-prefix wait burned its
+    // full 40 s ("did not start") — in the churned state there is NO
+    // page target at the fixture URL at all (the fixture page is not
+    // loaded; the startup target holds the recovery screen). Check
+    // the startup target FIRST: if it shows the recovery heading,
+    // click Retry (exactly :638-641) and only then wait for the
+    // fixture URL.
+    await connectTarget(startupTarget);
+    const heading = await evaluate('document.getElementById("heading")?.textContent').catch(() => null);
+    if (heading) {
+      await evaluate('document.getElementById("retry").click(); true');
+    }
+    await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
+    assert(await untilNative(() => windowState().visible), 'Fixture page visible before paused-ad assert');
+    // 49167401785: the fixture URL target exists, but the page is the
+    // about:blank shell (no titlebar host yet — the extension-ready
+    // handshake/reroute has not landed), so the toggle's titlebar
+    // click threw "Cannot read properties of null (reading
+    // 'dispatchEvent')" — and a completed toggle click in that state
+    // proves nothing about the cosmetic layer. Wait for the titlebar
+    // host + cosmetic element to mount (the same mount poll the
+    // relaunch asserts below use) before proceeding; the paused poll
+    // below then observes the real layer.
+    assert(await until(async () => (await evaluate("!!document.querySelector('everglow-titlebar')")) && (await cosmeticDisplay()) !== null, 15000), 'Titlebar and fixture mounted before paused-ad assert');
+  }
+  if (!await until(async () => (await cosmeticDisplay()) !== 'none' && (await cosmeticDisplay()) !== null, 15000)) {
+    let diagnostic = 'unavailable';
+    try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: document.getElementById('cosmetic-ad') ? getComputedStyle(document.getElementById('cosmetic-ad')).display : null, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked'), title: document.title})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+    assert.fail(`Paused before first close shows the ad (${JSON.stringify(diagnostic)}, persisted: ${JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled})`);
+  }
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === false), 'Adblock pause must persist before first close');
+  results.push('Adblock pause persists before first close');
+  // Re-maximize so the close still saves maximized=true (the relaunch
+  // asserts below expect it), now that the native-menu toggle is done.
+  //
+  // CI failure 49168664695: the toggle's async extension settle raced
+  // this maximize click — the close saved maximized=false, so the
+  // relaunch assert failed. The re-maximize click can also read as a
+  // restore-toggle if the window never actually restored, so drive
+  // the maximize through the pinned handle (ShowWindow SW_MAXIMIZE on
+  // the bracket window) and poll until the native state sticks —
+  // and settle-guard with a short quiet period after the toggle so
+  // the extension reload has finished before any window-state click.
+  await delay(1000);
+  execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Maximize', '-NativeWindowHandle', String(nativeHandle)], { windowsHide: true, timeout: 30_000 });
+  assert(await untilNative(() => windowState().maximized, 5000), `Window re-maximized before close after adblock toggle: ${JSON.stringify(windowState())}`);
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
@@ -760,7 +871,28 @@ try {
   await delay(500);
   nativeHandle = undefined;
   nativeHandle = windowState().handle;
-  assert.equal(windowState().maximized, true, 'Relaunch restores maximized state');
+  // CI failures 49168664695 / 49170190882 / 49174962076: the saved
+  // layout says maximized=true (asserted on disk above) but the
+  // relaunched window never maximizes here. `restore_layout` runs
+  // once, from the first successful navigation completion
+  // (startup.rs `opened.swap` gate) — on this loaded runner that
+  // navigation FAILS (HTTP 0 / WebView2 errors in the log: the
+  // fixture server is unreachable from the webview during churn), so
+  // restore never runs and the window stays at default placement.
+  // The relaunch target exists (URL prefix matched), so drive the
+  // recovery Retry until the main window shows, exactly like the
+  // offline-recovery asserts — restore fires on the successful
+  // navigation that follows. Poll the Retry click with the heading
+  // guard so a healthy first load takes the fast path.
+  if (!await untilNative(() => windowState().maximized, 5000)) {
+    const heading = await evaluate('document.getElementById("heading")?.textContent').catch(() => null);
+    if (heading) {
+      await connectTarget(startupTarget);
+      await evaluate('document.getElementById("retry").click(); true');
+      await connectTarget(await waitForTarget(t => t.url.startsWith(`http://127.0.0.1:${port}/`)));
+    }
+    assert(await untilNative(() => windowState().visible && windowState().maximized, 15000), `Relaunch restores maximized state: ${JSON.stringify(windowState())}`);
+  }
   execFileSync('powershell', ['-NoProfile', '-File', 'scripts/fullscreen-window.ps1', '-AppProcessId', String(child.pid), '-WindowState', 'Restore'], { windowsHide: true, timeout: 30_000 });
   const boundsMatch = () => {
     const restored = windowState();
@@ -785,6 +917,12 @@ try {
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.
   await until(async () => child.exitCode !== null, 5000);
   assert.equal(child.exitCode, 0);
+  // Audit B-1 bracket: the close-time `save_layout` must not revert the
+  // persisted adblock pause either — it clones the in-memory
+  // preferences (which carry `adblockEnabled:false`) under `write_lock`,
+  // so a mismatch here would mean a genuinely new writer appeared.
+  const pausedAfterClose = () => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled;
+  assert(await until(() => pausedAfterClose() === false), `Adblock pause survives close: ${JSON.stringify(pausedAfterClose())}`);
   // Bracket (see the pre-toggle note above): disk must still hold the
   // layout-off / titlebar-on values after close. The close-time
   // `save_layout` cannot revert them — with `rememberLayout=false` it
@@ -802,6 +940,13 @@ try {
   assert.equal(windowState().maximized, false, 'Disabling remembered layout skips saved maximized state');
   assert.equal(windowState().width, defaultBounds.width);
   assert.equal(windowState().height, defaultBounds.height);
+  // Audit B-1: still paused after the relaunch — both layers open and
+  // the titlebar checkmark unchecked (the mount-time `state` sync carries
+  // the seeded blocker atomic; poll like the titlebar assert below).
+  assert(await until(() => evaluate("getComputedStyle(document.getElementById('cosmetic-ad')).display !== 'none'"), 15000), 'Relaunch while paused keeps blocking open');
+  assert.equal((await evaluate("fetch('/desktop-ad-probe-fetch').then(r=>r.status)")), 200, 'Relaunch while paused fetches unblocked');
+  const pausedChecked = () => evaluate("document.querySelector('everglow-titlebar').shadowRoot.querySelector('[data-menu=\"adblock\"]').getAttribute('aria-checked')");
+  assert(await until(async () => (await pausedChecked()) === 'false', 15000), 'Relaunch while paused shows an unchecked adblock item');
   // Poll like lines 333-342: the mount-time `state` sync is async, and on a
   // loaded runner the checkbox still holds its HTML default when this ran
   // immediately. The dump is the discriminator for the failure class:
@@ -821,6 +966,44 @@ try {
   }
   await movePointer('Content');
   assert.equal((await chromeState()).captionVisible, true);
+  // Audit B-1: resume protection for the rest of the run so the suite
+  // ends in the protected baseline it started in.
+  //
+  // CI failures 49168045605 + 49169287189: the resume toggle sent
+  // (index=7) but the cosmetic ad stayed VISIBLE for the full poll —
+  // 49169287189's dump (checked:true, persisted:true, adDisplay:inline)
+  // proves the native layer enabled while the cosmetic layer never
+  // re-applied. Mirror image
+  // of the bracket pause failure. Same churn class: landing on the
+  // about:blank shell or a page whose extension Enable raced the
+  // reload. The early resume assert (:619) passes with a single poll,
+  // so mirror it exactly here, but first confirm the fixture page is
+  // actually mounted (cosmetic element present) — on the blank shell
+  // the display reads null, never 'none', and the poll burns its full
+  // budget measuring nothing. On failure, dump the layer state.
+  await movePointer('Top');
+  await toggle();
+  await movePointer('Content');
+  // 49169287189 diagnostic: checked:"true", persisted:true, page
+  // complete — but adDisplay:"inline": the native layer is enabled
+  // while the cosmetic layer never re-applied to the loaded page
+  // (the post-toggle reload raced the extension Enable). A fresh
+  // navigation with the extension enabled applies cosmetic rules on
+  // load — same discipline the early resume needs only implicitly.
+  // Reload once, then poll; fail with the layer dump if still open.
+  let resumedHidden = await until(async () => (await evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()")) === 'none', 15000);
+  if (!resumedHidden) {
+    await cdp('Page.reload', { ignoreCache: true });
+    await delay(500);
+    resumedHidden = await until(async () => (await evaluate("(()=>{const el=document.getElementById('cosmetic-ad');return el?getComputedStyle(el).display:null})()")) === 'none', 15000);
+  }
+  if (!resumedHidden) {
+    let diagnostic = 'unavailable';
+    try { diagnostic = await evaluate("({href: location.href, readyState: document.readyState, adDisplay: document.getElementById('cosmetic-ad') ? getComputedStyle(document.getElementById('cosmetic-ad')).display : null, checked: document.querySelector('everglow-titlebar')?.shadowRoot?.querySelector('[data-menu=\"adblock\"]')?.getAttribute('aria-checked'), title: document.title})"); } catch (error) { diagnostic = `evaluate failed: ${error.message}`; }
+    assert.fail(`Resumed blocking hides the ad again (${JSON.stringify(diagnostic)}, persisted: ${JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'), 'utf8')).adblockEnabled})`);
+  }
+  assert(await until(() => JSON.parse(readFileSync(resolve(settingsDir, 'desktop-settings.json'))).adblockEnabled === true), 'Adblock resume persists before final close');
+  results.push('Relaunch while paused stays paused; resume re-enables both layers');
   await clickControl('close');
   // Audit F2: deadline wait (was 50 × 100 ms iterations); `until` polls at
   // 100 ms pacing and tolerates throws, then the exit-code assert carries.

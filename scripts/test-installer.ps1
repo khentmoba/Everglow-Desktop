@@ -89,6 +89,58 @@ try {
   RunInstaller '/S /UPDATE' 1638
   Assert ((Get-ItemProperty $uninstallKey).DisplayVersion -eq '99.0.0') 'Downgrade is refused before changing registration'
   Assert ((Get-FileHash -LiteralPath (Join-Path $installDir 'everglow-desktop.exe')).Hash -eq $exeHash) 'Downgrade leaves installed files intact'
+
+  # Audit R-3: seed the runtime-generated extension cache tree the way a
+  # real first run would (WebView2 writes ubol/_metadata/generated_*),
+  # then uninstall for real and assert the install dir is fully gone —
+  # before the installer fix, the non-recursive ancestor RMDir failed on
+  # the non-empty dirs and left ubol/_metadata/… behind, which the old
+  # fixture masked by recursively removing the install dir itself.
+  $seededMetadata = Join-Path $installDir 'ubol\_metadata\generated_indexed_rulesets'
+  New-Item -ItemType Directory -Path $seededMetadata -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $seededMetadata 'seeded-cache.bin') -Value 'runtime cache'
+  # Route through the registered UninstallString via cmd — quoting
+  # preserved, so the path splits correctly even with spaces.
+  # Launching $INSTDIR\uninstall.exe directly runs the uninstaller
+  # from its own install dir (CI 49177609324: exit 0, whole tree left);
+  # the first routing attempt (49179298862) still left everything
+  # because it dropped the quotes around the exe path and Start-Process
+  # split on the space in "Everglow Installer Test".
+  #
+  # CI 49185892035: even quoted through cmd /c, the uninstall exited 0
+  # in <1 s with the whole tree intact and an EMPTY uninstall log —
+  # the launcher process returned before the uninstaller body ran
+  # (Start-Process/cmd returned cmd's exit, the real uninstaller is a
+  # grandchild still working or already exited via the temp-copy
+  # self-delete dance). Wait for the uninstall REGISTRY KEY to vanish
+  # (the section removes it at the end) before asserting the tree —
+  # that is the completion signal, not the launcher's exit code.
+  $uninstallString = (Get-ItemProperty $uninstallKey).UninstallString
+  Assert ($uninstallString -match 'uninstall\.exe') "Registered uninstall string points at the uninstaller: $uninstallString"
+  $uninstallLog = Join-Path $env:TEMP 'everglow-uninstall.log'
+  Remove-Item -LiteralPath $uninstallLog -Force -ErrorAction SilentlyContinue
+  $u = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $uninstallString /S" -WindowStyle Hidden -RedirectStandardOutput $uninstallLog -PassThru
+  if (-not $u.WaitForExit(120000)) { $u.Kill(); throw 'Production-path uninstall timed out' }
+  if (Test-Path -LiteralPath $uninstallLog) { Write-Output "UNINSTALL LOG:`n$(Get-Content -LiteralPath $uninstallLog -Raw)" }
+  $uninstallDeadline = (Get-Date).AddSeconds(60)
+  while ((Test-Path $uninstallKey) -and (Get-Date) -lt $uninstallDeadline) { Start-Sleep -Milliseconds 500 }
+  Assert (-not (Test-Path $uninstallKey)) 'Production-path uninstall removed the registration key'
+  Assert ($u.ExitCode -eq 0) "Production-path uninstall exits 0 (actual $($u.ExitCode))"
+  # CI failures 49172588090 + 49175397051 (intermittent): the uninstall
+  # exits 0 but the install dir still exists on the immediate read —
+  # RMDir /REBOOTOK and AV/indexing lag can leave the (now empty) dir
+  # momentarily visible after WaitForExit. Poll briefly; a genuinely
+  # leftover NON-EMPTY tree (the R-3 bug) still fails: only an empty
+  # dir may linger, and only for the settle window.
+  $deadline = (Get-Date).AddSeconds(15)
+  while ((Test-Path -LiteralPath $installDir) -and (Get-Date) -lt $deadline) {
+    $remaining = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue)
+    if ($remaining.Count -gt 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $leftovers = @()
+  if (Test-Path -LiteralPath $installDir) { $leftovers = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue) }
+  Assert ($leftovers.Count -eq 0) "Uninstall removes the whole install dir including runtime-generated ubol/_metadata (left: $($leftovers.FullName -join ', '))"
 } finally {
   # Every fixture path is fixed above; never touch the real Everglow installation.
   # Cleanup failure must warn, not throw: a throw here would mask the real
