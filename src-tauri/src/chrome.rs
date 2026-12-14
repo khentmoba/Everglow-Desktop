@@ -157,10 +157,16 @@ pub(crate) fn trusted(source: &str, verify: bool) -> bool {
     let Ok(url) = url::Url::parse(source) else {
         return false;
     };
+    // Audit: compare scheme/host/effective-port instead of the serialized
+    // origin string — `ascii_serialization()` elides the scheme-default
+    // port, so a verify port of 80 never matched the formatted
+    // `http://127.0.0.1:80` string and every titlebar message was
+    // rejected while the chrome was visibly mounted.
     crate::origins::allows_origin(&url)
         || (verify
-            && url.origin().ascii_serialization()
-                == format!("http://127.0.0.1:{}", crate::blocker::verification_port()))
+            && url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port_or_known_default() == Some(crate::blocker::verification_port()))
 }
 
 /// Audit F10: destructive window-control messages (`update:install`,
@@ -455,10 +461,15 @@ pub fn watch_top_edge(window: &WebviewWindow) {
                             log_error!("Top-edge reveal ({consecutive_failures} failures): {err}");
                         }
                         if consecutive_failures >= 100 {
-                            // The webview is gone while the HWND lingers (or the
-                            // HWND was reused): stop instead of logging forever.
-                            log_error!("Top-edge watcher giving up after {consecutive_failures} failures");
-                            break;
+                            // Audit: never give up for the session. The HWND
+                            // is re-resolved fresh every poll, so a lingering
+                            // HWND with a transiently dead page recovers on
+                            // its own — breaking here would permanently
+                            // disable the reveal until restart. Reset the
+                            // counter and keep polling at the capped backoff;
+                            // the HWND-gone paths above remain the only exits.
+                            log_error!("Top-edge watcher resetting failure counter after {consecutive_failures} failures (continuing at capped backoff)");
+                            consecutive_failures = 1;
                         }
                     }
                 }

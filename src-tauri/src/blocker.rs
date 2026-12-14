@@ -197,6 +197,13 @@ fn bundled_engine() -> Engine {
             // daily refresh (or a relaunch after a fixed install) restores
             // real rules. An empty engine blocks nothing but must never crash.
             log_error!("Bundled adblock snapshot unreadable ({err:?}); starting with no rules");
+            // Audit: fail-open must be visible, like every other
+            // degradation — latch the session-long inspection-failure
+            // flag so the titlebar shows "ads may slip through" instead
+            // of "protected" while an empty engine blocks nothing. The
+            // uBOL extension layer still protects, but the native layer
+            // is down and the user must know.
+            crate::INSPECTION_FAILED.store(true, std::sync::atomic::Ordering::Release);
             engine
         }
     }
@@ -935,13 +942,30 @@ impl Blocker {
                     // same-pid process (pid reuse); live temps of a
                     // concurrent process carry a different pid.
                     sweep_stale_temps(&cache_path);
-                    // Audit P2 follow-up: install the bundled engine first
-                    // (generation-guarded like every other swap below) so
-                    // the empty starting engine only lives until this
-                    // deserialize finishes, whichever path follows. A
-                    // concurrent refresh() (generation != 0) stays
-                    // authoritative and skips every swap here.
-                    if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                    // Audit: on the common path the on-disk snapshot is
+                    // deserialized immediately below — installing the
+                    // bundled engine first was pure waste (deserialize
+                    // ~3.7 MB, swap, drop) on every launch. Load the
+                    // snapshot first, under the same generation guards;
+                    // install the bundled engine only when no usable
+                    // on-disk snapshot exists. "Usable" is judged by the
+                    // same gates `load_snapshot` itself applies
+                    // (`snapshot_is_current` + the size cap): an
+                    // oversized/stale snapshot that `snapshot_is_current`
+                    // calls current (e.g. a corrupt file newer than the
+                    // cache) still gets the bundled install, so the
+                    // session never strands on an empty engine when the
+                    // cache text is also missing. A concurrent refresh()
+                    // (generation != 0) stays authoritative throughout.
+                    // The fail-open window grows by one snapshot-load
+                    // duration, but navigation is already gated on the
+                    // multi-second extension-ready handshake, so the
+                    // exposure is nil.
+                    let snapshot_usable = deferred_snapshot
+                        && std::fs::metadata(snapshot_path(&cache_path))
+                            .map(|meta| meta.len() <= MAX_SNAPSHOT_BYTES)
+                            .unwrap_or(false);
+                    if writer.snapshot_generation.load(Ordering::Acquire) == 0 && !snapshot_usable {
                         let bundled = bundled_engine();
                         let _guard = writer
                             .snapshot_lock
@@ -1007,6 +1031,29 @@ impl Blocker {
                         }
                         deferred_cache_parse = read_cached_text(&cache_path);
                         if deferred_cache_parse.is_none() {
+                            // Review D7: the snapshot was metadata-usable
+                            // but `load_snapshot` rejected it (corrupt
+                            // bytes, size race, snapshot turned stale)
+                            // and the cache text also misses — install
+                            // the bundled engine (generation-guarded)
+                            // instead of stranding the session on the
+                            // empty starting engine until refresh. (The
+                            // pre-audit path installed bundled first, so
+                            // this covered the case.)
+                            if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                                let bundled = bundled_engine();
+                                if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                                    let mut slot = writer
+                                        .engine
+                                        .write()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    if writer.snapshot_generation.load(Ordering::Acquire) == 0 {
+                                        let old = std::mem::replace(&mut *slot, bundled);
+                                        drop(slot);
+                                        drop(old);
+                                    }
+                                }
+                            }
                             return;
                         }
                     }
@@ -1492,7 +1539,10 @@ pub fn allow_navigation(url: &Url, verify: bool) -> bool {
         || (verify
             && url.scheme() == "http"
             && url.host_str() == Some("127.0.0.1")
-            && url.port() == Some(verification_port()))
+            // Audit: `Url::port()` is `None` for the scheme default, so a
+            // verify port of 80 (the http default) denied every loopback
+            // navigation. `port_or_known_default()` resolves it.
+            && url.port_or_known_default() == Some(verification_port()))
 }
 
 #[cfg(test)]
@@ -2731,6 +2781,27 @@ mod tests {
             let file = std::fs::File::create(&snapshot).unwrap();
             file.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
         }
+        assert!(load_snapshot(&cache).is_none());
+        let blocker = Blocker::new(&cache, false, true);
+        wait_for_engine(&blocker);
+        assert!(blocker.blocks("https://ad.doubleclick.net/ad.js", HOME, "script"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_usable_snapshot_falls_back_to_bundled() {
+        // Review D7: a corrupt-but-current snapshot (metadata-usable, so
+        // the bundled install is skipped) that `load_snapshot` rejects,
+        // with no cache text either, must still degrade to the bundled
+        // engine instead of stranding the session on the empty starting
+        // engine.
+        let dir =
+            std::env::temp_dir().join(format!("everglow-corruptsnap-test-{}", std::process::id()));
+        let cache = dir.join("adblock-lists.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot = snapshot_path(&cache);
+        // Under the size cap but not a valid serialized engine.
+        std::fs::write(&snapshot, b"definitely not a serialized adblock engine").unwrap();
         assert!(load_snapshot(&cache).is_none());
         let blocker = Blocker::new(&cache, false, true);
         wait_for_engine(&blocker);

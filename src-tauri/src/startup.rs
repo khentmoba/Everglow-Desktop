@@ -96,6 +96,58 @@ fn sync(app: &AppHandle) {
     }
 }
 
+/// Throttle for steady-state navigation-failure logs (audit): first
+/// failure and every 100th thereafter. Pure so the policy is
+/// unit-testable (the COM failure itself is not).
+fn should_log_navigation_failure(count: u64) -> bool {
+    count == 1 || count.is_multiple_of(100)
+}
+
+/// Whether a steady-state (`ready`) navigation's transient COM failure
+/// should end the session: never (audit). Only the initial
+/// loading→ready transition is fatal — see the `NavigationCompleted`
+/// handler. Pure so the decision is unit-testable without COM.
+fn navigation_failure_is_fatal(phase: &str) -> bool {
+    phase != "ready"
+}
+
+fn steady_navigation_com_failure(context: &str, err: &windows::core::Error) {
+    // Audit: a transient COM read failure on a healthy, already-ready
+    // session must not tear the window down to the recovery screen. Log
+    // throttled (mirroring sync's counter above) so a permanently
+    // broken handler leaves a trace instead of an invisible loop.
+    static NAV_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+        std::sync::OnceLock::new();
+    let count = NAV_FAILURES
+        .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+        .fetch_add(1, Ordering::Relaxed)
+        + 1;
+    if should_log_navigation_failure(count) {
+        log_error!("{context} (steady state, ignoring; failure #{count}): {err}");
+    }
+}
+
+/// Steady-state genuine load failure (review D6): the HTTP status /
+/// WebErrorStatus line is already the diagnostic the fatal path logs,
+/// so no synthetic COM error is invented here — throttled like the
+/// COM-read sibling, but the line stays exactly the plain one.
+fn steady_navigation_genuine_failure(status: i32, error: i32) {
+    // Audit: a genuine load failure on a healthy, already-ready session
+    // must not tear the window down to the recovery screen — log the
+    // same plain line the fatal path uses, throttled (mirroring
+    // `steady_navigation_com_failure`'s counter pattern) so a reachable
+    // broken page cannot spam the log.
+    static NAV_GENUINE_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
+        std::sync::OnceLock::new();
+    let count = NAV_GENUINE_FAILURES
+        .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+        .fetch_add(1, Ordering::Relaxed)
+        + 1;
+    if should_log_navigation_failure(count) {
+        log_error!("Everglow did not load: HTTP {status}, WebView2 error {error}");
+    }
+}
+
 fn is_error(app: &AppHandle) -> bool {
     app.state::<StartupState>()
         .status
@@ -307,13 +359,22 @@ pub(crate) fn clear_browser_crash(app: &AppHandle) {
 }
 
 pub fn fail(app: &AppHandle, message: &str) {
+    // Audit: evaluate `last_error()` (which takes the global log mutex)
+    // before acquiring the status lock, so concurrent `sync()`/`is_ready()`
+    // never block on disk I/O behind this guard. A concurrent `log_error!`
+    // racing in between can make `details` name a sibling failure instead
+    // of this one (review D3) — acceptable: the detail is diagnostic
+    // context on the recovery screen, not the failure itself, and the
+    // alternative (holding the status lock across disk I/O) couples every
+    // UI-facing state read to disk latency.
+    let details = crate::diagnostics::last_error().unwrap_or_default();
     *app.state::<StartupState>()
         .status
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Status {
         phase: "error",
         message: message.into(),
-        details: crate::diagnostics::last_error().unwrap_or_default(),
+        details,
     };
     show_failure(app);
 }
@@ -368,18 +429,42 @@ fn watch_timeout(app: &AppHandle) {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         let timed_out = {
             let state = app.state::<StartupState>();
-            let mut status = state
+            // Audit: build the log line and Status outside the status lock —
+            // `log_error!` takes the global log mutex and writes to disk
+            // (possible rotation rename/truncate), and `last_error()`
+            // takes the same mutex. Holding the status guard across either
+            // couples UI-facing state reads (`sync`/`is_ready`) to disk
+            // behavior for the duration of the I/O.
+            let status = state
                 .status
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if state.generation.load(Ordering::Acquire) == generation && status.phase == "loading" {
+                drop(status);
+                // Log first, then capture details (review D3): `log_error!`
+                // updates `last_error`, and the pre-audit order set the
+                // timeout screen's details to this very line. Capturing
+                // before the write guaranteed a stale detail.
                 log_error!("Everglow did not finish loading within 30 seconds");
-                *status = Status {
+                let error_status = Status {
                     phase: "error",
                     message: "Everglow is taking longer than expected. Check your internet connection, then try again.".into(),
                     details: crate::diagnostics::last_error().unwrap_or_default(),
                 };
-                true
+                let mut status = state
+                    .status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                // Re-check under the lock: another thread may have advanced
+                // the phase or generation during the unlocked I/O above.
+                if state.generation.load(Ordering::Acquire) == generation
+                    && status.phase == "loading"
+                {
+                    *status = error_status;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -469,7 +554,19 @@ fn create_window(app: &AppHandle, profile: &std::path::Path, verify: bool) -> ta
             )
         })();
         if let Err(error) = result {
+            // Audit: a failed controls install means the recovery window's
+            // Retry/Close buttons are inert (their postMessage calls have
+            // no listener) while the process holds the single-instance
+            // lock. Escalate like the main-window install failures in
+            // `main.rs` instead of showing a dead recovery screen; the
+            // window-close X still exits, but Retry must not be a trap.
+            // The fatal dialog runs on its own thread (see
+            // `fatal_startup`), so this never re-enters dispatch from
+            // inside the `with_webview` frame.
             log_error!("Startup controls: {error}");
+            crate::fatal_startup(
+                "Could not prepare the recovery screen. Update Microsoft Edge WebView2 Runtime, then retry.",
+            );
         }
     })?;
     Ok(())
@@ -513,8 +610,19 @@ pub fn install(
                 // navigates to HOME.
                 let mut source = PWSTR::null();
                 if let Err(err) = source_core.Source(&mut source) {
-                    log_error!("Navigation source: {err}");
-                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    // Audit: only a not-yet-ready session fails on a COM
+                    // read failure. A session already at "ready" keeps
+                    // running (throttled log) — the navigation itself may
+                    // have succeeded, and tearing it down would destroy
+                    // playback state on a transient read error.
+                    if navigation_failure_is_fatal(
+                        window.state::<StartupState>().status.lock().unwrap_or_else(|error| error.into_inner()).phase,
+                    ) {
+                        log_error!("Navigation source: {err}");
+                        fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    } else {
+                        steady_navigation_com_failure("Navigation source", &err);
+                    }
                     return Ok(());
                 }
                 let Ok(url) = url::Url::parse(&take_pwstr(source)) else { return Ok(()); };
@@ -523,9 +631,17 @@ pub fn install(
             let mut success = BOOL::default();
             if let Err(err) = args.IsSuccess(&mut success) {
                 // A COM failure here must not abort the handler silently and
-                // strand the user on the startup screen until the watchdog.
-                log_error!("Navigation completion check: {err}");
-                fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                // strand the user on the startup screen until the watchdog —
+                // but on an already-ready session it is transient noise, not
+                // a load failure (audit): log throttled and keep running.
+                if navigation_failure_is_fatal(
+                    window.state::<StartupState>().status.lock().unwrap_or_else(|error| error.into_inner()).phase,
+                ) {
+                    log_error!("Navigation completion check: {err}");
+                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                } else {
+                    steady_navigation_com_failure("Navigation completion check", &err);
+                }
                 return Ok(());
             }
             // ICoreWebView2NavigationCompletedEventArgs2 needs a recent WebView2
@@ -539,13 +655,34 @@ pub fn install(
             if !success.as_bool() || status >= 400 {
                 let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
                 if let Err(err) = args.WebErrorStatus(&mut error) {
-                    log_error!("Navigation error status: {err}");
-                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    // Same steady-state guard as the Source/IsSuccess reads
+                    // above (audit): a failed WebErrorStatus read on an
+                    // already-ready session is transient; only the initial
+                    // load is fatal.
+                    if navigation_failure_is_fatal(
+                        window.state::<StartupState>().status.lock().unwrap_or_else(|error| error.into_inner()).phase,
+                    ) {
+                        log_error!("Navigation error status: {err}");
+                        fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    } else {
+                        steady_navigation_com_failure("Navigation error status", &err);
+                    }
                     return Ok(());
                 }
                 if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                    log_error!("Everglow did not load: HTTP {status}, WebView2 error {}", error.0);
-                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    // Review D6: the same steady-state policy as the COM-read
+                    // failures above — a genuine load failure on an
+                    // already-ready session (a page reload that 5xxs, a dead
+                    // redirect) must not tear the session down to the
+                    // recovery screen; only the initial load is fatal.
+                    if navigation_failure_is_fatal(
+                        window.state::<StartupState>().status.lock().unwrap_or_else(|error| error.into_inner()).phase,
+                    ) {
+                        log_error!("Everglow did not load: HTTP {status}, WebView2 error {}", error.0);
+                        fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
+                    } else {
+                        steady_navigation_genuine_failure(status, error.0);
+                    }
                 }
                 return Ok(());
             }
@@ -611,7 +748,10 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::{local_source, should_stop_restarting, CrashRecord, CRASH_WINDOW_SECS};
+    use super::{
+        local_source, navigation_failure_is_fatal, should_log_navigation_failure,
+        should_stop_restarting, CrashRecord, CRASH_WINDOW_SECS,
+    };
     #[test]
     fn recovery_controls_only_accept_the_bundled_page() {
         assert!(local_source("http://tauri.localhost/index.html"));
@@ -623,6 +763,32 @@ mod tests {
         ] {
             assert!(!local_source(source));
         }
+    }
+
+    #[test]
+    fn steady_state_navigation_failures_are_not_fatal() {
+        // Audit: only the initial loading→ready transition may fail on a
+        // COM read failure; an already-ready session keeps running.
+        assert!(!navigation_failure_is_fatal("ready"));
+        for phase in ["loading", "error", ""] {
+            assert!(
+                navigation_failure_is_fatal(phase),
+                "phase {phase:?} must be fatal"
+            );
+        }
+    }
+
+    #[test]
+    fn steady_state_navigation_log_is_throttled() {
+        assert!(should_log_navigation_failure(1));
+        for count in 2..100 {
+            assert!(
+                !should_log_navigation_failure(count),
+                "count {count} must not log"
+            );
+        }
+        assert!(should_log_navigation_failure(100));
+        assert!(should_log_navigation_failure(200));
     }
 
     #[test]

@@ -29,6 +29,15 @@ fn should_log_request_failure(count: u64) -> bool {
 pub(crate) static INSPECTION_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Session bound on consecutive failed debounced layout-save retries
+/// (review D5; merged with upstream's `layout_retry_delay` backoff on
+/// rebase): the debouncer's operative give-up is the backoff policy's
+/// 6-retry budget (`layout_retry_delay` returns `None`), and this cap
+/// documents the outer bound — a permanently unwritable prefs file can
+/// never spin I/O + error logging for the whole session. Close/exit
+/// still save synchronously.
+const LAYOUT_SAVE_RETRY_CAP: u32 = 8;
+
 // 4-entry MRU cache for the per-request Referer classification (audit
 // M-2, widened in L-4). The Referer is the page URL — identical for the
 // dozens-to-hundreds of subresources on one page — but was re-parsed and
@@ -159,8 +168,12 @@ use windows::{
 fn layout_retry_delay(failed_attempts_in_generation: u32) -> Option<std::time::Duration> {
     // 500 ms base doubling per failure, capped at 30 s, budget of 6
     // retries (500ms, 1s, 2s, 4s, 8s, 16s ≈ 31.5 s of coverage).
-    const MAX_ATTEMPTS: u32 = 6;
-    if failed_attempts_in_generation >= MAX_ATTEMPTS {
+    // Review D5 (merged on rebase): the operative give-up defers to
+    // the named session cap `LAYOUT_SAVE_RETRY_CAP` (8) — this policy
+    // stops at 6, the cap const documents the outer bound, and the
+    // test pins the relationship.
+    let max_attempts = LAYOUT_SAVE_RETRY_CAP.min(6);
+    if failed_attempts_in_generation >= max_attempts {
         return None;
     }
     let shift = failed_attempts_in_generation.min(5);
@@ -1114,14 +1127,17 @@ fn main() {
             let debouncer_closed = Arc::clone(&layout_closed);
             tauri::async_runtime::spawn(async move {
                 let mut last_saved = 0u64;
-                // Audit R-2: failed-save attempt count for the currently
-                // unsaved generation (reset whenever the generation
-                // changes or a save lands). The previous code left
-                // `last_saved` stale but then `break`ed unconditionally,
-                // so no retry ever re-armed until the next move/resize —
-                // contradicting the P2-2 comment above. `continue` with
-                // bounded backoff (`layout_retry_delay`) keeps the retry
-                // the comment promised without spinning fsyncs.
+                // Audit R-2 + review D5 (merged on rebase): failed-save
+                // attempt count for the currently unsaved generation
+                // (reset whenever the generation changes or a save
+                // lands), with a hard retry cap so a permanently failing
+                // write (read-only prefs file) cannot spin I/O + logging
+                // forever — the pre-R-2 code left `last_saved` stale but
+                // then `break`ed unconditionally, so no retry ever
+                // re-armed until the next move/resize, contradicting the
+                // P2-2 comment above. `continue` with bounded backoff
+                // (`layout_retry_delay`) keeps the retry the comment
+                // promised; at the cap, fall back to the outer wait.
                 let mut failed_attempts: u32 = 0;
                 let mut failed_for_generation = 0u64;
                 'outer: loop {
@@ -1157,6 +1173,8 @@ fn main() {
                             // Still moving (or a notification was missed while
                             // sleeping): keep waiting for quiet instead of
                             // awaiting a notify that may never come again.
+                            failed_attempts = 0;
+                            failed_for_generation = seen;
                             continue;
                         }
                         if seen != last_saved {
@@ -1184,9 +1202,16 @@ fn main() {
                                 failed_attempts = 0;
                                 break;
                             }
-                            // Audit R-2: retry after quiet again (bounded
-                            // backoff above) instead of breaking out and
-                            // waiting for a move that may never come.
+                            // Audit R-2 + review D5: retry after quiet
+                            // again (bounded backoff above) instead of
+                            // breaking out and waiting for a move that may
+                            // never come — with a hard cap (8) so a
+                            // permanently unwritable prefs file cannot
+                            // spin I/O + `save_layout` logging forever.
+                            // At the cap, `layout_retry_delay` returns
+                            // `None` on the next quiet check and the loop
+                            // falls back to the outer wait; the close/exit
+                            // save is synchronous, so teardown is safe.
                             failed_attempts = failed_attempts.saturating_add(1);
                             continue;
                         }
@@ -1350,7 +1375,7 @@ fn main() {
 mod tests {
     use super::{
         layout_retry_delay, request_kind, second_instance_label, should_log_request_failure,
-        with_referer_classification,
+        with_referer_classification, LAYOUT_SAVE_RETRY_CAP,
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
@@ -1384,6 +1409,13 @@ mod tests {
         );
         assert_eq!(layout_retry_delay(6), None);
         assert_eq!(layout_retry_delay(u32::MAX), None);
+        // Review D5 (merged on rebase): the session bound
+        // `LAYOUT_SAVE_RETRY_CAP` stays above the operative 6-retry
+        // budget (the policy's `min(cap, 6)`), so the backoff gives up
+        // first and the cap can never be the path that drops a retry
+        // the policy still wants.
+        assert!(LAYOUT_SAVE_RETRY_CAP >= 6);
+        assert_eq!(layout_retry_delay(LAYOUT_SAVE_RETRY_CAP), None);
     }
 
     #[test]

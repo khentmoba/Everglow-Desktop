@@ -913,15 +913,20 @@ fn clear_dead_watchdog_sender() {
     *slot = None;
 }
 
-/// Schedule `job` to run after [`TOGGLE_WATCHDOG`] via the shared
-/// dispatcher; returns `false` when no dispatcher could be spawned (the
-/// caller degrades to no watchdog, the pre-watchdog behavior).
-fn schedule_watchdog(job: WatchdogJob) -> bool {
+/// Schedule `job_raw` to run after `delay` via the shared dispatcher;
+/// returns the job on failure so callers owning `!Send` continuations
+/// can drain it inline (see [`spawn_converge_watchdog`]) instead of
+/// dropping it unseen. The common case keeps [`TOGGLE_WATCHDOG`]; the
+/// cache-clear watchdog passes its own documented bound.
+fn schedule_watchdog_inner(
+    job_raw: WatchdogJob,
+    delay: std::time::Duration,
+) -> Result<(), WatchdogJob> {
     match watchdog_sender() {
         Some(tx) => {
-            match tx.send((std::time::Instant::now() + TOGGLE_WATCHDOG, job)) {
-                Ok(()) => true,
-                Err(_) => {
+            match tx.send((std::time::Instant::now() + delay, job_raw)) {
+                Ok(()) => Ok(()),
+                Err(std::sync::mpsc::SendError((_, job))) => {
                     // The dispatcher thread is gone (release uses
                     // `panic = "abort"`, so in practice this is a
                     // debug-build unwind or a future non-panicking
@@ -929,12 +934,30 @@ fn schedule_watchdog(job: WatchdogJob) -> bool {
                     // schedule respawn instead of losing every watchdog
                     // for the session.
                     clear_dead_watchdog_sender();
-                    false
+                    Err(job)
                 }
             }
         }
-        None => false,
+        None => Err(job_raw),
     }
+}
+
+/// Schedule `job` to run after [`TOGGLE_WATCHDOG`] via the shared
+/// dispatcher; returns `false` when no dispatcher could be spawned (the
+/// caller degrades to no watchdog, the pre-watchdog behavior).
+fn schedule_watchdog(job: WatchdogJob) -> bool {
+    matches!(schedule_watchdog_inner(job, TOGGLE_WATCHDOG), Ok(()))
+}
+
+/// Schedule a job on the shared dispatcher after `delay` for callers
+/// outside this module (the desktop cache-clear watchdog, audit): each
+/// watchdog keeps its own documented bound (the cache clear's 30 s)
+/// instead of inheriting the toggle dispatcher's 15 s. Returns whether
+/// the job was accepted; a refused schedule drops the job (the
+/// pre-dispatcher behavior) and leaves the slot empty so the next call
+/// retries the spawn.
+pub(crate) fn schedule_cache_watchdog(job: WatchdogJob, delay: std::time::Duration) -> bool {
+    matches!(schedule_watchdog_inner(job, delay), Ok(()))
 }
 
 /// Completion watchdog for `set_enabled` (audit follow-up): if WebView2
@@ -1033,7 +1056,9 @@ fn spawn_converge_watchdog(
     let trigger = converge_trigger::TimeoutTrigger::new(boxed);
     let watchdog_window = window.clone();
     let trigger = Arc::new(Mutex::new(Some(trigger)));
-    let scheduled = schedule_watchdog(Box::new(move || {
+    let deadline_trigger = Arc::clone(&trigger);
+    let deadline_window = watchdog_window.clone();
+    let job: WatchdogJob = Box::new(move || {
         let claimed = claim_toggle_settlement(generation);
         if claimed {
             log_error!("Toggle extension blocker: convergence timed out (reverting adblock state)");
@@ -1047,14 +1072,58 @@ fn spawn_converge_watchdog(
         // sink fire on a claim win (the restore above is already
         // claim-gated), so a normally settled convergence is a
         // no-op (the cell is already drained — `.take()`).
-        if let Err(error) = watchdog_window.run_on_main_thread(move || {
-            invoke_converge_timeout(trigger, generation, claimed);
+        if let Err(error) = deadline_window.run_on_main_thread(move || {
+            invoke_converge_timeout(deadline_trigger, generation, claimed);
         }) {
             crate::diagnostics::log_eval_failure("convergence watchdog callback hop", &error);
         }
-    }));
-    if !scheduled {
-        log_error!("Schedule convergence watchdog: dispatcher unavailable");
+    });
+    match schedule_watchdog_inner(job, TOGGLE_WATCHDOG) {
+        Ok(()) => {}
+        Err(_) => {
+            // Audit (review D1, round 2): scheduling failed (dispatcher
+            // spawn refused or send to a dead dispatcher). This runs on
+            // the UI thread *before* `converge_enable` has issued its
+            // `Enable`, so neither claim now (round 1's error: steals
+            // settlement/reload from the not-yet-issued Enable) nor drain
+            // now (round 2's error: fires the deferred install
+            // continuation before the Enable settles, violating its
+            // defer-until-settled contract) is safe. Arm the same
+            // deadline on Tauri's async runtime instead: after
+            // `TOGGLE_WATCHDOG`, claim + DESIRED-restore + hop exactly as
+            // the dispatcher job does. The `!Send` settlement cell is
+            // only ever touched inside the hop. The Enable completion
+            // still owns its exactly-once settlement; a dropped
+            // completion with no fallback deadline is covered by the
+            // generic 30 s startup watchdog (install path) and the
+            // toggle watchdog for the next toggle.
+            log_error!(
+                "Schedule convergence watchdog: dispatcher unavailable; arming fallback deadline"
+            );
+            let fallback_window = watchdog_window.clone();
+            let fallback_trigger = Arc::clone(&trigger);
+            // `async_runtime::spawn` is infallible (unlike `spawn_blocking`):
+            // same treatment as the startup `watch_timeout` task.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(TOGGLE_WATCHDOG).await;
+                let claimed = claim_toggle_settlement(generation);
+                if claimed {
+                    log_error!(
+                        "Toggle extension blocker: convergence timed out (reverting adblock state)"
+                    );
+                    DESIRED_ENABLED
+                        .store(EXTENSION_ENABLED.load(Ordering::Acquire), Ordering::Release);
+                }
+                if let Err(error) = fallback_window.run_on_main_thread(move || {
+                    invoke_converge_timeout(fallback_trigger, generation, claimed);
+                }) {
+                    crate::diagnostics::log_eval_failure(
+                        "convergence watchdog fallback callback hop",
+                        &error,
+                    );
+                }
+            });
+        }
     }
 }
 
