@@ -801,6 +801,14 @@ FunctionEnd
 Function un.onInit
   !insertmacro SetContext
 
+  ; Audit R-3 test (CI 49181939811): even quoted, the silent uninstall
+  ; exited 0 with NOTHING deleted — the running uninstaller is
+  ; `$INSTDIR\uninstall.exe` itself, and Windows refuses to delete
+  ; files from the running exe's directory, so every Delete/RmDir in
+  ; the section failed silently. Log the resolved context so the
+  ; harness can prove the section ran against the right $INSTDIR.
+  DetailPrint "Uninstall $INSTDIR (CMDLINE: $CMDLINE)"
+
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
   !endif

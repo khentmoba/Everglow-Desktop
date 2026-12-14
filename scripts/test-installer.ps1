@@ -108,8 +108,14 @@ try {
   # the space in "Everglow Installer Test".
   $uninstallString = (Get-ItemProperty $uninstallKey).UninstallString
   Assert ($uninstallString -match 'uninstall\.exe') "Registered uninstall string points at the uninstaller: $uninstallString"
-  $u = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $uninstallString /S" -WindowStyle Hidden -PassThru
+  # CI 49181939811: quoted invocation still exited 0 with the whole
+  # tree intact — capture the uninstaller's own log so the next run
+  # names the resolved $INSTDIR and whether the section ran at all.
+  $uninstallLog = Join-Path $env:TEMP 'everglow-uninstall.log'
+  Remove-Item -LiteralPath $uninstallLog -Force -ErrorAction SilentlyContinue
+  $u = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $uninstallString /S" -WindowStyle Hidden -RedirectStandardOutput $uninstallLog -PassThru
   if (-not $u.WaitForExit(120000)) { $u.Kill(); throw 'Production-path uninstall timed out' }
+  if (Test-Path -LiteralPath $uninstallLog) { Write-Output "UNINSTALL LOG:`n$(Get-Content -LiteralPath $uninstallLog -Raw)" }
   Assert ($u.ExitCode -eq 0) "Production-path uninstall exits 0 (actual $($u.ExitCode))"
   # CI failures 49172588090 + 49175397051 (intermittent): the uninstall
   # exits 0 but the install dir still exists on the immediate read —
