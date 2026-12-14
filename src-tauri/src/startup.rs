@@ -103,10 +103,13 @@ fn should_log_navigation_failure(count: u64) -> bool {
     count == 1 || count.is_multiple_of(100)
 }
 
-/// Whether a steady-state (`ready`) navigation's transient COM failure
-/// should end the session: never (audit). Only the initial
-/// loading→ready transition is fatal — see the `NavigationCompleted`
-/// handler. Pure so the decision is unit-testable without COM.
+/// Whether a steady-state (`ready`) navigation's transient COM-*read*
+/// failure (Source/IsSuccess/WebErrorStatus getter) should end the
+/// session: never (audit). Only the initial loading→ready transition
+/// is fatal for read failures — see the `NavigationCompleted` handler.
+/// Genuine load failures (a readable `!success` / HTTP ≥ 400) stay
+/// fatal in every phase: the E2E suite pins offline/HTTP failures to
+/// the recovery screen. Pure so the decision is unit-testable without COM.
 fn navigation_failure_is_fatal(phase: &str) -> bool {
     phase != "ready"
 }
@@ -124,27 +127,6 @@ fn steady_navigation_com_failure(context: &str, err: &windows::core::Error) {
         + 1;
     if should_log_navigation_failure(count) {
         log_error!("{context} (steady state, ignoring; failure #{count}): {err}");
-    }
-}
-
-/// Steady-state genuine load failure (review D6): the HTTP status /
-/// WebErrorStatus line is already the diagnostic the fatal path logs,
-/// so no synthetic COM error is invented here — throttled like the
-/// COM-read sibling, but the line stays exactly the plain one.
-fn steady_navigation_genuine_failure(status: i32, error: i32) {
-    // Audit: a genuine load failure on a healthy, already-ready session
-    // must not tear the window down to the recovery screen — log the
-    // same plain line the fatal path uses, throttled (mirroring
-    // `steady_navigation_com_failure`'s counter pattern) so a reachable
-    // broken page cannot spam the log.
-    static NAV_GENUINE_FAILURES: std::sync::OnceLock<std::sync::atomic::AtomicU64> =
-        std::sync::OnceLock::new();
-    let count = NAV_GENUINE_FAILURES
-        .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
-        .fetch_add(1, Ordering::Relaxed)
-        + 1;
-    if should_log_navigation_failure(count) {
-        log_error!("Everglow did not load: HTTP {status}, WebView2 error {error}");
     }
 }
 
@@ -670,19 +652,16 @@ pub fn install(
                     return Ok(());
                 }
                 if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                    // Review D6: the same steady-state policy as the COM-read
-                    // failures above — a genuine load failure on an
-                    // already-ready session (a page reload that 5xxs, a dead
-                    // redirect) must not tear the session down to the
-                    // recovery screen; only the initial load is fatal.
-                    if navigation_failure_is_fatal(
-                        window.state::<StartupState>().status.lock().unwrap_or_else(|error| error.into_inner()).phase,
-                    ) {
-                        log_error!("Everglow did not load: HTTP {status}, WebView2 error {}", error.0);
-                        fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
-                    } else {
-                        steady_navigation_genuine_failure(status, error.0);
-                    }
+                    // Genuine load failures stay fatal in every phase
+                    // (pre-audit behavior, now E2E-pinned by
+                    // scripts/test-desktop.mjs — "Offline navigation shows
+                    // recovery", "HTTP failure shows actionable recovery"):
+                    // an unusable main page must never sit visible behind
+                    // a throttled log line. Only *COM-read* failures of the
+                    // Source/IsSuccess/WebErrorStatus getters (above) are
+                    // transient-tolerated in steady state.
+                    log_error!("Everglow did not load: HTTP {status}, WebView2 error {}", error.0);
+                    fail(window.app_handle(), "Could not load Everglow. Check your internet connection, then try again.");
                 }
                 return Ok(());
             }
@@ -768,7 +747,9 @@ mod tests {
     #[test]
     fn steady_state_navigation_failures_are_not_fatal() {
         // Audit: only the initial loading→ready transition may fail on a
-        // COM read failure; an already-ready session keeps running.
+        // COM *read* failure; an already-ready session keeps running.
+        // (Genuine load failures are deliberately not covered here —
+        // they stay fatal in every phase; see the handler.)
         assert!(!navigation_failure_is_fatal("ready"));
         for phase in ["loading", "error", ""] {
             assert!(
