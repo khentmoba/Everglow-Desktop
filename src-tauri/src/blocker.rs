@@ -274,6 +274,15 @@ fn snapshot_is_current(cache: &Path, snapshot: &Path) -> bool {
 const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_JSON_STATE_BYTES: u64 = 1024 * 1024;
 
+/// Temp suffixes handed out by `write_bytes_atomic` (audit follow-up F2:
+/// unique per writer so concurrent writers never share a temp path).
+/// Module scope (not function-local) so tests can load the live value
+/// directly and plant temp-guard directories around the counter's next
+/// suffixes. PR #56 kept the counter function-local and added the pid
+/// component (`tmp<pid>-<n>`) for cross-process uniqueness — the plant
+/// test must therefore plant `tmp<pid>-<n>` names (see there).
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Metadata-length-first read: refuse oversized files before allocating for
 /// them (same pattern as `read_cached_text`). `None` on missing/error/
 /// oversized; callers fall back to their existing defaults.
@@ -389,7 +398,6 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     // shared `<path>.tmp`, landing a stale rename last and reverting the
     // newest value on disk. A per-call unique suffix removes the shared
     // temp entirely: each rename publishes exactly its own bytes.
-    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The pid separates writers across processes: production is
     // single-instance, but verify mode shares one settings dir across
@@ -522,7 +530,10 @@ fn read_cached_text(cache: &Path) -> Option<String> {
             log_error!("Adblock cache invalid; ignoring it");
             None
         }
-        Err(_) => None,
+        Err(_) => {
+            log_error!("Adblock cache is not valid UTF-8; ignoring it");
+            None
+        }
     }
 }
 
@@ -849,6 +860,13 @@ impl Blocker {
         // deserializing ~6.5 MB on the setup thread stalls first paint on
         // slow-disk/AV-hit machines, so the thread deserializes + swaps it.
         let mut deferred_cache_parse: Option<String> = None;
+        // Audit: the upgrade-path cache text used to be read + validated
+        // inline here (`read_cached_text`: bounded read + UTF-8 + full
+        // line-count scan), stalling first paint on the setup thread —
+        // only the parse was deferred. Flag it instead and read in the
+        // snapshot thread below (same pattern as the deferred-snapshot
+        // fallback). `deferred_cache_parse` is then only populated there.
+        let mut defer_cache_read = false;
         let mut deferred_snapshot = false;
         // Audit P2 follow-up: the bundled-snapshot deserialize (~3.7 MB
         // of in-binary bytes, 100-160 ms in debug test logs) ran inline
@@ -867,13 +885,10 @@ impl Blocker {
             deferred_snapshot = true;
             Engine::default()
         } else {
-            match read_cached_text(cache) {
-                Some(cached) => {
-                    deferred_cache_parse = Some(cached);
-                    Engine::default()
-                }
-                None => Engine::default(),
-            }
+            // Upgrade path (0.6.x -> 0.7.0, or corrupt/missing snapshot):
+            // defer the cache read+validate to the snapshot thread too.
+            defer_cache_read = true;
+            Engine::default()
         };
         let lifetime = load_stats(cache);
         let blocker = Arc::new(Self {
@@ -991,6 +1006,15 @@ impl Blocker {
                         if deferred_cache_parse.is_none() {
                             return;
                         }
+                    }
+                    // Audit: read the deferred cache text here, off the
+                    // setup thread (see `defer_cache_read` above), unless
+                    // the deferred-snapshot fallback already populated it.
+                    if defer_cache_read && deferred_cache_parse.is_none() {
+                        if writer.snapshot_generation.load(Ordering::Acquire) != 0 {
+                            return;
+                        }
+                        deferred_cache_parse = read_cached_text(&cache_path);
                     }
                     if let Some(cached) = deferred_cache_parse {
                         // Upgrade path: parse the cached lists off the setup thread,
@@ -2582,7 +2606,13 @@ mod tests {
         let cache = dir.join("adblock-lists.txt");
         std::fs::create_dir_all(&dir).unwrap();
         // One byte past the combined cap: must be treated as missing.
-        std::fs::write(&cache, vec![b'x'; MAX_COMBINED_CACHE_BYTES + 1]).unwrap();
+        // Audit: sparse fixture via `set_len` — `read_capped` refuses on
+        // metadata length before reading, so the identical refusal path is
+        // exercised at ~zero IO instead of writing 16 MB of real bytes.
+        {
+            let file = std::fs::File::create(&cache).unwrap();
+            file.set_len(MAX_COMBINED_CACHE_BYTES as u64 + 1).unwrap();
+        }
         assert!(read_cached_text(&cache).is_none());
         let blocker = Blocker::new(&cache, false);
         wait_for_engine(&blocker);
@@ -2675,8 +2705,15 @@ mod tests {
         let cache = dir.join("adblock-lists.txt");
         std::fs::create_dir_all(&dir).unwrap();
         let snapshot = snapshot_path(&cache);
-        // One byte past the snapshot cap.
-        std::fs::write(&snapshot, vec![b'x'; MAX_SNAPSHOT_BYTES as usize + 1]).unwrap();
+        // One byte past the snapshot cap. Audit: sparse fixture via
+        // `set_len` — `read_capped` refuses on metadata length before
+        // reading, so the identical refusal path is exercised at ~zero IO
+        // instead of writing 128 MB of real bytes (which flaked under disk
+        // pressure: the write itself or the poll below expiring).
+        {
+            let file = std::fs::File::create(&snapshot).unwrap();
+            file.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
+        }
         assert!(load_snapshot(&cache).is_none());
         let blocker = Blocker::new(&cache, false);
         wait_for_engine(&blocker);
@@ -2874,11 +2911,21 @@ mod tests {
         // generous range (the failure path removes its temp on error, so
         // leftover guards are cleaned with the tree below).
         let snap_tmp = snapshot_path(&cache).with_extension("tmp");
-        for suffix in 0..4096 {
-            std::fs::create_dir(
-                snap_tmp.with_extension(format!("tmp{}-{suffix}", std::process::id())),
-            )
-            .unwrap();
+        // Audit: plant only the next ~512 suffixes around the live temp
+        // counter (`TEMP_COUNTER`, loaded directly — monotonically
+        // increasing, no mirror lag) instead of 0..4096 directories. 512
+        // covers parallel tests' atomic writes landing between this load
+        // and `apply_refresh`'s temp allocation, with wide margin;
+        // leftover guards are cleaned with the tree below. `let _ =`
+        // tolerates suffixes already planted/used by a parallel test.
+        // The pid component matches `write_bytes_atomic`'s temp naming.
+        let counter_start = TEMP_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+        for offset in 0..512u64 {
+            let _ = std::fs::create_dir(snap_tmp.with_extension(format!(
+                "tmp{}-{}",
+                std::process::id(),
+                counter_start + offset
+            )));
         }
         // Backdate the cache past the TTL and the snapshot below it, so
         // both invariants are observable: `cache_is_fresh` false (TTL

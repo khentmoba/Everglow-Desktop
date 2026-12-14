@@ -550,10 +550,19 @@ pub fn install(
                 return Ok(());
             }
             let state = window.state::<StartupState>();
-            *state
-                .status
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Status { phase: "ready", message: String::new(), details: String::new() };
+            // Audit: capture whether this completion is the loading→ready
+            // transition inside the same lock acquisition that writes
+            // "ready", so the main-window show + startup-window close below
+            // run only on the transition — a steady-state full navigation
+            // (page reload, redirect) while minimized must not un-minimize
+            // and steal focus. `connect()` sets phase "loading" first, so
+            // retry-from-error still re-shows.
+            let was_ready = {
+                let mut status = state.status.lock().unwrap_or_else(|error| error.into_inner());
+                let was_ready = status.phase == "ready";
+                *status = Status { phase: "ready", message: String::new(), details: String::new() };
+                was_ready
+            };
             // A completed navigation proves the browser process can run:
             // clear the crash streak so a later isolated hiccup cannot
             // inherit an old count and stop restarting at 3.
@@ -571,22 +580,26 @@ pub fn install(
             // window closes would leave a windowless process holding the
             // single-instance lock — exactly the hang fatal_startup exists
             // to prevent. Log the show/hide/close failures; escalate a
-            // failed main show() before touching the startup window.
-            if let Err(error) = window.show() {
-                log_error!("Main window show failed: {error}");
-                crate::fatal_startup(
-                    "Could not show the main window. Update Microsoft Edge WebView2 Runtime, then retry.",
-                );
-            }
-            if let Some(startup) = window.app_handle().get_webview_window("startup") {
-                if verify {
-                    if let Err(error) = startup.hide() {
-                        log_error!("Startup window hide failed: {error}");
-                    }
-                } else {
-                    state.closing_startup.store(true, Ordering::Release);
-                    if let Err(error) = startup.close() {
-                        log_error!("Startup window close failed: {error}");
+            // failed main show() before touching the startup window. Gated
+            // on the loading→ready transition (see `was_ready` above):
+            // steady-state navigations must not re-show a minimized window.
+            if !was_ready {
+                if let Err(error) = window.show() {
+                    log_error!("Main window show failed: {error}");
+                    crate::fatal_startup(
+                        "Could not show the main window. Update Microsoft Edge WebView2 Runtime, then retry.",
+                    );
+                }
+                if let Some(startup) = window.app_handle().get_webview_window("startup") {
+                    if verify {
+                        if let Err(error) = startup.hide() {
+                            log_error!("Startup window hide failed: {error}");
+                        }
+                    } else {
+                        state.closing_startup.store(true, Ordering::Release);
+                        if let Err(error) = startup.close() {
+                            log_error!("Startup window close failed: {error}");
+                        }
                     }
                 }
             }
