@@ -99,23 +99,32 @@ try {
   $seededMetadata = Join-Path $installDir 'ubol\_metadata\generated_indexed_rulesets'
   New-Item -ItemType Directory -Path $seededMetadata -Force | Out-Null
   Set-Content -LiteralPath (Join-Path $seededMetadata 'seeded-cache.bin') -Value 'runtime cache'
-  # Route through the registered UninstallString — quoting preserved,
-  # so the path splits correctly even with spaces. Launching
-  # $INSTDIR\uninstall.exe directly runs the uninstaller from its own
-  # install dir (CI 49177609324: exit 0, whole tree left); the first
-  # routing attempt (49179298862) still left everything because it
-  # dropped the quotes around the exe path and Start-Process split on
-  # the space in "Everglow Installer Test".
+  # Route through the registered UninstallString via cmd — quoting
+  # preserved, so the path splits correctly even with spaces.
+  # Launching $INSTDIR\uninstall.exe directly runs the uninstaller
+  # from its own install dir (CI 49177609324: exit 0, whole tree left);
+  # the first routing attempt (49179298862) still left everything
+  # because it dropped the quotes around the exe path and Start-Process
+  # split on the space in "Everglow Installer Test".
+  #
+  # CI 49185892035: even quoted through cmd /c, the uninstall exited 0
+  # in <1 s with the whole tree intact and an EMPTY uninstall log —
+  # the launcher process returned before the uninstaller body ran
+  # (Start-Process/cmd returned cmd's exit, the real uninstaller is a
+  # grandchild still working or already exited via the temp-copy
+  # self-delete dance). Wait for the uninstall REGISTRY KEY to vanish
+  # (the section removes it at the end) before asserting the tree —
+  # that is the completion signal, not the launcher's exit code.
   $uninstallString = (Get-ItemProperty $uninstallKey).UninstallString
   Assert ($uninstallString -match 'uninstall\.exe') "Registered uninstall string points at the uninstaller: $uninstallString"
-  # CI 49181939811: quoted invocation still exited 0 with the whole
-  # tree intact — capture the uninstaller's own log so the next run
-  # names the resolved $INSTDIR and whether the section ran at all.
   $uninstallLog = Join-Path $env:TEMP 'everglow-uninstall.log'
   Remove-Item -LiteralPath $uninstallLog -Force -ErrorAction SilentlyContinue
   $u = Start-Process -FilePath 'cmd.exe' -ArgumentList "/c $uninstallString /S" -WindowStyle Hidden -RedirectStandardOutput $uninstallLog -PassThru
   if (-not $u.WaitForExit(120000)) { $u.Kill(); throw 'Production-path uninstall timed out' }
   if (Test-Path -LiteralPath $uninstallLog) { Write-Output "UNINSTALL LOG:`n$(Get-Content -LiteralPath $uninstallLog -Raw)" }
+  $uninstallDeadline = (Get-Date).AddSeconds(60)
+  while ((Test-Path $uninstallKey) -and (Get-Date) -lt $uninstallDeadline) { Start-Sleep -Milliseconds 500 }
+  Assert (-not (Test-Path $uninstallKey)) 'Production-path uninstall removed the registration key'
   Assert ($u.ExitCode -eq 0) "Production-path uninstall exits 0 (actual $($u.ExitCode))"
   # CI failures 49172588090 + 49175397051 (intermittent): the uninstall
   # exits 0 but the install dir still exists on the immediate read —
