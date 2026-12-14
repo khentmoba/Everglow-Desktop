@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
+        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Arc, Condvar, Mutex,
     },
     time::Duration,
@@ -515,6 +516,9 @@ fn cache_status(window: &WebviewWindow, message: &str) {
 /// How long a clear-cache operation may run before the COM completion is
 /// presumed lost (e.g. the browser process died mid-clear). Clearing the
 /// disk cache is a seconds-scale operation; 30 s is generous headroom.
+/// The watchdog is scheduled on the shared extension dispatcher with
+/// exactly this per-job delay (review D2) — the dispatcher's own
+/// `TOGGLE_WATCHDOG` (15 s) is for toggles, not clears.
 const CACHE_CLEAR_WATCHDOG: Duration = Duration::from_secs(30);
 
 /// Claim and release the clear-cache latch for `generation`, atomically:
@@ -546,44 +550,52 @@ fn release_cache_latch(state: &DesktopState, generation: u64) -> bool {
 /// Watchdog for a clear-cache operation whose completion callback never
 /// fires: without this, `cache_busy` stays set forever, every later click
 /// is silently dropped, and the button stays disabled until restart.
-/// Spawns a `std::thread` (the completion path already runs off the UI
-/// thread's event loop) that, after `CACHE_CLEAR_WATCHDOG`, claims the
-/// operation via the same atomic `release_cache_latch` the completions
-/// use and reports failure — unless the operation already finished and
-/// claimed the release itself.
-/// Returns whether the watchdog thread actually spawned. On failure the
+/// Scheduled on the shared extension watchdog dispatcher (audit — no
+/// per-clear thread, review D2) with this module's own
+/// `CACHE_CLEAR_WATCHDOG` delay, it claims the operation via the same
+/// atomic `release_cache_latch` the completions use and reports failure —
+/// unless the operation already finished and claimed the release itself.
+/// Returns whether the watchdog was actually scheduled. On failure the
 /// caller must abort the clear *before* starting it: claiming the latch
 /// here and then letting `clear_cache` proceed would strand the UI on
 /// "Clearing…" forever, because every later release loses the
 /// generation CAS to this claim (audit follow-up D1).
 fn spawn_cache_watchdog(window: WebviewWindow, generation: u64) -> bool {
-    // Fallible spawn (audit follow-up F1): a refused thread must not
-    // panic the UI message thread mid-clear. Degrade by claiming the
-    // latch now — the clear button stays usable and reports failure —
-    // instead of leaving `cache_busy` set forever (which is exactly
-    // what the watchdog exists to prevent). The closure takes its own
-    // clone so the error arm below can still use `window`.
-    let thread_window = window.clone();
-    match std::thread::Builder::new()
-        .name("everglow-cache-watchdog".into())
-        .spawn(move || {
-            let window = thread_window;
-            std::thread::sleep(CACHE_CLEAR_WATCHDOG);
-            let state = window.state::<Arc<DesktopState>>();
+    // Schedule on the shared extension watchdog dispatcher (audit) instead
+    // of spawning a thread per clear: the old per-clear `std::thread` slept
+    // the full 30 s even when the completion landed in 200 ms, so rapid
+    // clears accumulated one sleeping thread per click. The dispatcher
+    // takes this module's own `CACHE_CLEAR_WATCHDOG` delay per job (review
+    // D2) — a legitimately slow (15-30 s) clear keeps its documented bound
+    // instead of falsely timing out at the toggle watchdogs' 15 s. A
+    // refused schedule degrades by claiming the latch now — the clear
+    // button stays usable and reports failure — instead of leaving
+    // `cache_busy` set forever (which is exactly what the watchdog exists
+    // to prevent).
+    let watchdog_window = window.clone();
+    let scheduled = crate::extension::schedule_cache_watchdog(
+        Box::new(move || {
+            let state = watchdog_window.state::<Arc<DesktopState>>();
             if release_cache_latch(&state, generation) {
-                cache_status(&window, "Could not clear cached files. Please try again.");
+                cache_status(
+                    &watchdog_window,
+                    "Could not clear cached files. Please try again.",
+                );
             }
-        }) {
-        Ok(_) => true,
-        Err(err) => {
-            let state = window.state::<Arc<DesktopState>>();
-            if release_cache_latch(&state, generation) {
-                cache_status(&window, "Could not clear cached files. Please try again.");
-            }
-            log_error!("Spawn cache watchdog thread: {err}");
-            false
-        }
+        }),
+        CACHE_CLEAR_WATCHDOG,
+    );
+    if scheduled {
+        return true;
     }
+    // Fallible scheduling (audit follow-up F1): a refused schedule must not
+    // panic the UI message thread mid-clear.
+    let state = window.state::<Arc<DesktopState>>();
+    if release_cache_latch(&state, generation) {
+        cache_status(&window, "Could not clear cached files. Please try again.");
+    }
+    log_error!("Schedule cache watchdog: dispatcher unavailable");
+    false
 }
 
 pub fn clear_cache(window: &WebviewWindow) -> tauri::Result<()> {
@@ -683,37 +695,106 @@ pub fn open_log_folder(verify: bool) {
         }
         return;
     }
-    // Fallible spawn (audit follow-up F1): a refused thread logs and
-    // drops the folder-open instead of panicking the settings click.
-    if let Err(err) = std::thread::Builder::new()
+    queue_log_folder(dir);
+}
+
+/// `ShellExecuteW` can block on an Explorer/DDE prompt. The handoff runs
+/// on one long-lived worker thread fed by a bounded channel (capacity 1):
+/// while the worker is busy on a hung prompt, further handoffs are dropped
+/// instead of accumulating unbounded detached threads (the 750 ms page
+/// cooldown caps the rate, not the count). Mirrors `popups::queue_external`;
+/// the sender is kept in a static so the worker lives for the process; it
+/// has no way back to the UI thread, so a hung worker fails safe
+/// (dropped handoffs) rather than stalling the app.
+static LOG_FOLDER_WORKER: Mutex<Option<SyncSender<PathBuf>>> = Mutex::new(None);
+
+fn log_folder_worker() -> Option<SyncSender<PathBuf>> {
+    // Only cache the sender when the worker thread actually spawned. A
+    // refused spawn leaves the slot empty so the next click retries
+    // instead of degrading for the session. The spawn runs under the
+    // mutex, so concurrent first callers cannot each spawn a worker and
+    // leak one parked on `recv` forever.
+    let mut slot = LOG_FOLDER_WORKER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(sender) = slot.as_ref() {
+        return Some(sender.clone());
+    }
+    let (tx, rx) = sync_channel::<PathBuf>(1);
+    match std::thread::Builder::new()
         .name("everglow-open-log-folder".into())
-        .spawn(move || {
-            let target = HSTRING::from(dir.as_os_str());
-            let launched = unsafe {
-                let com_initialized =
-                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-                let result = ShellExecuteW(
-                    None,
-                    w!("open"),
-                    &target,
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-                if com_initialized {
-                    CoUninitialize();
-                }
-                result
-            };
-            if launched.0 as isize <= 32 {
-                log_error!(
-                    "Open log folder: ShellExecute returned {}",
-                    launched.0 as isize
-                );
-            }
-        })
+        .spawn(move || log_folder_worker_loop(rx))
     {
-        log_error!("Open log folder: spawn failed: {err}");
+        Ok(_) => {
+            *slot = Some(tx.clone());
+            Some(tx)
+        }
+        Err(err) => {
+            log_error!("Open log folder: handoff worker spawn failed: {err}");
+            None
+        }
+    }
+}
+
+fn log_folder_worker_loop(rx: Receiver<PathBuf>) {
+    while let Ok(dir) = rx.recv() {
+        let target = HSTRING::from(dir.as_os_str());
+        let launched = unsafe {
+            let com_initialized =
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            let result = ShellExecuteW(
+                None,
+                w!("open"),
+                &target,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if com_initialized {
+                CoUninitialize();
+            }
+            result
+        };
+        if launched.0 as isize <= 32 {
+            log_error!(
+                "Open log folder: ShellExecute returned {}",
+                launched.0 as isize
+            );
+        }
+    }
+}
+
+/// Clear the cached sender when the worker has exited (the receiver is
+/// gone) so the next handoff respawns it instead of failing every later
+/// handoff for the session. A `Full` channel still means the worker is
+/// alive and busy, so the slot stays.
+fn clear_dead_log_folder_worker() {
+    let mut slot = LOG_FOLDER_WORKER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = None;
+}
+
+/// Queue one handoff without blocking: `try_send` drops the path when the
+/// worker is busy instead of spawning a thread per blocked prompt.
+fn queue_log_folder(dir: PathBuf) {
+    let Some(tx) = log_folder_worker() else {
+        return;
+    };
+    match tx.try_send(dir) {
+        Ok(()) => {}
+        Err(TrySendError::Disconnected(_)) => {
+            // The worker thread is gone (release uses `panic = "abort"`,
+            // so in practice this is a debug-build unwind or a future
+            // non-panicking exit). Without clearing the slot, every
+            // later handoff would fail here forever, mislogged as "busy"
+            // by the caller.
+            clear_dead_log_folder_worker();
+            log_error!("Open log folder: handoff worker exited; dropped");
+        }
+        Err(TrySendError::Full(_)) => {
+            log_error!("Open log folder: handoff worker busy; dropped");
+        }
     }
 }
 
