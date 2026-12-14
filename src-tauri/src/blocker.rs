@@ -415,16 +415,53 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     // Flush before the rename so a power loss cannot leave a zero-length or
     // stale cache/snapshot behind. Writes here are infrequent (settings,
     // stats, the daily list cache), so the sync cost is negligible.
+    //
+    // Hardened (review follow-up): `create_new(true)` + retry on
+    // `AlreadyExists` instead of truncate-following `File::create`. The
+    // temp name is predictable (`<path>.tmp<pid>-<n>`, counter from 0 per
+    // process), so a same-user local attacker who can write the app-data
+    // dir could pre-plant a symlink at the temp path and have the write
+    // follow it (clobbering an arbitrary file the app can write). Refusing
+    // to follow — and retrying with the next counter — closes that hole
+    // without changing steady-state behavior (a genuine collision is
+    // impossible in-process: the counter is monotonic).
+    // Review D3: track the attempt this call actually created (if any) so
+    // failure cleanup removes *that* partial file — never the originally
+    // collided path (which this call never created; removing it could
+    // unlink a stale/planted temp another writer owns), and never leave a
+    // retry attempt's partial file behind when the write fails mid-stream.
+    let mut created: Option<PathBuf> = None;
     let result = (|| {
         use std::io::Write;
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
+        let mut attempt = temporary.clone();
+        for _ in 0..16 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&attempt)
+            {
+                Ok(mut file) => {
+                    created = Some(attempt.clone());
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    std::fs::rename(&attempt, path)?;
+                    return Ok(());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let next = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    attempt = path.with_extension(format!("tmp{}-{next}", std::process::id()));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
     })();
     if result.is_err() {
-        // Best-effort cleanup so failed writes do not litter `.tmp` files.
-        let _ = std::fs::remove_file(&temporary);
+        if let Some(created_path) = created {
+            // Best-effort cleanup so failed writes do not litter `.tmp` files.
+            let _ = std::fs::remove_file(&created_path);
+        }
     }
     result?;
     // Best-effort directory sync so the rename itself survives a crash
@@ -670,9 +707,24 @@ fn fetch_list(
 /// previously cached text alive in `refresh` instead of discarding every list.
 enum PaneSource {
     Fresh(String),
-    /// This pane's own slice of the previously cached combined text.
-    Cached(String),
+    /// This pane's own slice of the previously cached combined text,
+    /// verified current by a 304 (`NotModified`).
+    Verified(String),
+    /// This pane's cached slice reused because its fetch *failed*. The
+    /// round still lands (the pane keeps stale rules alive), but it must
+    /// not be stamped fresh — see `fetch_all_lists`'s result contract.
+    ErrorCached(String),
     Failed,
+}
+
+/// Result of a successful `fetch_all_lists` round: the combined text and
+/// validators to persist, plus whether the round is fully verified
+/// (`Complete`, safe to stamp fresh) or landed with an error-cached pane
+/// (`Partial`, keep the stale stamp so the delayed retry repolls).
+#[derive(Debug)]
+enum FetchRound {
+    Complete(String, RefreshMeta),
+    Partial(String, RefreshMeta),
 }
 
 /// Split combined cached text into per-list panes. Every list starts with an
@@ -701,12 +753,25 @@ fn split_cached_panes(cached: &str) -> Vec<&str> {
     panes
 }
 
+/// Whether a successful `fetch_all_lists` round may stamp the cache
+/// fresh (24 h TTL) and end the retry loop. Only a fully verified round
+/// may: every pane either fetched fresh (200) or answered 304. A pane
+/// reused from cache because its fetch *failed* keeps stale rules alive
+/// for this session, but freezing the round as fresh would suppress the
+/// failed list's retry for the whole 24 h TTL — so an error-cached pane
+/// makes the round partial: the combined text still lands (via the
+/// `Partial` marker), but `refresh` leaves the cache stamp untouched
+/// and retries after the backoff.
+fn refresh_is_fresh(any_error_cached: bool) -> bool {
+    !any_error_cached
+}
+
 fn fetch_all_lists(
     agent: &ureq::Agent,
     urls: &[&str],
     existing_meta: Option<&RefreshMeta>,
     cached_style: Option<&str>,
-) -> Result<Option<(String, RefreshMeta)>, String> {
+) -> Result<Option<FetchRound>, String> {
     // Fetches run in parallel; join errors are per-URL so one failure never
     // discards the other list's fresh text.
     // Audit follow-up: fallible Builder spawns instead of `thread::scope` —
@@ -845,6 +910,7 @@ fn fetch_all_lists(
     let mut next_meta = RefreshMeta::new();
     let mut any_fresh = false;
     let mut any_gap = false;
+    let mut any_error_cached = false;
     // Per-list cached panes: a failed pane contributes only its own cached
     // slice, never the whole combined text. Pushing the whole cache on every
     // partial round and writing it back would duplicate the other list each
@@ -879,13 +945,13 @@ fn fetch_all_lists(
             // fails the round like any other uncovered pane — no serial
             // fetch remains.
             Ok(FetchOutcome::NotModified) => match cached_panes.get(index) {
-                Some(pane) => PaneSource::Cached((*pane).to_owned()),
+                Some(pane) => PaneSource::Verified((*pane).to_owned()),
                 None => PaneSource::Failed,
             },
             Err(err) => {
                 log_error!("Adblock list refresh for {uri} failed; keeping cached rules: {err}");
                 match cached_panes.get(index) {
-                    Some(pane) => PaneSource::Cached((*pane).to_owned()),
+                    Some(pane) => PaneSource::ErrorCached((*pane).to_owned()),
                     None => PaneSource::Failed,
                 }
             }
@@ -896,7 +962,11 @@ fn fetch_all_lists(
             // lists are byte-identical — and then skipping it wrote a
             // one-pane cache tagged fresh for both URLs.
             PaneSource::Fresh(text) => combined.push(text),
-            PaneSource::Cached(pane) => combined.push(pane),
+            PaneSource::Verified(pane) => combined.push(pane),
+            PaneSource::ErrorCached(pane) => {
+                any_error_cached = true;
+                combined.push(pane);
+            }
             PaneSource::Failed => {
                 // No per-pane cached slice covers this list (no cache, or a
                 // split that cannot cover it — e.g. a single-list legacy
@@ -926,7 +996,12 @@ fn fetch_all_lists(
             next_meta.entry(uri.clone()).or_insert_with(|| meta.clone());
         }
     }
-    Ok(Some((combined.join("\n"), next_meta)))
+    let text = combined.join("\n");
+    if refresh_is_fresh(any_error_cached) {
+        Ok(Some(FetchRound::Complete(text, next_meta)))
+    } else {
+        Ok(Some(FetchRound::Partial(text, next_meta)))
+    }
 }
 
 impl Blocker {
@@ -1347,6 +1422,12 @@ impl Blocker {
         blocked
     }
 
+    /// Unparsed-URI convenience over `should_inspect` + `blocks_inspected`
+    /// (with inline source classification, request-side cache included).
+    /// Production callers that already hold a parsed URL use
+    /// `blocks_inspected` directly (the external-link handoff in
+    /// `popups::open_external`); this stays for tests.
+    #[allow(dead_code)]
     pub fn blocks(&self, uri: &str, source: &str, kind: &str) -> bool {
         let Some(url) = self.should_inspect(uri) else {
             return false;
@@ -1499,7 +1580,19 @@ impl Blocker {
                 let mut attempts = 0;
                 loop {
                     attempts += 1;
-                    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                    // `fetch_all_lists` distinguishes a fully verified round
+                    // (every pane fresh or 304 — `Complete`) from one that
+                    // landed with an error-cached pane (`Partial`). A
+                    // partial round still persists its combined text (the
+                    // fresh panes land, the failed pane keeps its cached
+                    // rules), but must NOT stamp the cache fresh: leaving
+                    // the old stale stamp in place lets the delayed retry
+                    // below repoll the failed list instead of freezing it
+                    // for the whole 24 h TTL (review F4).
+                    let result = {
+                        // Block-scoped (review F9 follow-up): clippy rejects
+                        // the immediately-invoked closure the old loop used;
+                        // the bare block keeps the same early-exit shape.
                         let agent: ureq::Agent = ureq::Agent::config_builder()
                             .timeout_global(Some(Duration::from_secs(20)))
                             .max_redirects(0)
@@ -1508,29 +1601,63 @@ impl Blocker {
                             .into();
                         let cached_text = read_cached_text(&cache);
                         let existing_meta = cached_text.as_ref().map(|_| load_meta(&cache));
-                        let Some((text, next_meta)) = fetch_all_lists(
+                        fetch_all_lists(
                             &agent,
                             &LIST_URLS,
                             existing_meta.as_ref(),
                             cached_text.as_deref(),
-                        )?
-                        else {
+                        )
+                        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })
+                    };
+                    let (succeeded, complete) = match &result {
+                        Ok(Some(FetchRound::Complete(text, next_meta))) => {
+                            let updated = engine_from_lines(text.lines());
+                            match apply_refresh(&blocker, &cache, text, updated, next_meta) {
+                                Ok(()) => (true, true),
+                                Err(err) => {
+                                    log_error!("Adblock refresh (attempt {attempts}): {err}");
+                                    (false, false)
+                                }
+                            }
+                        }
+                        Ok(Some(FetchRound::Partial(text, next_meta))) => {
+                            // Persist the combined text (fresh panes land,
+                            // the failed pane keeps its cached rules) but
+                            // keep the cache stamp stale so the retry
+                            // repolls. `apply_refresh` already stamps the
+                            // snapshot/cache mtimes fresh on success, so
+                            // expire them back below the TTL via the same
+                            // best-effort backdating the deferred-upgrade
+                            // failure path uses.
+                            let updated = engine_from_lines(text.lines());
+                            match apply_refresh(&blocker, &cache, text, updated, next_meta) {
+                                Ok(()) => {
+                                    expire_cache(&cache);
+                                    (true, false)
+                                }
+                                Err(err) => {
+                                    log_error!("Adblock refresh (attempt {attempts}): {err}");
+                                    (false, false)
+                                }
+                            }
+                        }
+                        Ok(None) => {
                             let _guard = blocker
                                 .snapshot_lock
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
                             touch_cache(&cache);
-                            return Ok(());
-                        };
-                        let updated = engine_from_lines(text.lines());
-                        apply_refresh(&blocker, &cache, &text, updated, &next_meta)?;
-                        Ok(())
-                    })();
-                    let succeeded = result.is_ok();
-                    if let Err(err) = &result {
-                        log_error!("Adblock refresh (attempt {attempts}): {err}");
-                    }
-                    if succeeded || attempts >= 2 || cache_is_fresh(&cache, SystemTime::now()) {
+                            (true, true)
+                        }
+                        Err(err) => {
+                            log_error!("Adblock refresh (attempt {attempts}): {err}");
+                            (false, false)
+                        }
+                    };
+                    if (succeeded && complete)
+                        || attempts >= 2
+                        || cache_is_fresh(&cache, SystemTime::now())
+                    {
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(60 * attempts));
@@ -2137,10 +2264,16 @@ mod tests {
         let first = fetch_all_lists(&agent, &[url.as_str()], None, None)
             .unwrap()
             .expect("first fetch downloads");
-        assert_eq!(first.0, valid_body);
-        assert_eq!(first.1.get(&url).unwrap().etag.as_deref(), Some("\"v1\""));
+        let FetchRound::Complete(first_text, first_meta) = &first else {
+            panic!("a single-fresh-pane round must be Complete: {first:?}");
+        };
+        assert_eq!(first_text, &valid_body);
+        assert_eq!(
+            first_meta.get(&url).unwrap().etag.as_deref(),
+            Some("\"v1\"")
+        );
 
-        let second = fetch_all_lists(&agent, &[url.as_str()], Some(&first.1), None).unwrap();
+        let second = fetch_all_lists(&agent, &[url.as_str()], Some(first_meta), None).unwrap();
         assert!(second.is_none(), "matching ETag should return 304");
         server.join().unwrap();
     }
@@ -2293,12 +2426,16 @@ mod tests {
         )
         .unwrap()
         .expect("partial success still returns fresh + cached text");
-        assert!(result.0.contains("fresh0.example.test"), "fresh pane kept");
         assert!(
-            result.0.contains("||cached0.example.test^"),
-            "cached pane kept"
+            matches!(result, FetchRound::Partial(_, _)),
+            "a round with an error-cached pane must be Partial so refresh cannot stamp it fresh: {result:?}"
         );
-        assert!(result.0.lines().count() > 1000);
+        let FetchRound::Partial(text, _) = &result else {
+            unreachable!("matched Partial above")
+        };
+        assert!(text.contains("fresh0.example.test"), "fresh pane kept");
+        assert!(text.contains("||cached0.example.test^"), "cached pane kept");
+        assert!(text.lines().count() > 1000);
         server.join().unwrap();
     }
 
@@ -2469,7 +2606,7 @@ mod tests {
             .http_status_as_error(false)
             .build()
             .into();
-        let (text, next_meta) = fetch_all_lists(
+        let round = fetch_all_lists(
             &agent,
             &[conditional_url.as_str(), fresh_url.as_str()],
             Some(&meta),
@@ -2477,6 +2614,13 @@ mod tests {
         )
         .expect("304 + fresh with a cache must succeed")
         .expect("combined text returned");
+        assert!(
+            matches!(round, FetchRound::Complete(_, _)),
+            "a 304 + fresh round is fully verified and must be Complete: {round:?}"
+        );
+        let FetchRound::Complete(text, next_meta) = round else {
+            unreachable!("matched Complete above")
+        };
         assert!(text.contains("||fresh0.example.test^"), "fresh pane kept");
         assert!(
             text.contains("||cached0.example.test^"),
@@ -2613,7 +2757,7 @@ mod tests {
             .http_status_as_error(false)
             .build()
             .into();
-        let (text, next_meta) = fetch_all_lists(
+        let round = fetch_all_lists(
             &agent,
             &[conditional_url.as_str(), fresh_url.as_str()],
             Some(&meta),
@@ -2621,6 +2765,13 @@ mod tests {
         )
         .expect("uncovered 304 with meta must be rescued by refetch")
         .expect("combined text returned");
+        assert!(
+            matches!(round, FetchRound::Complete(_, _)),
+            "rescued 304 + fresh is fully verified and must be Complete: {round:?}"
+        );
+        let FetchRound::Complete(text, next_meta) = round else {
+            unreachable!("matched Complete above")
+        };
         assert!(
             text.contains("||rescued0.example.test^"),
             "rescued pane kept"
@@ -2838,25 +2989,35 @@ mod tests {
         )
         .unwrap()
         .expect("round 1 partial success");
+        let FetchRound::Partial(round1_text, _) = &round1 else {
+            panic!("round 1 has an error-cached pane and must be Partial: {round1:?}")
+        };
         let round2 = fetch_all_lists(
             &agent,
             &[good_url.as_str(), dead_url.as_str()],
             None,
-            Some(&round1.0),
+            Some(round1_text),
         )
         .unwrap()
         .expect("round 2 partial success");
+        assert!(
+            matches!(round2, FetchRound::Partial(_, _)),
+            "round 2 has an error-cached pane and must be Partial: {round2:?}"
+        );
+        let FetchRound::Partial(round2_text, _) = &round2 else {
+            unreachable!("matched Partial above")
+        };
         assert_eq!(
-            round2.0.matches("||cached").count(),
+            round2_text.matches("||cached").count(),
             1005,
             "cached pane rules appear exactly once after two rounds"
         );
         assert_eq!(
-            round2.0.matches("||fresh").count(),
+            round2_text.matches("||fresh").count(),
             1005,
             "fresh pane rules appear exactly once after two rounds"
         );
-        assert!(valid_cache(&round2.0));
+        assert!(valid_cache(round2_text));
         server.join().unwrap();
     }
 

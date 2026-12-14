@@ -90,7 +90,12 @@ try {
     if (Date.now() >= renderDeadline) break;
     await delay(500);
   } while (Date.now() < renderDeadline);
-  assert(await evaluate(rootRendered),'React app must render');
+  // Review F11: a final poll landing mid-navigation can throw a raw CDP
+  // "context destroyed" instead of the intended assertion — wrap it so a
+  // wedged page fails with the render diagnosis, not a transport error.
+  let rendered = false;
+  try { rendered = await evaluate(rootRendered); } catch {}
+  assert(rendered,'React app must render');
   await delay(500);
   // Evidence goes to a temp dir (like test-desktop.mjs), never the repo:
   // tracked evidence/ screenshots must not churn on every local run.
@@ -106,6 +111,11 @@ try {
   assert(errors.length === 0, `live startup threw ${errors.length} page exception(s): ${errors.join(' | ')}`);
   console.log(JSON.stringify(proof));
 } finally {
+  // Review F11: clear outstanding CDP timers so a wedged page cannot keep
+  // the process alive until they fire (the 20 s CDP timeouts otherwise
+  // pin the harness after cleanup).
+  for (const waiter of waiting.values()) clearTimeout(waiter.timer);
+  waiting.clear();
   ws?.close();
   // Kill first so a spawn error never skips cleanup. Audit P2 follow-up:
   // tree-kill the whole WebView2 process tree (like test-desktop.mjs)

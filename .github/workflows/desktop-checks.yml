@@ -4,6 +4,12 @@ name: Desktop checks
 on:
   pull_request:
   workflow_dispatch:
+# Review F10: cancel superseded PR runs instead of queueing a full
+# 30 min `check` + 20 min `native` to completion on every push. Scoped
+# to this workflow only — the release/live workflows must never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -97,3 +103,7 @@ jobs:
           name: desktop-verification-evidence
           path: ${{ runner.temp }}/everglow-evidence
           if-no-files-found: ignore
+          # Review F10: evidence is debugging material, not a release —
+          # 7 days is plenty and stops PR-run artifacts piling up at
+          # the 90-day default.
+          retention-days: 7

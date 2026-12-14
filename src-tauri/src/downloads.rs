@@ -281,11 +281,12 @@ fn prompt_save_path(owner: HWND, filename: &str) -> SavePath {
 }
 
 fn record_download(dir: &Path, path: &Path) {
-    // Audit (bugs/perf/reliability) F4: a failed verify marker used to
-    // vanish (`let _ = writeln!`, open via `if let Ok` with no log), so
-    // a record failure surfaced only as a mystery E2E timeout. Log both
-    // failure arms like the sibling verify markers (`open_log_folder`
-    // does) — one line turns a timeout hunt into a log grep.
+    // Audit (bugs/perf/reliability) F4 / review F7: a failed verify marker
+    // used to vanish (`let _ = writeln!`, open via `if let Ok` with no
+    // log), so a record failure surfaced only as a mystery E2E timeout.
+    // Log both failure arms like the sibling verify markers
+    // (`open_log_folder` does) — one line turns a timeout hunt into a log
+    // grep.
     let record = OpenOptions::new()
         .create(true)
         .append(true)
@@ -507,11 +508,17 @@ pub fn install(
                         let terminal = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
                             || state.0 != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS.0;
                         if terminal {
-                            if let Ok(slot) = handler_token.lock() {
-                                if let Some(token_value) = *slot {
-                                    if let Err(err) = operation.remove_StateChanged(token_value) {
-                                        log_download_failure("remove_StateChanged", &err);
-                                    }
+                            // Review F5: poison-recovering lock like every
+                            // sibling site — a poisoned cell previously
+                            // skipped the removal and leaked this handler
+                            // (capturing window/filename/destination clones)
+                            // for the download's lifetime.
+                            let slot = handler_token
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if let Some(token_value) = *slot {
+                                if let Err(err) = operation.remove_StateChanged(token_value) {
+                                    log_download_failure("remove_StateChanged", &err);
                                 }
                             }
                         }
@@ -532,9 +539,11 @@ pub fn install(
                     &mut state_token,
                 );
                 if result.is_ok() {
-                    if let Ok(mut slot) = state_token_cell.lock() {
-                        *slot = Some(state_token);
-                    }
+                    // Review F5: poison-recovering lock (sibling of the
+                    // terminal-state removal above).
+                    *state_token_cell
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(state_token);
                 }
                 if let Err(err) = result {
                     // SetHandled already succeeded; the download proceeds but

@@ -199,11 +199,48 @@ pub fn install(
 /// old "popup" check landed in. Either match suppresses the handoff.
 pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
     let Some(url) = web_url(uri) else { return };
-    if blocker.blocks(url.as_str(), source, "document")
-        || blocker.blocks(url.as_str(), source, "other")
-    {
+    // Review F6: parse/inspect once instead of twice — each `blocks()` call
+    // re-ran `should_inspect` (full parse for non-essential hosts) plus the
+    // PSL classification. The preparsed `Url` is already in hand; classify
+    // the source once and run the engine check for both request types
+    // against the same parse. Semantics identical to two `blocks()` calls:
+    // `blocks_inspected` carries the pause invariant itself, and an
+    // unparseable source takes the same third-party path `blocks` used.
+    let Some(inspected) = blocker.should_inspect(url.as_str()) else {
+        // `web_url` already proved http/https, so a `None` here means the
+        // blocker is paused or the host is essential — either way the
+        // native check would not block. Fall through to the handoff below
+        // exactly like the pre-F6 double-`blocks()` path did.
+        return open_external_handoff(url, verify);
+    };
+    if blocker_handoff_blocked(blocker, url.as_str(), &inspected, source) {
         return;
     }
+    open_external_handoff(url, verify);
+}
+
+/// Source classification + double engine check for the external-link
+/// handoff (`open_external`), split out so the parse happens exactly once
+/// per click (review F6). Mirrors `Blocker::blocks`'s inline classification
+/// (house rule: keep the request-side domain cache on this path too).
+fn blocker_handoff_blocked(blocker: &Blocker, uri: &str, url: &Url, source: &str) -> bool {
+    let parsed_source = Url::parse(source).ok();
+    let (source_host, third_party) = match &parsed_source {
+        Some(src) => {
+            let source_host_str = src.host_str().unwrap_or_default();
+            let host = source_host_str.to_owned();
+            let third_party = crate::with_request_domain(url, |request_domain| {
+                crate::blocker::registered_domain_slice(source_host_str) != request_domain
+            });
+            (host, third_party)
+        }
+        None => (String::new(), true),
+    };
+    blocker.blocks_inspected(uri, url, &source_host, third_party, "document")
+        || blocker.blocks_inspected(uri, url, &source_host, third_party, "other")
+}
+
+fn open_external_handoff(url: Url, verify: bool) {
     if !claim_external_slot(Instant::now()) {
         return;
     }

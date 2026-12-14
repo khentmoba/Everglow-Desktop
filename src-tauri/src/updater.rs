@@ -93,6 +93,26 @@ fn should_publish_error_phase(action: &str) -> bool {
     action != "check-silent"
 }
 
+/// Download-progress emit decision (audit L-6), extracted so the policy
+/// is unit-testable without reqwest (review F9): neither the throttle nor
+/// the percent-change rule lived anywhere testable before — the callback
+/// had both inline, so a regression shipped undetected (the native
+/// install path is a no-op in verify mode, so E2E only exercises synth
+/// states) and the `ReadySlotGuard` restore stayed admitted-untestable.
+///
+/// Rules: a 200 ms floor applies whether or not the total is known; with
+/// a known total, only a percent change emits; with an unknown total,
+/// every unthrottled chunk emits (KB counter). `throttled` is
+/// time-derived by the caller (`last_emit.elapsed() < PROGRESS_THROTTLE`)
+/// — keeping `Instant` arithmetic out of the predicate keeps it pure.
+fn should_emit_progress(percent: Option<u64>, last_percent: Option<u64>, throttled: bool) -> bool {
+    !throttled
+        && match percent {
+            Some(_) => percent != last_percent,
+            None => true,
+        }
+}
+
 /// Re-send the stored status without changing it. Used wherever an action
 /// cannot proceed (busy, nothing available, nothing ready) after the page
 /// already transitioned optimistically on click, so the dialog resyncs to
@@ -349,13 +369,10 @@ async fn download<R: Runtime>(app: &AppHandle<R>) -> UpdateResult {
                 // total is known — with an unknown total this fired every
                 // chunk for up to 15 minutes (~4500 full-JSON publishes).
                 // A percent change with a known total is an additional
-                // trigger, still floored by the same throttle.
+                // trigger, still floored by the same throttle. The decision
+                // itself is the pure `should_emit_progress` (review F9).
                 let throttled = last_emit.is_some_and(|t| t.elapsed() < PROGRESS_THROTTLE);
-                let should_emit = !throttled
-                    && match percent {
-                        Some(_) => percent != last_percent,
-                        None => true,
-                    };
+                let should_emit = should_emit_progress(percent, last_percent, throttled);
                 if should_emit {
                     last_percent = percent;
                     last_emit = Some(Instant::now());
@@ -553,5 +570,36 @@ mod tests {
         // Restore writes only into an empty slot: pre-fill can't be tested
         // without an `Update`, but the guard must not clobber a live slot.
         // (Covered by `ready.is_none()` check in `restore`.)
+    }
+
+    #[test]
+    fn download_progress_emit_policy_is_throttled_and_percent_gated() {
+        // Review F9 (audit L-6): the 200 ms floor applies whether or not
+        // the total is known; with a known total only a percent change
+        // emits; with an unknown total every unthrottled chunk emits.
+        assert!(
+            should_emit_progress(Some(10), Some(9), false),
+            "percent change emits"
+        );
+        assert!(
+            !should_emit_progress(Some(10), Some(10), false),
+            "same percent suppressed"
+        );
+        assert!(
+            !should_emit_progress(Some(11), Some(10), true),
+            "throttle suppresses a percent change"
+        );
+        assert!(
+            should_emit_progress(None, Some(10), false),
+            "unknown total emits unthrottled"
+        );
+        assert!(
+            !should_emit_progress(None, None, true),
+            "unknown total still throttled (L-6)"
+        );
+        assert!(
+            should_emit_progress(Some(0), None, false),
+            "first known percent emits"
+        );
     }
 }

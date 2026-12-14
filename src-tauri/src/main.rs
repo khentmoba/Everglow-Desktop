@@ -696,7 +696,7 @@ fn install_blocking(
                     // instead of looping invisibly forever.
                     if startup::note_browser_crash(&crash_app) {
                         fatal_startup(
-                            "Everglow keeps crashing on startup. Please reinstall Everglow Desktop; reinstalling clears the saved browser profile.",
+                            "Everglow keeps crashing on startup. Please uninstall Everglow and tick “Delete the application data”, then reinstall — reinstalling alone keeps the saved browser profile.",
                         );
                     }
                     crash_app.restart();
