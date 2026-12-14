@@ -53,7 +53,27 @@ struct Reading {
     over_window: bool,
     parked: bool,
     /// Screen-space cursor position, for the stationary-cursor stretch.
+    /// `None` only when the position is genuinely unknown (suppressed /
+    /// iconic, or `GetCursorPos` failed) — never for "cursor is
+    /// off-window", which reports its real position so the stationary
+    /// park can engage (review D1).
     cursor: Option<(i32, i32)>,
+}
+
+/// Poll cadence for one watcher reading (review D1): pure so the choice
+/// is unit-testable without Win32. A stationary cursor away from the
+/// window parks at the slow cadence — there is nothing to reveal, and
+/// movement is picked up at the next poll; a moving cursor away keeps
+/// FAR_POLL so the approach to the top edge still lands within ~500 ms,
+/// and crossing onto the window takes the NEAR_POLL branch next poll.
+fn choose_poll(reading: &Reading, stationary: bool) -> std::time::Duration {
+    if reading.parked || (stationary && !reading.over_window) {
+        PARKED_POLL
+    } else if stationary || !reading.over_window {
+        FAR_POLL
+    } else {
+        NEAR_POLL
+    }
 }
 
 /// Plain Win32 calls: Tauri's window getters each round-trip to the UI thread.
@@ -85,7 +105,16 @@ fn read_pointer(hwnd: HWND, was_at_edge: bool, suppressed: bool) -> Option<Readi
             return Some(idle);
         }
         if GetAncestor(WindowFromPoint(cursor), GA_ROOT) != hwnd {
-            return Some(idle);
+            // Off-window: still report the cursor position (review D1).
+            // `cursor: None` here made the watcher reset its stationary
+            // timer on every off-window poll, so a cursor parked away
+            // from the window never reached `stationary` and the
+            // stationary-off-window park could never engage — the
+            // watcher stayed at FAR_POLL for the whole session.
+            return Some(Reading {
+                cursor: Some((cursor.x, cursor.y)),
+                ..idle
+            });
         }
         let mut origin = POINT::default();
         let mut client = RECT::default();
@@ -442,13 +471,7 @@ pub fn watch_top_edge(window: &WebviewWindow) {
                 }
             }
             let stationary = now.duration_since(stationary_since) >= STATIONARY_STRETCH;
-            let base_wait = if reading.parked {
-                PARKED_POLL
-            } else if stationary || !reading.over_window {
-                FAR_POLL
-            } else {
-                NEAR_POLL
-            };
+            let base_wait = choose_poll(&reading, stationary);
             // Audit L-4: cap the total wait before the backoff multiplier
             // can park the watcher (~34 min at PARKED_POLL × 1024).
             let wait = (base_wait * backoff as u32).min(std::time::Duration::from_secs(5));
@@ -485,7 +508,15 @@ pub fn install(
                     return Ok(());
                 }
                 let mut message = PWSTR::null();
-                if args.TryGetWebMessageAsString(&mut message).is_err() {
+                if let Err(err) = args.TryGetWebMessageAsString(&mut message) {
+                    // The protocol is string-only by design, but a
+                    // frontend change sending objects would otherwise
+                    // fail invisibly. Throttled like every other
+                    // best-effort eval failure.
+                    crate::diagnostics::log_eval_failure(
+                        "window-control non-string message",
+                        &err,
+                    );
                     return Ok(());
                 }
                 let msg = take_pwstr(message);
@@ -525,6 +556,19 @@ pub fn install(
                 // mount-time sync is the only source of persisted prefs
                 // for the titlebar checkboxes (see SETTINGS_COOLDOWN).
                 if is_settings_toggle(&msg) && !claim_settings_slot() {
+                    // The checkbox already flipped natively on the click
+                    // (the page sends on `change`), so a silent drop
+                    // leaves it disagreeing with persisted prefs until an
+                    // unrelated sync. Log (throttled, like the drops
+                    // above) and resync so the UI snaps back to native
+                    // truth, mirroring the destructive-drop resync.
+                    crate::diagnostics::log_cooldown_drop(&msg);
+                    if let Err(error) = sync_window(&window) {
+                        crate::diagnostics::log_eval_failure(
+                            "settings-drop resync",
+                            &error,
+                        );
+                    }
                     return Ok(());
                 }
                 let result = match msg.as_str() {
@@ -716,9 +760,9 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_cooldown_slot_at, claim_destructive_slot, claim_destructive_slot_at,
+        choose_poll, claim_cooldown_slot_at, claim_destructive_slot, claim_destructive_slot_at,
         claim_heavy_slot, is_destructive, is_heavyweight, is_settings_toggle, next_zoom, script,
-        trusted, HEAVY_COOLDOWN, SETTINGS_COOLDOWN,
+        trusted, Reading, FAR_POLL, HEAVY_COOLDOWN, NEAR_POLL, PARKED_POLL, SETTINGS_COOLDOWN,
     };
     use std::{
         sync::Mutex,
@@ -757,6 +801,64 @@ mod tests {
         assert!(
             text.contains("https://everglow-1c6db.web.app"),
             "trusted origin present"
+        );
+    }
+
+    #[test]
+    fn poll_choice_parks_only_when_stationary_and_off_window() {
+        // Review D1: the stationary-off-window park must actually engage.
+        // `read_pointer` reports the cursor position off-window now, so
+        // a parked-away cursor reaches `stationary` here; without that
+        // report this branch was dead code and the watcher idled at
+        // FAR_POLL forever.
+        let off_window = Reading {
+            at_edge: false,
+            over_window: false,
+            parked: false,
+            cursor: Some((10, 10)),
+        };
+        let on_window = Reading {
+            over_window: true,
+            ..Reading {
+                at_edge: false,
+                over_window: false,
+                parked: false,
+                cursor: Some((10, 10)),
+            }
+        };
+        let parked = Reading {
+            parked: true,
+            ..Reading {
+                at_edge: false,
+                over_window: true,
+                parked: false,
+                cursor: Some((10, 10)),
+            }
+        };
+        assert_eq!(
+            choose_poll(&off_window, true),
+            PARKED_POLL,
+            "stationary + off-window parks"
+        );
+        assert_eq!(
+            choose_poll(&off_window, false),
+            FAR_POLL,
+            "moving off-window keeps the approach poll"
+        );
+        assert_eq!(
+            choose_poll(&on_window, true),
+            FAR_POLL,
+            "stationary on-window stretches to far, not parked"
+        );
+        assert_eq!(
+            choose_poll(&on_window, false),
+            NEAR_POLL,
+            "moving on-window polls near"
+        );
+        assert_eq!(
+            choose_poll(&parked, false),
+            PARKED_POLL,
+            "suppressed/iconic always parks"
         );
     }
 

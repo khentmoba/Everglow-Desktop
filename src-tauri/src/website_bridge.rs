@@ -54,11 +54,21 @@ pub fn install(
                 }
                 let source = take_pwstr(source);
                 let mut message = PWSTR::null();
-                if args.TryGetWebMessageAsString(&mut message).is_ok()
-                    && accepts(&source, &take_pwstr(message))
-                    && !verify
-                {
-                    crate::updater::check_for_updates(window.app_handle(), true);
+                match args.TryGetWebMessageAsString(&mut message) {
+                    Ok(()) => {
+                        if accepts(&source, &take_pwstr(message)) && !verify {
+                            crate::updater::check_for_updates(window.app_handle(), true);
+                        }
+                    }
+                    Err(err) => {
+                        // String-only protocol (see chrome.rs): log
+                        // throttled instead of dropping non-string
+                        // messages invisibly.
+                        crate::diagnostics::log_eval_failure(
+                            "website bridge non-string message",
+                            &err,
+                        );
+                    }
                 }
                 Ok(())
             })),

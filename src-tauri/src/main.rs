@@ -152,7 +152,9 @@ use windows::{
 /// `GetExitCodeProcess == 259` (STILL_ACTIVE, kept inline so the crate
 /// doesn't need the Threading feature's constant); any failure reads as
 /// not-alive so the sweep still reclaims genuinely stale profiles.
-fn process_is_alive(pid: u32) -> bool {
+/// `pub(crate)` so the atomic-write temp sweep in `blocker` shares the
+/// same liveness probe instead of re-implementing it (review D3).
+pub(crate) fn process_is_alive(pid: u32) -> bool {
     // SAFETY: pid comes from a directory name we just swept; the calls are
     // the standard liveness probe and the handle is closed on every path.
     unsafe {

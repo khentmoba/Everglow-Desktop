@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::Ordering,
-        mpsc::{sync_channel, Receiver, SyncSender},
+        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -117,10 +117,36 @@ fn external_worker_loop(rx: Receiver<String>) {
     }
 }
 
+/// Clear the cached sender when the worker has exited (the receiver is
+/// gone) so the next handoff respawns it instead of failing every later
+/// handoff for the session. A `Full` channel still means the worker is
+/// alive and busy, so the slot stays.
+fn clear_dead_external_worker() {
+    let mut slot = EXTERNAL_WORKER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = None;
+}
+
 /// Queue one handoff without block: `try_send` drops the URL when the
 /// worker is busy instead of spawning a thread per blocked prompt.
 fn queue_external(uri: String) -> bool {
-    external_worker().is_some_and(|tx| tx.try_send(uri).is_ok())
+    let Some(tx) = external_worker() else {
+        return false;
+    };
+    match tx.try_send(uri) {
+        Ok(()) => true,
+        Err(TrySendError::Disconnected(_)) => {
+            // The worker thread is gone (release uses `panic = "abort"`,
+            // so in practice this is a debug-build unwind or a future
+            // non-panicking exit). Without clearing the slot, every
+            // later handoff would fail here forever, mislogged as
+            // "busy" by the caller.
+            clear_dead_external_worker();
+            false
+        }
+        Err(TrySendError::Full(_)) => false,
+    }
 }
 
 pub fn install(
@@ -237,5 +263,39 @@ mod tests {
             &last,
             now + Duration::from_millis(800)
         ));
+    }
+
+    #[test]
+    fn queue_external_recovers_after_a_dead_cached_worker() {
+        // Review D5: drive `queue_external` itself, not the clear helper.
+        // A cached sender whose receiver is gone (worker exited) must
+        // not fail every later handoff forever: the first call clears
+        // the dead slot (and loses that one handoff — the accepted D4
+        // design), the next call respawns a live worker and succeeds.
+        use super::EXTERNAL_WORKER;
+        use std::sync::mpsc::sync_channel;
+        let (tx, rx) = sync_channel::<String>(1);
+        drop(rx);
+        {
+            let mut slot = EXTERNAL_WORKER
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = Some(tx);
+        }
+        // The respawned worker runs ShellExecuteW on whatever queues, so
+        // the payloads must be inert: an empty target is rejected
+        // immediately instead of launching the developer's/CI's default
+        // browser (review D7 — AGENTS.md's headless-only rule).
+        assert!(
+            !super::queue_external(String::new()),
+            "the handoff onto the dead worker is lost (D4 design)"
+        );
+        assert!(
+            super::queue_external(String::new()),
+            "the next handoff respawns a live worker and queues"
+        );
+        // Drain the respawned worker's queue so the parked thread exits
+        // cleanly after the test instead of holding the channel.
+        super::clear_dead_external_worker();
     }
 }
