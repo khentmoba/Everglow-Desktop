@@ -115,6 +115,14 @@ pub struct DesktopState {
     /// with `top_edge_seq` under one lock so a snapshot can never mix a
     /// stale value with a newer sequence (or vice versa).
     top_edge: Mutex<(bool, u64)>,
+    /// Review D3: newest adblock intent token, owned by `DesktopState`
+    /// so the generation check can run under `write_lock` — a persist
+    /// that claimed currency before queueing for the lock rechecks
+    /// here and stands down instead of landing last. Bumped by every
+    /// `Action::Adblock` and every adblock rollback (see `actions`);
+    /// the sync rollback persist claims the newest token the same way,
+    /// so no writer can land behind a newer intent's back.
+    pub adblock_generation: AtomicU64,
 }
 
 /// Settings are a few KB of JSON; refuse a corrupt/stray huge file instead
@@ -147,6 +155,7 @@ impl DesktopState {
             fullscreen: false.into(),
             always_show_titlebar: always_show_titlebar.into(),
             top_edge: Mutex::new((false, 0)),
+            adblock_generation: AtomicU64::new(0),
         }
     }
 
@@ -272,7 +281,20 @@ impl DesktopState {
         Ok(next)
     }
 
-    /// Set `adblock_enabled` to an explicit value (review D2): the
+    /// Claim the next adblock intent generation (review D3): bumped by
+    /// every `Action::Adblock` and every adblock rollback, so any async
+    /// persist carrying an older token can stand down under
+    /// `write_lock` instead of landing its (now stale) value last.
+    pub fn claim_adblock_generation(&self) -> u64 {
+        self.adblock_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Whether `generation` is still the newest adblock intent.
+    pub fn adblock_generation_is_current(&self, generation: u64) -> bool {
+        self.adblock_generation.load(Ordering::Acquire) == generation
+    }
+
+    /// Set `adblock_enabled` to an explicit value (review D2/D3): the
     /// set-valued counterpart of [`Self::toggle`] for the adblock key,
     /// checked and written under the same `write_lock` serialization,
     /// so an unordered off-thread persist can never flip prefs to a
@@ -284,10 +306,34 @@ impl DesktopState {
         &self,
         enabled: bool,
     ) -> Result<Preferences, Box<dyn std::error::Error>> {
+        // The sync path (rollback persist) IS the newest intent by the
+        // time it runs on the UI thread: claim a fresh generation so
+        // any in-flight async persist for the toggle it reverts stands
+        // down under the lock instead of landing over it (review D3).
+        let generation = self.claim_adblock_generation();
+        self.set_adblock_enabled_at(enabled, generation)
+    }
+
+    /// Generation-checked set (review D3): the currency recheck runs
+    /// AFTER acquiring `write_lock`, so a persist that claimed currency
+    /// before queueing re-validates here — a newer intent that already
+    /// landed wins, and this stale write stands down (success, no
+    /// write) instead of landing last. Returns the preferences after
+    /// the write (unchanged when the stored value already equals
+    /// `enabled`, when stale, or when the write failed — the `Err`
+    /// arm is the only failure return, fail-atomic).
+    pub fn set_adblock_enabled_at(
+        &self,
+        enabled: bool,
+        generation: u64,
+    ) -> Result<Preferences, Box<dyn std::error::Error>> {
         let _write_guard = self
             .write_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if !self.adblock_generation_is_current(generation) {
+            return Ok(self.preferences());
+        }
         let mut next = self.preferences();
         if next.adblock_enabled == enabled {
             return Ok(next);
