@@ -276,6 +276,16 @@ pub(crate) fn should_stop_restarting(record: &CrashRecord, now: u64) -> bool {
     record.count >= CRASH_LIMIT && now.saturating_sub(record.last) <= CRASH_WINDOW_SECS
 }
 
+/// Restart-stopping decision for `note_browser_crash`: stop when the
+/// persisted streak is dense (see `should_stop_restarting`) OR when the
+/// record could not be persisted (`persisted == false`) — an unpersisted
+/// streak re-reads as {0, 0} next launch, so restarting would loop
+/// invisibly forever on a deterministic death. Pure so the policy is
+/// unit-testable without the AppHandle/COM stack.
+fn crash_should_stop(record: &CrashRecord, now: u64, persisted: bool) -> bool {
+    !persisted || should_stop_restarting(record, now)
+}
+
 /// Called when the browser process dies. Increments and persists the crash
 /// counter; returns `true` when restarting must stop and the fatal dialog
 /// should be shown instead.
@@ -293,13 +303,21 @@ pub(crate) fn note_browser_crash(app: &AppHandle) -> bool {
     }
     record.count = record.count.saturating_add(1);
     record.last = now;
-    let _ = save_crash_record(&dir, &record);
-    // Audit M-2: the next successful navigation must persist the clear;
-    // until then `clear_browser_crash` is a no-op in a clean session.
-    app.state::<StartupState>()
-        .crash_dirty
-        .store(true, Ordering::Release);
-    should_stop_restarting(&record, now)
+    // Audit (review F2): a failed persist must stop the restart loop, not
+    // merely log: the next launch re-reads the old/missing record as
+    // {0, 0}, so `restart()` would loop invisibly forever on a deterministic
+    // death (broken GPU driver, corrupt profile) whenever the data dir is
+    // unwritable/full/AV-locked — the exact condition the guard exists for.
+    // Mirrors the clear path's re-arm keystone at `clear_browser_crash`.
+    let persisted = save_crash_record(&dir, &record);
+    if persisted {
+        // Audit M-2: the next successful navigation must persist the clear;
+        // until then `clear_browser_crash` is a no-op in a clean session.
+        app.state::<StartupState>()
+            .crash_dirty
+            .store(true, Ordering::Release);
+    }
+    crash_should_stop(&record, now, persisted)
 }
 
 /// Clear the crash streak in `data_dir`. The on-disk record is already
@@ -728,8 +746,8 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::{
-        local_source, navigation_failure_is_fatal, should_log_navigation_failure,
-        should_stop_restarting, CrashRecord, CRASH_WINDOW_SECS,
+        crash_should_stop, local_source, navigation_failure_is_fatal,
+        should_log_navigation_failure, should_stop_restarting, CrashRecord, CRASH_WINDOW_SECS,
     };
     #[test]
     fn recovery_controls_only_accept_the_bundled_page() {
@@ -803,6 +821,39 @@ mod tests {
                 last: 1_000
             },
             1_000 + CRASH_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn unpersisted_crash_record_stops_restarting() {
+        // Review F2: when the crash record cannot be persisted, the next
+        // launch re-reads {0, 0} — restarting would loop invisibly forever
+        // on a deterministic death. The save-failure path must stop.
+        assert!(crash_should_stop(
+            &CrashRecord {
+                count: 1,
+                last: 1_000
+            },
+            1_001,
+            false
+        ));
+        // Persisted + below the limit: keep restarting (unchanged).
+        assert!(!crash_should_stop(
+            &CrashRecord {
+                count: 1,
+                last: 1_000
+            },
+            1_001,
+            true
+        ));
+        // Persisted + dense streak: stop (unchanged).
+        assert!(crash_should_stop(
+            &CrashRecord {
+                count: 3,
+                last: 1_000
+            },
+            1_100,
+            true
         ));
     }
 

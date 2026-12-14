@@ -195,6 +195,17 @@ function checkManifestCoverage() {
       // Literal file: the destination IS the target path. A trailing `/`
       // makes every sibling collide on one path — fail loudly below.
       addShipped(dest, src);
+    } else {
+      // Review F8: a literal (non-glob, non-directory) entry whose source
+      // is not on disk used to add nothing and raise nothing — a typo'd
+      // literal for a non-manifest file shipped nothing while `--check`
+      // passed. Fail loudly here; the installer test's full-tree compare
+      // is a backstop, not the gate.
+      console.error(
+        `Bundled extension resource source does not exist (audit F8): ${source} (resolved: ${src}). ` +
+          'Fix the entry in src-tauri/tauri.conf.json or remove it — a literal resource that is not on disk ships nothing.'
+      );
+      process.exit(1);
     }
   }
   if (collisions.length > 0) {

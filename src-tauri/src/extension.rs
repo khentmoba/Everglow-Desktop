@@ -251,9 +251,12 @@ fn wait_for_protection(
             &mut token,
         )?;
         handler_token.set(token);
-        if let Ok(mut slot) = timeout_token_sink.lock() {
-            *slot = Some(token);
-        }
+        // House lock style (review F5): recover from poisoning instead of
+        // dropping the token — a poisoned cell previously meant the
+        // timeout path removed a bogus token 0 and leaked this handler.
+        *timeout_token_sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(token);
         // The generic 30-second startup watchdog remains a backstop, but a protection
         // handshake that never answers gets its own message instead of a silent hang.
         let timeout_settled = Arc::clone(&settled);
@@ -264,26 +267,30 @@ fn wait_for_protection(
                 // user sits on the error screen and the handler leaks for the launch.
                 // COM objects are !Send, so the removal runs on the UI thread via
                 // with_webview; only the token (an i64 in an Arc<Mutex>) crosses threads.
-                let token = timeout_token
+                // Review F5: recover from poisoning like every sibling site, and
+                // only call remove when a token is actually present — the old
+                // `.ok().and_then(…).unwrap_or(0)` removed token 0 on a poisoned
+                // cell and leaked the handler for the launch.
+                let token = *timeout_token
                     .lock()
-                    .ok()
-                    .and_then(|slot| *slot)
-                    .unwrap_or(0);
+                    .unwrap_or_else(|error| error.into_inner());
                 let core_for_removal = timeout_window.clone();
-                // Audit D1 (review round 1): `with_webview` failure here must log,
-                // not swallow — a lost removal leaks the handler for the launch,
-                // and the timeout path below already fails visibly either way.
-                if let Err(error) = core_for_removal.with_webview(move |view| {
-                    if let Ok(core) = view.controller().CoreWebView2() {
-                        if let Err(err) = core.remove_WebMessageReceived(token) {
-                            log_error!("Remove protection-ready handler on timeout: {err}");
+                if let Some(token) = token {
+                    // Audit D1 (review round 1): `with_webview` failure here must log,
+                    // not swallow — a lost removal leaks the handler for the launch,
+                    // and the timeout path below already fails visibly either way.
+                    if let Err(error) = core_for_removal.with_webview(move |view| {
+                        if let Ok(core) = view.controller().CoreWebView2() {
+                            if let Err(err) = core.remove_WebMessageReceived(token) {
+                                log_error!("Remove protection-ready handler on timeout: {err}");
+                            }
                         }
+                    }) {
+                        crate::diagnostics::log_eval_failure(
+                            "extension handler removal with_webview",
+                            &error,
+                        );
                     }
-                }) {
-                    crate::diagnostics::log_eval_failure(
-                        "extension handler removal with_webview",
-                        &error,
-                    );
                 }
                 // Pausing during the handshake disables the extension and reloads,
                 // so the ready page will never answer; open Everglow paused

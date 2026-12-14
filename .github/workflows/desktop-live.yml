@@ -43,3 +43,6 @@ jobs:
           name: live-smoke-evidence
           path: ${{ runner.temp }}/everglow-evidence
           if-no-files-found: ignore
+          # Review F10: debugging material only; nightly runs would
+          # otherwise accumulate ~90 days of artifacts.
+          retention-days: 7

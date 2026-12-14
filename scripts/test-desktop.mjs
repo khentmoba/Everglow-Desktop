@@ -1015,6 +1015,11 @@ try {
   console.log(results.join('\n'));
   console.log(`Evidence: ${evidenceDir}`);
 } finally {
+  // Review F11: clear outstanding CDP timers so a wedged page cannot keep
+  // the process alive until they fire (the 15 s CDP timeouts otherwise
+  // pin the harness after cleanup).
+  for (const waiter of pending.values()) clearTimeout(waiter.timer);
+  pending.clear();
   ws?.close();
   if (child && child.exitCode === null) {
     try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 30_000 }); } catch {}
