@@ -1718,7 +1718,7 @@ mod tests {
         // The pause invariant lives in `blocks_inspected` itself, not only
         // in `should_inspect`: a future caller that skips the gate must
         // still not block (or count) while paused.
-        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false);
+        let b = Blocker::new(&PathBuf::from("missing-test-cache"), false, true);
         wait_for_engine(&b);
         let url = Url::parse("https://ad.doubleclick.net/ad.js").unwrap();
         assert!(b.blocks_inspected(
