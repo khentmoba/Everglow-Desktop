@@ -281,12 +281,18 @@ fn prompt_save_path(owner: HWND, filename: &str) -> SavePath {
 }
 
 fn record_download(dir: &Path, path: &Path) {
-    if let Ok(mut file) = OpenOptions::new()
+    // Audit (bugs/perf/reliability) F4: a failed verify marker used to
+    // vanish (`let _ = writeln!`, open via `if let Ok` with no log), so
+    // a record failure surfaced only as a mystery E2E timeout. Log both
+    // failure arms like the sibling verify markers (`open_log_folder`
+    // does) — one line turns a timeout hunt into a log grep.
+    let record = OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("downloads.txt"))
-    {
-        let _ = writeln!(file, "{}", path.display());
+        .and_then(|mut file| writeln!(file, "{}", path.display()));
+    if let Err(err) = record {
+        log_error!("Record download marker {path:?}: {err}");
     }
 }
 
@@ -421,7 +427,14 @@ pub fn install(
                     // HWND lives there), so it cannot trivially move. A
                     // user who leaves the dialog open freezes the rest of
                     // the app — standard modal behavior, and the same
-                    // contract every Win32 app makes.
+                    // contract every Win32 app makes. Audit
+                    // (bugs/perf/reliability) F3: re-audited here; a
+                    // dedicated-STA-thread refactor (dialog on its own
+                    // STA thread, completion via `run_on_main_thread` to
+                    // `SetResultFilePath`/`SetHandled`) remains the only
+                    // fix and is deliberately NOT done in this change —
+                    // it reworks the DownloadStarting handler's threading
+                    // contract for a documented, standard modal tradeoff.
                     //
                     // No HWND, no dialog: an unowned modal can hide behind
                     // the main window and hang DownloadStarting invisibly.
