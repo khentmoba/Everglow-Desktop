@@ -737,7 +737,7 @@ fn fetch_all_lists(
             }
         }
     }
-    let raw: Vec<Result<FetchOutcome, String>> = handles
+    let mut raw: Vec<Result<FetchOutcome, String>> = handles
         .into_iter()
         .zip(spawn_errors)
         .map(|(handle, spawn_error)| match (handle, spawn_error) {
@@ -749,6 +749,73 @@ fn fetch_all_lists(
             _ => Err("adblock download thread unavailable".to_owned()),
         })
         .collect();
+    // Audit (bugs/perf/reliability) F6: a 304 with no cached pane covering
+    // it (split mismatch) used to refetch sequentially in the pane loop
+    // below — up to the 20 s agent timeout holding the single-flight
+    // `refreshing` guard after the parallel phase had already finished.
+    // Fetch those fallbacks here, still in parallel: one extra thread per
+    // uncovered 304 pane, joined before the pane loop reads `raw`.
+    // (Unchanged panes never reach this: a covered 304 keeps its cached
+    // slice and makes no second request.) Gated on `existing_meta`: the
+    // all-304 short-circuit below (`Ok(None)`, "nothing changed, touch the
+    // cache") is the correct answer whenever validators exist — a
+    // `cached_style` absent there means the caller holds meta but no pane
+    // text (e.g. meta-only cache), and refetching would turn a no-change
+    // round into a full download and rewrite the cache needlessly. The
+    // serial fallback this replaces only ran past that short-circuit.
+    let pane_count = cached_style.map(|text| split_cached_panes(text).len());
+    let mut fallback_handles: Vec<Option<std::thread::JoinHandle<Result<FetchOutcome, String>>>> =
+        Vec::with_capacity(urls.len());
+    let mut fallback_errors: Vec<Option<String>> = Vec::with_capacity(urls.len());
+    for (index, (&uri, outcome)) in urls.iter().zip(raw.iter()).enumerate() {
+        let uncovered_304 = existing_meta.is_none()
+            && matches!(outcome, Ok(FetchOutcome::NotModified))
+            && pane_count.is_none_or(|count| index >= count);
+        if !uncovered_304 {
+            fallback_handles.push(None);
+            fallback_errors.push(None);
+            continue;
+        }
+        let agent = agent.clone();
+        let uri_owned = uri.to_owned();
+        match std::thread::Builder::new()
+            .name("everglow-list-fetch".into())
+            .spawn(move || fetch_list(&agent, &uri_owned, None))
+        {
+            Ok(handle) => {
+                fallback_handles.push(Some(handle));
+                fallback_errors.push(None);
+            }
+            Err(err) => {
+                log_error!("Spawn adblock list refetch thread for {uri}: {err}");
+                fallback_handles.push(None);
+                fallback_errors.push(Some("adblock download thread spawn failed".to_owned()));
+            }
+        }
+    }
+    for ((outcome, handle), spawn_error) in
+        raw.iter_mut().zip(fallback_handles).zip(fallback_errors)
+    {
+        if handle.is_none() && spawn_error.is_none() {
+            continue;
+        }
+        let fallback = match (handle, spawn_error) {
+            (Some(handle), None) => handle
+                .join()
+                .map_err(|_| "adblock download thread panicked".to_owned())
+                .and_then(|result| result),
+            (None, Some(err)) => Err(err),
+            _ => Err("adblock download thread unavailable".to_owned()),
+        };
+        // Audit F4: a failed refetch used to collapse into the generic
+        // "incomplete" round error with no trace of which list or why.
+        // Log it like the sibling refresh failure below; the pane loop
+        // still treats it as `Failed` and fails the round safely.
+        if let Err(err) = &fallback {
+            log_error!("Adblock list 304-refetch failed; treating pane as failed: {err}");
+        }
+        *outcome = fallback;
+    }
     if existing_meta.is_some()
         && raw
             .iter()
@@ -787,17 +854,15 @@ fn fetch_all_lists(
             // 304: reuse this pane's cached slice directly. Refetching it
             // unconditionally doubled requests for unchanged lists on every
             // partial-refresh round; only fall back to a refetch when there
-            // is no cached pane to reuse.
+            // is no cached pane to reuse. Audit F6: an uncovered 304 was
+            // already refetched in parallel above (`raw` holds the
+            // unconditional-fetch outcome, with its failure logged there),
+            // so a `NotModified` reaching this arm still has no pane and
+            // fails the round like any other uncovered pane — no serial
+            // fetch remains.
             Ok(FetchOutcome::NotModified) => match cached_panes.get(index) {
                 Some(pane) => PaneSource::Cached((*pane).to_owned()),
-                None => match fetch_list(agent, uri, None) {
-                    Ok(FetchOutcome::Updated { text, meta }) => {
-                        any_fresh = true;
-                        next_meta.insert(uri.to_owned(), meta);
-                        PaneSource::Fresh(text)
-                    }
-                    _ => PaneSource::Failed,
-                },
+                None => PaneSource::Failed,
             },
             Err(err) => {
                 log_error!("Adblock list refresh for {uri} failed; keeping cached rules: {err}");

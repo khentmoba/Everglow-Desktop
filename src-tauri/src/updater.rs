@@ -151,10 +151,17 @@ fn publish<R: Runtime>(
 }
 
 pub fn check_for_updates<R: Runtime>(app: &AppHandle<R>, interactive: bool) {
-    if interactive {
+    // Audit F6: a silent background check must not publish an error phase
+    // over a known-available update. Thread `interactive` through so a
+    // transient failure on an 8h loop re-syncs the stored status (still
+    // "available") instead of flipping the card to a generic error.
+    if run(app, if interactive { "check" } else { "check-silent" }) && interactive {
         if let Some(window) = app.get_webview_window("main") {
             // Audit L-2: a lost open-update event left the dialog silently
             // unopened; log it (throttled) instead of `let _ =`.
+            // Audit (bugs/perf/reliability): eval only after the busy
+            // claim succeeds — a busy-reject must not reopen a dialog the
+            // user already dismissed (the website-bridge spam path).
             if let Err(error) =
                 window.eval("window.dispatchEvent(new Event('everglow-open-update'))")
             {
@@ -162,14 +169,9 @@ pub fn check_for_updates<R: Runtime>(app: &AppHandle<R>, interactive: bool) {
             }
         }
     }
-    // Audit F6: a silent background check must not publish an error phase
-    // over a known-available update. Thread `interactive` through so a
-    // transient failure on an 8h loop re-syncs the stored status (still
-    // "available") instead of flipping the card to a generic error.
-    run(app, if interactive { "check" } else { "check-silent" });
 }
 
-pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
+pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) -> bool {
     let state = app.state::<UpdateState>();
     if state.busy.swap(true, Ordering::AcqRel) {
         // The page transitions optimistically on click (download ->
@@ -177,7 +179,7 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
         // a silent busy-reject would stick the dialog forever. Re-publish
         // the current status so the page resyncs to the real phase.
         publish_resync(app);
-        return;
+        return false;
     }
     let guard = BusyGuard(state.busy.clone());
     // Audit D3: snapshot the stored status before a silent check. `check()`
@@ -230,6 +232,7 @@ pub fn run<R: Runtime>(app: &AppHandle<R>, action: &'static str) {
             }
         }
     });
+    true
 }
 
 type UpdateResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;

@@ -1,4 +1,8 @@
 //! One main-document message, no Tauri permissions for remote content.
+use std::{
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tauri::{Manager, WebviewWindow};
 use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
 use windows::core::PWSTR;
@@ -34,6 +38,34 @@ fn accepts(source: &str, message: &str) -> bool {
     crate::origins::allows_origin(&url) && message == "everglow-desktop-check-updates"
 }
 
+/// Audit (bugs/perf/reliability) F1: the bridge is reachable by any script
+/// on the trusted origin (see the `chrome` threat model), so an accepted
+/// message must not trigger a fresh ≤30 s GitHub check cycle per post —
+/// spam loops settle to no work between checks, then another cycle.
+/// 5 s bounds the churn without touching a human-paced settings-page
+/// action (which re-enters only after the previous check settles and the
+/// user visibly interacts again). Same `claim_*_slot_at` pattern as
+/// `chrome.rs`; drops are throttled-logged like the siblings.
+const UPDATE_CHECK_COOLDOWN: Duration = Duration::from_secs(5);
+static LAST_UPDATE_CHECK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn claim_update_check_slot() -> bool {
+    claim_cooldown_slot_at(
+        LAST_UPDATE_CHECK.get_or_init(|| Mutex::new(None)),
+        Instant::now(),
+        UPDATE_CHECK_COOLDOWN,
+    )
+}
+
+fn claim_cooldown_slot_at(last: &Mutex<Option<Instant>>, now: Instant, cooldown: Duration) -> bool {
+    let mut last = last.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < cooldown) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 pub fn install(
     view: &tauri::webview::PlatformWebview,
     window: WebviewWindow,
@@ -57,7 +89,13 @@ pub fn install(
                 match args.TryGetWebMessageAsString(&mut message) {
                     Ok(()) => {
                         if accepts(&source, &take_pwstr(message)) && !verify {
-                            crate::updater::check_for_updates(window.app_handle(), true);
+                            if claim_update_check_slot() {
+                                crate::updater::check_for_updates(window.app_handle(), true);
+                            } else {
+                                crate::diagnostics::log_cooldown_drop(
+                                    "everglow-desktop-check-updates",
+                                );
+                            }
                         }
                     }
                     Err(err) => {
@@ -80,7 +118,36 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::accepts;
+    use super::{accepts, claim_cooldown_slot_at, UPDATE_CHECK_COOLDOWN};
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn update_check_claims_are_cooldown_bounded() {
+        // Audit F1: first claim wins, a second inside the window drops,
+        // the boundary is allowed again — mirrors the chrome.rs tests.
+        let last = Mutex::new(None);
+        let now = Instant::now();
+        assert!(claim_cooldown_slot_at(&last, now, UPDATE_CHECK_COOLDOWN));
+        assert!(!claim_cooldown_slot_at(&last, now, UPDATE_CHECK_COOLDOWN));
+        assert!(!claim_cooldown_slot_at(
+            &last,
+            now + Duration::from_millis(500),
+            UPDATE_CHECK_COOLDOWN
+        ));
+        assert!(!claim_cooldown_slot_at(
+            &last,
+            now + UPDATE_CHECK_COOLDOWN - Duration::from_millis(1),
+            UPDATE_CHECK_COOLDOWN
+        ));
+        assert!(claim_cooldown_slot_at(
+            &last,
+            now + UPDATE_CHECK_COOLDOWN,
+            UPDATE_CHECK_COOLDOWN
+        ));
+    }
 
     #[test]
     fn only_exact_production_origin_and_fixed_action() {

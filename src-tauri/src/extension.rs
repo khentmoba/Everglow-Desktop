@@ -879,7 +879,26 @@ fn watchdog_sender() -> Option<std::sync::mpsc::Sender<(std::time::Instant, Watc
                 while i < pending.len() {
                     if pending[i].0 <= now {
                         let (_, job) = pending.swap_remove(i);
-                        job();
+                        // Audit (bugs/perf/reliability) F5: a panicking
+                        // job used to unwind this dispatcher thread in
+                        // debug, dropping every queued watchdog (their
+                        // toggles then had no dropped-completion
+                        // coverage until the next schedule respawned).
+                        // Contain it: log and keep draining. In release
+                        // `panic = "abort"` makes `catch_unwind` inert
+                        // (documented in Cargo.toml) — the real fix
+                        // there is keeping job bodies panic-free, which
+                        // holds by inspection (CAS + main-thread hop).
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        {
+                            let detail = payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "unknown payload".to_owned());
+                            log_error!("Watchdog job panicked; dispatcher continues: {detail}");
+                        }
                     } else {
                         i += 1;
                     }
