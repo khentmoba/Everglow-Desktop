@@ -859,6 +859,13 @@ Section Uninstall
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
+  ; EVERGLOW: the runtime generates extension metadata beside the shipped
+  ; files (`ubol/_metadata/generated_indexed_rulesets`); it is not a
+  ; declared resource, so remove it recursively or the non-recursive
+  ; `RMDir "$INSTDIR"` below leaves the install tree behind. No-op when
+  ; absent.
+  RMDir /r "$INSTDIR\ubol\_metadata"
+
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}

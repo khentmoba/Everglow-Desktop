@@ -251,11 +251,21 @@ fn is_heavyweight(msg: &str) -> bool {
 /// eval, so the flood it invites is bounded by the UI thread itself;
 /// the settings fsync flood needed the gate, the sync does not.
 const SETTINGS_COOLDOWN: Duration = Duration::from_millis(2);
-static LAST_SETTINGS_TOGGLE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+/// One slot per setting kind (titlebar / layout / always-on-top /
+/// hardware-acceleration — see `settings_toggle_kind`), so two *distinct*
+/// toggles landing inside the same 2 ms window never drop each other; the
+/// window still bounds same-kind spam. Indexing is via the kind function
+/// below, which is the single source of truth for the mapping.
+static LAST_SETTINGS_TOGGLES: [Mutex<Option<Instant>>; 4] = [
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+];
 
-fn claim_settings_slot() -> bool {
+fn claim_settings_slot(kind: usize) -> bool {
     claim_cooldown_slot_at(
-        LAST_SETTINGS_TOGGLE.get_or_init(|| Mutex::new(None)),
+        &LAST_SETTINGS_TOGGLES[kind],
         Instant::now(),
         SETTINGS_COOLDOWN,
     )
@@ -270,17 +280,23 @@ fn claim_cooldown_slot_at(last: &Mutex<Option<Instant>>, now: Instant, cooldown:
     true
 }
 
-/// Whether a message is a settings toggle (audit follow-up F3): the four
-/// IPC spellings that reach `DesktopState::toggle` and its fsync write.
+/// Which settings toggle a message is (audit follow-up F3): the four IPC
+/// spellings that reach `DesktopState::toggle` and its fsync write, mapped
+/// to their per-kind cooldown slot index. `None` for everything else.
 /// Pure so the classification is unit-testable without the COM handler.
+fn settings_toggle_kind(msg: &str) -> Option<usize> {
+    match msg {
+        "everglow-window:settings:titlebar" => Some(0),
+        "everglow-window:settings:layout" => Some(1),
+        "everglow-window:settings:always-on-top" => Some(2),
+        "everglow-window:settings:hardware-acceleration" => Some(3),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn is_settings_toggle(msg: &str) -> bool {
-    matches!(
-        msg,
-        "everglow-window:settings:titlebar"
-            | "everglow-window:settings:layout"
-            | "everglow-window:settings:always-on-top"
-            | "everglow-window:settings:hardware-acceleration"
-    )
+    settings_toggle_kind(msg).is_some()
 }
 
 const ZOOM_STEPS: [f64; 13] = [
@@ -555,21 +571,24 @@ pub fn install(
                 // click sequence. `state` syncs stay unthrottled: the
                 // mount-time sync is the only source of persisted prefs
                 // for the titlebar checkboxes (see SETTINGS_COOLDOWN).
-                if is_settings_toggle(&msg) && !claim_settings_slot() {
-                    // The checkbox already flipped natively on the click
-                    // (the page sends on `change`), so a silent drop
-                    // leaves it disagreeing with persisted prefs until an
-                    // unrelated sync. Log (throttled, like the drops
-                    // above) and resync so the UI snaps back to native
-                    // truth, mirroring the destructive-drop resync.
-                    crate::diagnostics::log_cooldown_drop(&msg);
-                    if let Err(error) = sync_window(&window) {
-                        crate::diagnostics::log_eval_failure(
-                            "settings-drop resync",
-                            &error,
-                        );
+                if let Some(kind) = settings_toggle_kind(&msg) {
+                    if !claim_settings_slot(kind) {
+                        // Same-kind spam dropped. The checkbox already
+                        // flipped natively on the click (the page sends on
+                        // `change`), so a silent drop leaves it disagreeing
+                        // with persisted prefs until an unrelated sync. Log
+                        // (throttled, like the drops above) and resync so
+                        // the UI snaps back to native truth, mirroring the
+                        // destructive-drop resync.
+                        crate::diagnostics::log_cooldown_drop(&msg);
+                        if let Err(error) = sync_window(&window) {
+                            crate::diagnostics::log_eval_failure(
+                                "settings-drop resync",
+                                &error,
+                            );
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
                 let result = match msg.as_str() {
                     "everglow-window:drag" => window.start_dragging(),
@@ -762,7 +781,8 @@ mod tests {
     use super::{
         choose_poll, claim_cooldown_slot_at, claim_destructive_slot, claim_destructive_slot_at,
         claim_heavy_slot, is_destructive, is_heavyweight, is_settings_toggle, next_zoom, script,
-        trusted, Reading, FAR_POLL, HEAVY_COOLDOWN, NEAR_POLL, PARKED_POLL, SETTINGS_COOLDOWN,
+        settings_toggle_kind, trusted, Reading, FAR_POLL, HEAVY_COOLDOWN, NEAR_POLL, PARKED_POLL,
+        SETTINGS_COOLDOWN,
     };
     use std::{
         sync::Mutex,
@@ -945,6 +965,40 @@ mod tests {
         assert!(!is_settings_toggle("everglow-window:settings:open-logs"));
         assert!(!is_settings_toggle("everglow-window:state"));
         assert!(!is_settings_toggle("everglow-window:close"));
+        // Audit: per-kind slots — the four kinds map to distinct slot
+        // indices, so a second *distinct* toggle inside the same 2 ms
+        // window is never dropped (only same-kind spam is bounded).
+        assert_eq!(
+            settings_toggle_kind("everglow-window:settings:titlebar"),
+            Some(0)
+        );
+        assert_eq!(
+            settings_toggle_kind("everglow-window:settings:layout"),
+            Some(1)
+        );
+        assert_eq!(
+            settings_toggle_kind("everglow-window:settings:always-on-top"),
+            Some(2)
+        );
+        assert_eq!(
+            settings_toggle_kind("everglow-window:settings:hardware-acceleration"),
+            Some(3)
+        );
+        assert_eq!(settings_toggle_kind("everglow-window:state"), None);
+        let kinds = [
+            "everglow-window:settings:titlebar",
+            "everglow-window:settings:layout",
+            "everglow-window:settings:always-on-top",
+            "everglow-window:settings:hardware-acceleration",
+        ]
+        .map(settings_toggle_kind);
+        for (i, kind) in kinds.iter().enumerate() {
+            for (j, other) in kinds.iter().enumerate() {
+                if i != j {
+                    assert_ne!(kind, other, "kinds {i} and {j} must not share a slot");
+                }
+            }
+        }
     }
 
     #[test]

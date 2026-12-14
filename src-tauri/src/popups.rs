@@ -209,12 +209,18 @@ pub fn open_external(uri: &str, source: &str, blocker: &Blocker, verify: bool) {
     }
     if verify {
         // Verification records the handoff instead of launching a browser.
+        // Audit: log a failed marker write like the sibling in
+        // `desktop::open_log_folder` — a discarded result here surfaced
+        // only as a misleading E2E assertion timeout with no log trace.
         if let Some(dir) = std::env::var_os("EVERGLOW_VERIFY_DATA_DIR") {
-            let _ = OpenOptions::new()
+            if let Err(err) = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(PathBuf::from(dir).join("external-links.txt"))
-                .and_then(|mut file| writeln!(file, "{url}"));
+                .and_then(|mut file| writeln!(file, "{url}"))
+            {
+                log_error!("Record external link (verify): {err}");
+            }
         }
         return;
     }

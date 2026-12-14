@@ -982,6 +982,10 @@
         send('menu:zoom_reset');
       } else if ((event.ctrlKey || event.metaKey) && event.code === 'KeyF') {
         event.preventDefault();
+        // Audit: same repeat guard as the zoom branches above — holding
+        // Ctrl+F auto-repeats keydown, and each repeat would refocus and
+        // reselect the find input's text while the user is typing.
+        if (event.repeat) return;
         setFindOpen(true);
       } else if (event.ctrlKey && event.shiftKey && event.code === 'KeyB') {
         // The menu advertises Ctrl+Shift+B and the page owns it (the native
