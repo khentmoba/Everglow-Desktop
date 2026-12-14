@@ -265,7 +265,12 @@ pub fn run(
                     // now. Reverting to `!enabled` here would land one
                     // toggle off the newest intent (and the rollback's
                     // generation claim would invalidate the newest
-                    // toggle's own in-flight persist). Stand down.
+                    // toggle's own in-flight persist). Stand down. This
+                    // off-thread recheck only short-circuits the common
+                    // case; the authoritative recheck is the first
+                    // statement inside the hop closure below, because a
+                    // toggle can claim a new generation between this
+                    // check and the hop's dispatch on the main thread.
                     if !state.adblock_generation_is_current(intent_generation) {
                         return;
                     }
@@ -301,7 +306,20 @@ pub fn run(
                     // closure would otherwise move the only handle while
                     // the borrow is still live).
                     let hop_window = persist_window.clone();
+                    // Review D3 (round 3): the authoritative currency
+                    // recheck is the FIRST statement inside the hop.
+                    // Main-thread serialization makes check-and-effect
+                    // atomic against `Action::Adblock`: a toggle queued
+                    // before this hop but dispatched after it claims its
+                    // generation after the recheck, so the revert stands
+                    // down instead of landing one toggle off (and its
+                    // rollback claim invalidating the newest toggle's
+                    // in-flight persist). The state Arc rides along.
+                    let hop_state = Arc::clone(&state);
                     if let Err(error) = hop_window.run_on_main_thread(move || {
+                        if !hop_state.adblock_generation_is_current(intent_generation) {
+                            return;
+                        }
                         let revert_failed_elsewhere =
                             Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let revert_failed_flag = Arc::clone(&revert_failed_elsewhere);
